@@ -130,16 +130,17 @@ impl SystemManager {
         tray::set_window_focused(focused);
     }
 
-    /// Lưu hình học cửa sổ GPUI (logical size & maximized state) — tự bỏ qua nếu là cửa sổ login.
-    pub fn save_window_geometry(width: f64, height: f64, maximized: bool) {
-        if width < 700.0 || height < 480.0 {
+    /// Lưu hình học cửa sổ GPUI (logical size, vị trí & maximized state) — tự bỏ qua nếu là cửa sổ login.
+    pub fn save_window_geometry((width, height, maximized, origin): WindowGeom) {
+        if width < 500.0 || height < 560.0 {
             return;
         }
         let state = window_state::WindowState {
             width: width.round().max(500.0) as u32,
             height: height.round().max(560.0) as u32,
-            x: 0,
-            y: 0,
+            x: origin.0.round() as i32,
+            y: origin.1.round() as i32,
+            has_position: true,
             scale: 1.0,
             maximized,
         };
@@ -231,6 +232,27 @@ pub fn saved_chat_window_size() -> (f64, f64, bool) {
     } else {
         (1180.0, 780.0, false)
     }
+}
+
+/// Hình học cửa sổ: (rộng, cao, đang phóng to, (x, y)), toàn bộ logical.
+pub type WindowGeom = (f64, f64, bool, (f64, f64));
+
+/// Hình học cửa sổ lúc chưa phóng to: `window_bounds()` trả về kích thước/vị trí windowed ngay cả khi
+/// đang phóng to (khác `viewport_size()` là cả màn hình), nên không ghi đè kích thước windowed.
+pub fn window_geometry(window: &gpui::Window) -> WindowGeom {
+    let b = window.window_bounds().get_bounds();
+    (
+        f32::from(b.size.width) as f64,
+        f32::from(b.size.height) as f64,
+        window.is_maximized(),
+        (f32::from(b.origin.x) as f64, f32::from(b.origin.y) as f64),
+    )
+}
+
+/// Vị trí cửa sổ chat đã lưu lần đóng trước. `None` nếu chưa lưu (state cũ không có vị trí).
+pub fn saved_chat_window_origin() -> Option<(f64, f64)> {
+    let saved = window_state::load_window_state(&window_state::shell_data_dir());
+    (saved.is_chat_layout() && saved.has_position).then(|| saved.logical_position())
 }
 
 #[derive(Clone, Debug, Default)]

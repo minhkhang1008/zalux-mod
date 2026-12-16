@@ -11,9 +11,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, ElementId, Entity, FontWeight, Hsla,
-    MouseButton, SharedString, Window, div, px,
+    MouseButton, SharedString, Window, div,
 };
 
 use crate::api;
@@ -70,8 +71,8 @@ pub fn clamp_submenu_pos(
 
 fn live_viewport(store: &AppStore, window: &Window) -> (f64, f64) {
     let sz = window.viewport_size();
-    let vw = f32::from(sz.width) as f64;
-    let vh = f32::from(sz.height) as f64;
+    let vw = logical(sz.width) as f64;
+    let vh = logical(sz.height) as f64;
     if vw > 100.0 && vh > 100.0 {
         (vw, vh)
     } else if store.viewport.0 > 100.0 && store.viewport.1 > 100.0 {

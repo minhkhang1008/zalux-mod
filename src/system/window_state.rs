@@ -17,6 +17,9 @@ pub struct WindowState {
     pub x: i32,
     #[serde(default)]
     pub y: i32,
+    /// `true` khi `x`/`y` là vị trí thật đã lưu (file cũ không có cờ này → `false`, kể cả khi x = y = 0).
+    #[serde(default)]
+    pub has_position: bool,
     #[serde(default)]
     pub maximized: bool,
     #[serde(default)]
@@ -33,10 +36,10 @@ impl WindowState {
     /// được restore/ghi đè — giữ nguyên flow resize login hiện hữu.
     /// So theo kích thước LOGICAL để đúng trên cả màn HiDPI.
     pub fn is_chat_layout(&self) -> bool {
-        // Ngưỡng theo effect trong App: logged-in scale lên 1180×780 khi
-        // width < 1000; state chỉ được coi là chat khi đủ rộng.
+        // Chỉ cần đạt kích thước tối thiểu của cửa sổ chat (500×560) để nhớ cả cỡ hẹp (giao diện mobile);
+        // login 400×640 vẫn bị loại vì hẹp hơn 500.
         let (w, h) = self.logical_size();
-        w >= 1000.0 && h >= 560.0
+        w >= 500.0 && h >= 560.0
     }
 
     /// Quy đổi về logical size/position để đưa vào tao.
@@ -94,11 +97,13 @@ pub fn default_quick_replies() -> Vec<String> {
 pub struct ShellSettings {
     /// Giao diện: `"dark"` | `"light"` | `"system"`.
     pub theme: String,
+    /// Nền đen tuyệt đối khi giao diện hiện tại là tối.
+    pub oled_dark: bool,
     /// Ngôn ngữ hiển thị: `"vi"` | `"en"`.
     pub lang: String,
-    /// Cỡ chữ tin nhắn: `"sm"` | `"md"` | `"lg"`.
-    pub font_size: String,
-    /// Phông chữ giao diện: `"system"` (mặc định OS sắc nét như Chrome) | `"inter"` | `"be_vietnam_pro"`.
+    /// Tỷ lệ hiển thị toàn bộ giao diện (%).
+    pub ui_zoom: i16,
+    /// Phông chữ giao diện: `"system"` (mặc định OS sắc nét như Chrome) | `"inter"` | `"be_vietnam_pro"` | `"custom:<sha256>"`.
     pub font_family: String,
     /// Nhấn Enter để gửi (`false` → Ctrl+Enter gửi, Enter xuống dòng).
     pub send_on_enter: bool,
@@ -225,8 +230,9 @@ impl Default for ShellSettings {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
+            oled_dark: false,
             lang: "vi".into(),
-            font_size: "md".into(),
+            ui_zoom: Self::DEFAULT_ZOOM,
             font_family: "system".into(),
             send_on_enter: true,
             notifications: true,
@@ -273,7 +279,19 @@ impl Default for ShellSettings {
     }
 }
 
+fn valid_font_family(key: &str) -> bool {
+    matches!(key, "system" | "inter" | "be_vietnam_pro")
+        || crate::ui::theme::custom_font::is_custom(key)
+}
+
 impl ShellSettings {
+    pub const MIN_ZOOM: i16 = 80;
+    pub const MAX_ZOOM: i16 = 200;
+    pub const DEFAULT_ZOOM: i16 = 100;
+    pub const ZOOM_STEPS: &'static [i16] = &[
+        Self::MIN_ZOOM, 90, Self::DEFAULT_ZOOM, 110, 125, 150,
+    ];
+
     /// Đếm số lớp bảo vệ riêng tư đang bật (0..=3).
     pub fn privacy_count(&self) -> usize {
         [self.hide_typing, self.hide_delivered, self.hide_seen]
@@ -291,7 +309,8 @@ impl ShellSettings {
         };
         for (k, v) in obj {
             match k.as_str() {
-                "send_on_enter"
+                "oled_dark"
+                | "send_on_enter"
                 | "notifications"
                 | "notify_hide_preview"
                 | "notify_when_focused"
@@ -315,6 +334,7 @@ impl ShellSettings {
                 | "ai_hide_cards" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
+                        "oled_dark" => out.oled_dark = b,
                         "send_on_enter" => out.send_on_enter = b,
                         "notifications" => out.notifications = b,
                         "notify_hide_preview" => out.notify_hide_preview = b,
@@ -353,16 +373,16 @@ impl ShellSettings {
                         }
                     }
                 }
-                "font_size" => {
-                    if let Some(s) = v.as_str() {
-                        if matches!(s, "sm" | "md" | "lg") {
-                            out.font_size = s.to_string();
+                "ui_zoom" => {
+                    if let Some(percent) = v.as_i64().and_then(|n| i16::try_from(n).ok()) {
+                        if (Self::MIN_ZOOM..=Self::MAX_ZOOM).contains(&percent) {
+                            out.ui_zoom = percent;
                         }
                     }
                 }
                 "font_family" => {
                     if let Some(s) = v.as_str() {
-                        if matches!(s, "system" | "inter" | "be_vietnam_pro") {
+                        if valid_font_family(s) {
                             out.font_family = s.to_string();
                         }
                     }
@@ -641,10 +661,8 @@ impl ShellSettings {
         if !matches!(self.lang.as_str(), "vi" | "en") {
             self.lang = "vi".to_string();
         }
-        if !matches!(self.font_size.as_str(), "sm" | "md" | "lg") {
-            self.font_size = "md".to_string();
-        }
-        if !matches!(self.font_family.as_str(), "system" | "inter" | "be_vietnam_pro") {
+        self.ui_zoom = self.ui_zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        if !valid_font_family(&self.font_family) {
             self.font_family = "system".to_string();
         }
         if let Some(rgb) = crate::ui::theme::parse_hex_rgb(&self.primary_color) {
@@ -676,7 +694,21 @@ impl ShellSettings {
 pub fn load_shell_settings(dir: &Path) -> ShellSettings {
     fs::read_to_string(shell_settings_path(dir))
         .ok()
-        .and_then(|s| serde_json::from_str::<ShellSettings>(&s).ok())
+        .and_then(|s| {
+            let mut json = serde_json::from_str::<serde_json::Value>(&s).ok()?;
+            // Chỉ chuyển cỡ chữ cũ nếu chưa có tỷ lệ riêng. Giữ nguyên composer_fmt.
+            if json.get("ui_zoom").is_none() {
+                let zoom = match json.get("font_size").and_then(|v| v.as_str()) {
+                    Some("sm" | "small") => 90,
+                    Some("lg" | "large") => 110,
+                    _ => ShellSettings::DEFAULT_ZOOM,
+                };
+                if let Some(obj) = json.as_object_mut() {
+                    obj.insert("ui_zoom".into(), zoom.into());
+                }
+            }
+            serde_json::from_value::<ShellSettings>(json).ok()
+        })
         .map(ShellSettings::sanitized)
         .unwrap_or_default()
 }
@@ -1004,6 +1036,7 @@ mod tests {
             height: 800,
             x: 120,
             y: 60,
+            has_position: true,
             maximized: false,
             scale: 1.25,
         };
@@ -1081,6 +1114,38 @@ mod tests {
     }
 
     #[test]
+    fn chat_layout_gate_accepts_narrow_window_down_to_min_size() {
+        let narrow = WindowState {
+            width: 500,
+            height: 560,
+            ..Default::default()
+        };
+        assert!(narrow.is_chat_layout());
+        let too_narrow = WindowState {
+            width: 499,
+            height: 560,
+            ..Default::default()
+        };
+        assert!(!too_narrow.is_chat_layout());
+    }
+
+    #[test]
+    fn old_state_file_has_no_position_but_origin_state_does() {
+        let old: WindowState =
+            serde_json::from_str(r#"{"width":1180,"height":780,"x":0,"y":0,"maximized":false,"scale":1.0}"#)
+                .unwrap();
+        assert!(!old.has_position);
+        let at_origin = WindowState {
+            width: 1180,
+            height: 780,
+            has_position: true,
+            ..Default::default()
+        };
+        let back: WindowState = serde_json::from_str(&serde_json::to_string(&at_origin).unwrap()).unwrap();
+        assert!(back.has_position && back.x == 0 && back.y == 0);
+    }
+
+    #[test]
     fn position_sanity() {
         let monitors = vec![(0, 0, 1920, 1080), (1920, 0, 1280, 1024)];
         assert!(position_is_sane(100, 50, &monitors));
@@ -1098,6 +1163,7 @@ mod tests {
             height: 1200,
             x: 200,
             y: 100,
+            has_position: true,
             scale: 2.0,
             maximized: false,
         };
@@ -1172,8 +1238,9 @@ mod tests {
     fn shell_settings_serde_json_roundtrip_keeps_keys() {
         let s = ShellSettings {
             theme: "light".into(),
+            oled_dark: false,
             lang: "en".into(),
-            font_size: "lg".into(),
+            ui_zoom: 135,
             font_family: "inter".into(),
             send_on_enter: false,
             notifications: false,
@@ -1228,7 +1295,8 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 45);
+        assert_eq!(obj.len(), 46);
+        assert_eq!(v["oled_dark"], false);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");
         assert_eq!(v["sidebar_reveal_mode"], "hover");
@@ -1245,7 +1313,8 @@ mod tests {
         assert_eq!(v["account_display_seen"], true);
         assert_eq!(v["theme"], "light");
         assert_eq!(v["lang"], "en");
-        assert_eq!(v["font_size"], "lg");
+        assert_eq!(v["ui_zoom"], 135);
+        assert!(obj.get("font_size").is_none());
         assert_eq!(v["font_family"], "inter");
         assert_eq!(v["send_on_enter"], false);
         assert_eq!(v["notifications"], false);
@@ -1266,18 +1335,85 @@ mod tests {
     }
 
     #[test]
-    fn settings_patch_validates_theme_and_font_size() {
+    fn custom_font_roundtrips_and_rejects_paths_in_settings() {
+        let dir = temp_dir("custom-font");
+        let key = format!("custom:{}", "ab".repeat(32));
+        let custom = ShellSettings::default()
+            .merged_with_patch(&serde_json::json!({ "font_family": key }))
+            .merged_with_patch(&serde_json::json!({ "ui_zoom": 175 }));
+        save_shell_settings(&dir, &custom);
+        let loaded = load_shell_settings(&dir);
+        assert_eq!(loaded.font_family, key);
+        assert_eq!(loaded.ui_zoom, 175);
+        let invalid = loaded.merged_with_patch(&serde_json::json!({ "font_family": "../font.ttf" }));
+        assert_eq!(invalid.font_family, key);
+        assert!(!valid_font_family("custom:../../font.ttf"));
+        assert!(valid_font_family("custom"));
+        let reset = loaded.merged_with_patch(&serde_json::json!({ "font_family": "system" }));
+        assert_eq!(reset.font_family, "system");
+        assert_eq!(reset.ui_zoom, 175);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oled_dark_preserves_theme_and_survives_settings_reload() {
+        let old: ShellSettings = serde_json::from_str(r#"{"theme":"system"}"#).unwrap();
+        assert!(!old.oled_dark);
+        let on = old.merged_with_patch(&serde_json::json!({"oled_dark": true}));
+        let saved = serde_json::to_string(&on).unwrap();
+        let loaded: ShellSettings = serde_json::from_str(&saved).unwrap();
+        assert!(loaded.oled_dark);
+        assert_eq!(loaded.theme, "system");
+        assert_eq!(loaded.merged_with_patch(&serde_json::json!({"oled_dark":"yes"})), on);
+    }
+
+    #[test]
+    fn ui_zoom_defaults_and_rejects_invalid_settings() {
+        let old: ShellSettings = serde_json::from_str(r#"{"lang":"en"}"#).unwrap();
+        assert_eq!(old.ui_zoom, 100);
+        for percent in 80..=200 {
+            let patch = serde_json::json!({"ui_zoom": percent});
+            assert_eq!(old.merged_with_patch(&patch).ui_zoom, percent);
+        }
+        for invalid in [0, 79, 201, 65536] {
+            let patch = serde_json::json!({"ui_zoom": invalid});
+            assert_eq!(old.merged_with_patch(&patch).ui_zoom, 100);
+        }
+    }
+
+    #[test]
+    fn legacy_font_size_migrates_once_and_respects_explicit_zoom() {
+        let dir = temp_dir("zoom_migration");
+        for (json, expected) in [
+            (r#"{"font_size":"sm"}"#, 90),
+            (r#"{"font_size":"md"}"#, 100),
+            (r#"{"font_size":"lg"}"#, 110),
+            (r#"{"font_size":"sm","ui_zoom":135}"#, 135),
+            (r#"{"font_size":"lg","ui_zoom":100}"#, 100),
+            (r#"{"ui_zoom":160}"#, 160),
+            (r#"{"ui_zoom":200}"#, 200),
+            (r#"{"ui_zoom":201}"#, 200),
+            (r#"{"ui_zoom":75}"#, 80),
+        ] {
+            fs::write(shell_settings_path(&dir), json).unwrap();
+            let settings = load_shell_settings(&dir);
+            assert_eq!(settings.ui_zoom, expected);
+            save_shell_settings(&dir, &settings);
+            assert_eq!(load_shell_settings(&dir), settings);
+        }
+    }
+
+    #[test]
+    fn settings_patch_validates_theme() {
         let base = ShellSettings::default();
         let merged = base.merged_with_patch(&serde_json::json!({
             "theme": "light",
-            "font_size": "lg",
             "send_on_enter": false,
             "notify_hide_preview": true,
             "notify_when_focused": true,
             "cap_60fps": true,
         }));
         assert_eq!(merged.theme, "light");
-        assert_eq!(merged.font_size, "lg");
         assert!(!merged.send_on_enter);
         assert!(merged.notify_hide_preview);
         assert!(merged.notify_when_focused);
@@ -1286,10 +1422,8 @@ mod tests {
         // Giá trị lạ bị từ chối, giữ nguyên bản cũ.
         let rejected = merged.merged_with_patch(&serde_json::json!({
             "theme": "neon-rainbow",
-            "font_size": "huge",
         }));
         assert_eq!(rejected.theme, "light");
-        assert_eq!(rejected.font_size, "lg");
     }
 
     #[test]
@@ -1299,6 +1433,7 @@ mod tests {
             height: 3382,
             x: 0,
             y: 0,
+            has_position: false,
             maximized: false,
             scale: 2.0,
         };

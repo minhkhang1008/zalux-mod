@@ -28,6 +28,35 @@ const SESSION_FILE: &str = "session.json";
 /// phiên). Vượt giới hạn thì dừng và trả nút "Lấy mã mới" về người dùng.
 const MAX_QR_AUTO_RESTARTS: u32 = 4;
 
+// Cùng định dạng với ảnh base64_qr của reqqr. URL chỉ là nội dung QR,
+// không thực hiện HTTP và không gửi token cho dịch vụ tạo ảnh bên ngoài.
+fn render_login_qr(token: &str) -> Option<String> {
+    use base64::Engine as _;
+    use image::{ImageBuffer, ImageFormat, Luma};
+    use qrcodegen::{QrCode, QrCodeEcc};
+
+    const MAX_TOKEN_BYTES: usize = 512;
+    if !(1..=MAX_TOKEN_BYTES).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'&' | b'#' | b'?'))
+    {
+        return None;
+    }
+    let payload = format!("http://zaloapp.com/qr/l?tk={token}");
+    let code = QrCode::encode_text(&payload, QrCodeEcc::Medium).ok()?;
+    const BORDER: i32 = 4;
+    const SCALE: u32 = 6;
+    let side = (code.size() + 2 * BORDER) as u32 * SCALE;
+    let image = ImageBuffer::from_fn(side, side, |x, y| {
+        let dark = code.get_module((x / SCALE) as i32 - BORDER, (y / SCALE) as i32 - BORDER);
+        Luma([if dark { 0u8 } else { 255u8 }])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(png.into_inner()))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionFile {
     #[serde(default)]
@@ -248,26 +277,13 @@ impl AppCore {
         let image = begun.qr_image_b64.clone();
         let expires_in = begun.timeout_secs;
         let poll_interval = begun.retry_secs.max(2);
-        let scan_url = begun.scan_url;
-        let confirm_url = begun.confirm_url;
-        let timeout_secs = begun.timeout_secs.max(60);
-        let interval_secs = begun.retry_secs.max(2);
-
         // Báo waiting + ảnh NGAY (không đợi poll_scan đầu tiên, vì mạng chậm/timeout
         // sẽ khiến `qr_status` kẹt ở `starting` và UI mất QR).
         self.emit_status(json!({"state": "waiting", "qr_image": image}));
 
         let core = self.clone();
         tokio::spawn(async move {
-            core.qr_poll_loop(
-                client,
-                scan_url,
-                confirm_url,
-                timeout_secs,
-                interval_secs,
-                generation,
-            )
-            .await;
+            core.qr_poll_loop(client, begun, generation).await;
         });
 
         Ok(json!({
@@ -277,17 +293,9 @@ impl AppCore {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn qr_poll_loop(
-        self,
-        client: HttpClient,
-        mut scan_url: String,
-        mut confirm_url: String,
-        timeout_secs: i64,
-        interval_secs: i64,
-        generation: u64,
-    ) {
-        let mut deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
+    async fn qr_poll_loop(self, client: HttpClient, mut qr: qr::QrBegin, generation: u64) {
+        let mut deadline = Instant::now() + Duration::from_secs(qr.timeout_secs.clamp(60, 150) as u64);
+        qr.retry_secs = qr.retry_secs.max(2);
         let mut early_confirm: Option<Value> = None;
         let mut qr_auto_restarts: u32 = 0;
 
@@ -303,24 +311,41 @@ impl AppCore {
                 self.emit_status(json!({"state": "expired"}));
                 return;
             }
-            match qr::poll_scan(&client, &scan_url).await {
+            let result = qr::poll_scan(&client, &qr.scan_url).await;
+            if generation != self.current_qr_generation() {
+                return;
+            }
+            if self.cancel_flag() {
+                self.emit_status(json!({"state": "cancelled"}));
+                return;
+            }
+            match result {
                 Ok(qr::QrStatus::NewQr {
                     qr_image_b64,
-                    scan_url: s2,
-                    confirm_url: c2,
+                    token,
+                    retry_secs,
+                    scan_url,
+                    confirm_url,
                 }) => {
-                    // Server xoay QR (`error_code -20`): QR MỚI trong response là mã
-                    // HỢP LỆ duy nhất (chứng minh bằng log thật — quét được trọn vẹn
-                    // scan→confirm), còn QR gốc vừa xoay là chết. Hiển thị QR mới và
-                    // poll URL mới trong cùng phiên — đúng hành vi v1.0.0 (#79).
-                    scan_url = s2;
-                    if !c2.is_empty() {
-                        confirm_url = c2;
+                    // Một số tài khoản chỉ nhận ntk, không kèm base64_qr (#111).
+                    qr.qr_image_b64 = if !qr_image_b64.is_empty() {
+                        qr_image_b64
+                    } else if let Some(image) = render_login_qr(&token).filter(|_| token != qr.token_id) {
+                        image
+                    } else {
+                        self.emit_status(json!({"state": "expired"}));
+                        return;
+                    };
+                    if !token.is_empty() {
+                        qr.token_id = token;
                     }
-                    deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
+                    qr.scan_url = scan_url;
+                    qr.confirm_url = confirm_url;
+                    qr.retry_secs = retry_secs.clamp(1, 60);
+                    deadline = Instant::now() + Duration::from_secs(qr.timeout_secs.clamp(60, 150) as u64);
                     self.emit_status(json!({
                         "state": "waiting",
-                        "qr_image": qr_image_b64,
+                        "qr_image": qr.qr_image_b64,
                         "refreshed": true,
                     }));
                 }
@@ -359,13 +384,13 @@ impl AppCore {
                     }
                     match Self::restart_qr_session(&self, &client).await {
                         Ok(begun) => {
-                            scan_url = begun.scan_url;
-                            confirm_url = begun.confirm_url;
+                            qr = begun;
+                            qr.retry_secs = qr.retry_secs.max(2);
                             deadline = Instant::now()
-                                + Duration::from_secs(begun.timeout_secs.clamp(60, 150) as u64);
+                                + Duration::from_secs(qr.timeout_secs.clamp(60, 150) as u64);
                             self.emit_status(json!({
                                 "state": "waiting",
-                                "qr_image": begun.qr_image_b64,
+                                "qr_image": qr.qr_image_b64,
                                 "refreshed": true,
                             }));
                         }
@@ -381,7 +406,7 @@ impl AppCore {
                     self.emit_status(json!({"state": "waiting"}));
                 }
             }
-            tokio::time::sleep(Duration::from_secs(interval_secs.max(2) as u64)).await;
+            tokio::time::sleep(Duration::from_secs(qr.retry_secs as u64)).await;
         }
 
         let confirm_data = if let Some(data) = early_confirm {
@@ -400,7 +425,7 @@ impl AppCore {
                     self.emit_status(json!({"state": "expired"}));
                     return;
                 }
-                match qr::poll_confirm(&client, &confirm_url).await {
+                match qr::poll_confirm(&client, &qr.confirm_url).await {
                     Ok(qr::QrStatus::Confirmed(data)) => {
                         break data;
                     }
@@ -1001,6 +1026,20 @@ pub fn cleanup_trashed_account_dirs(data_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_qr_render_is_a_png_and_changes_with_token() {
+        use base64::Engine as _;
+        for bad in ["", "a&b", "a#b", "a?b", "a b", "a\0b", "a\x7f", "a\n", "mã"] {
+            assert!(render_login_qr(bad).is_none());
+        }
+        assert!(render_login_qr(&"x".repeat(513)).is_none());
+        assert!(render_login_qr(&"x".repeat(512)).is_some());
+        let first = render_login_qr("test-token-1").unwrap();
+        assert_ne!(first, render_login_qr("test-token-2").unwrap());
+        let png = base64::engine::general_purpose::STANDARD.decode(first).unwrap();
+        assert!(image::load_from_memory(&png).is_ok());
+    }
 
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

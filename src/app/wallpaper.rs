@@ -26,7 +26,11 @@ pub struct Wallpapers {
     thread_seq: u64,
     common: Slot,
     thread: Slot,
+    /// Bộ nhớ đệm nhẹ (tối đa 8 hội thoại gần nhất) để hình nền riêng hiện tức thì ở khung hình 0.
+    thread_cache: Vec<(String, Option<Picture>)>,
     edit_seq: u64,
+    quick_seq: u64,
+    quick_saving: bool,
     pub editor: Option<Editor>,
 }
 
@@ -34,14 +38,47 @@ pub struct Wallpapers {
 pub struct Editor {
     tid: Option<String>,
     pub draft: Option<Picture>,
+    pub effects: Effects,
+    pub pending_preset: Option<Preset>,
     pub dirty: bool,
-    pub busy: bool,
-    saving: bool,
+    picking: bool,
+    pub saving: bool,
+    source_seq: u64,
+    blur_seq: u64,
+    blur_cache: Vec<(u8, Picture)>,
 }
 
 impl Editor {
     pub fn per_chat(&self) -> bool {
         self.tid.is_some()
+    }
+
+    pub fn selected_preset(&self) -> Option<Preset> {
+        self.pending_preset.or_else(|| {
+            self.draft
+                .as_ref()
+                .and_then(|p| Preset::from_svg(p.source().0))
+        })
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.draft.is_none() && self.pending_preset.is_none()
+    }
+
+    fn cache_picture(&mut self, pic: &Picture) {
+        let blur = pic.rendered_blur();
+        if let Some(entry) = self.blur_cache.iter_mut().find(|(b, _)| *b == blur) {
+            entry.1 = pic.clone();
+        } else {
+            self.blur_cache.push((blur, pic.clone()));
+        }
+    }
+
+    fn cached_blur(&self, blur: u8, current: &Picture) -> Option<&Picture> {
+        self.blur_cache
+            .iter()
+            .find(|(b, p)| *b == blur && p.same_source(current))
+            .map(|(_, p)| p)
     }
 }
 
@@ -55,13 +92,44 @@ impl Wallpapers {
     }
 
     pub fn current(&self, tid: &str) -> Option<&Picture> {
-        if self.thread.loading || self.active.as_deref() != Some(tid) {
-            return None;
+        if !self.thread.loading && self.active.as_deref() == Some(tid) {
+            if let Some(pic) = self.thread.picture.as_ref() {
+                return Some(pic);
+            }
         }
-        self.thread
+        if let Some((_, Some(pic))) = self.thread_cache.iter().find(|(id, _)| id == tid) {
+            return Some(pic);
+        }
+        self.common.picture.as_ref()
+    }
+
+    fn cache_thread(&mut self, tid: &str, pic: Option<Picture>) {
+        if let Some(pos) = self.thread_cache.iter().position(|(id, _)| id == tid) {
+            self.thread_cache.remove(pos);
+        }
+        self.thread_cache.push((tid.to_owned(), pic));
+        if self.thread_cache.len() > 8 {
+            self.thread_cache.remove(0);
+        }
+    }
+
+    pub fn common_preset(&self) -> Option<Preset> {
+        self.common
             .picture
             .as_ref()
-            .or(self.common.picture.as_ref())
+            .and_then(|p| Preset::from_svg(p.source().0))
+    }
+
+    pub fn common_is_default(&self) -> bool {
+        self.common.picture.is_none()
+    }
+
+    pub fn common_is_custom(&self) -> bool {
+        self.common.picture.is_some() && self.common_preset().is_none()
+    }
+
+    pub fn common_busy(&self) -> bool {
+        self.common.loading || self.quick_saving
     }
 
     pub fn preview<'a>(&'a self, editor: &'a Editor) -> Option<&'a Picture> {
@@ -109,7 +177,19 @@ pub fn sync(store: &Entity<AppStore>, cx: &mut App) {
         }
         w.thread_seq = w.thread_seq.wrapping_add(1);
         w.active.clone_from(&s.active);
-        w.thread = Slot::default();
+        let cached = s
+            .active
+            .as_deref()
+            .and_then(|tid| w.thread_cache.iter().find(|(id, _)| id == tid))
+            .map(|(_, pic)| pic.clone());
+        w.thread = match cached {
+            Some(picture) => Slot {
+                picture,
+                loading: false,
+                failed: false,
+            },
+            None => Slot::default(),
+        };
         if w.editor.as_ref().is_some_and(Editor::per_chat) {
             w.editor = None;
         }
@@ -118,8 +198,16 @@ pub fn sync(store: &Entity<AppStore>, cx: &mut App) {
     if account_changed {
         load(store.clone(), None, cx);
     }
-    if active.is_some() {
-        load(store.clone(), active, cx);
+    if let Some(tid) = active {
+        let has_cache = store
+            .read(cx)
+            .wallpaper
+            .thread_cache
+            .iter()
+            .any(|(id, _)| id == &tid);
+        if !has_cache {
+            load(store.clone(), Some(tid), cx);
+        }
     }
 }
 
@@ -148,6 +236,7 @@ fn load(store: Entity<AppStore>, tid: Option<String>, cx: &mut App) {
                 return;
             }
         }
+        let tid_key = tid.clone();
         let result = tokio_rt()
             .spawn_blocking(move || {
                 api::load_wallpaper(&uid, db_gen, tid.as_deref())
@@ -159,13 +248,103 @@ fn load(store: Entity<AppStore>, tid: Option<String>, cx: &mut App) {
             .unwrap_or(Err(()));
         store.update(cx, |s, cx| {
             if valid(s) {
+                let pic = result.as_ref().ok().cloned().flatten();
+                if let Some(ref tid) = tid_key {
+                    if result.is_ok() {
+                        s.wallpaper.cache_thread(tid, pic.clone());
+                    }
+                }
                 *s.wallpaper.slot(per_chat) = Slot {
                     loading: false,
                     failed: result.is_err(),
-                    picture: result.ok().flatten(),
+                    picture: pic,
                 };
                 cx.notify();
             }
+        });
+    })
+    .detach();
+}
+
+/// Áp dụng và lưu nhanh hình nền chung (Mặc định hoặc một mẫu SVG) ngay từ Thiết lập → Chung.
+pub fn quick_set_common(store: &Entity<AppStore>, preset: Option<Preset>, cx: &mut App) {
+    let store = store.clone();
+    let Some((uid, session, db_gen, seq, effects)) = store.update(cx, |s, cx| {
+        if !s.logged_in || s.my_uid.is_empty() || s.wallpaper.common.loading {
+            return None;
+        }
+        let w = &mut s.wallpaper;
+        if preset.is_none() && w.common.picture.is_none() && !w.common.failed {
+            return None;
+        }
+        if preset.is_some() && w.common_preset() == preset {
+            return None;
+        }
+        w.quick_seq = w.quick_seq.wrapping_add(1);
+        w.quick_saving = true;
+        let effects = w
+            .common
+            .picture
+            .as_ref()
+            .map(|p| p.effects)
+            .unwrap_or_default();
+        cx.notify();
+        Some((s.my_uid.clone(), s.session_gen, w.db_gen, w.quick_seq, effects))
+    }) else {
+        return;
+    };
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || match preset {
+                None => {
+                    api::save_wallpaper(&uid, db_gen, None, None).map_err(|_| ())?;
+                    Ok(None)
+                }
+                Some(id) => {
+                    let pic = Picture::render(id.svg().into(), effects).ok_or(())?;
+                    api::save_wallpaper(&uid, db_gen, None, Some(pic.source())).map_err(|_| ())?;
+                    Ok(Some(pic))
+                }
+            })
+            .await
+            .map_err(|_| ())?
+        })
+        .await
+        .unwrap_or(Err(()));
+
+        store.update(cx, |s, cx| {
+            let w = &mut s.wallpaper;
+            if !s.logged_in
+                || s.session_gen != session
+                || w.db_gen != db_gen
+                || api::wallpaper_db_gen() != db_gen
+                || w.uid != s.my_uid
+                || w.quick_seq != seq
+            {
+                return;
+            }
+            w.quick_saving = false;
+            match result {
+                Ok(picture) => {
+                    w.common = Slot {
+                        picture,
+                        ..Default::default()
+                    };
+                }
+                Err(()) => {
+                    s.show_toast(
+                        t(
+                            s.lang(),
+                            "Không lưu được hình nền",
+                            "Could not save wallpaper",
+                        ),
+                        true,
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
         });
     })
     .detach();
@@ -192,12 +371,19 @@ pub fn open(store: &Entity<AppStore>, tid: Option<String>, cx: &mut App) {
             return;
         }
         let draft = slot.picture.clone();
+        let effects = draft.as_ref().map(|p| p.effects).unwrap_or_default();
         w.edit_seq = w.edit_seq.wrapping_add(1);
-        w.editor = Some(Editor {
+        let mut editor = Editor {
             tid,
             draft,
+            effects,
             ..Default::default()
-        });
+        };
+        if let Some(ref pic) = editor.draft {
+            let initial = pic.clone();
+            editor.cache_picture(&initial);
+        }
+        w.editor = Some(editor);
         cx.notify();
     });
 }
@@ -222,40 +408,214 @@ pub enum Change {
 
 pub fn change(store: &Entity<AppStore>, change: Change, cx: &mut App) {
     let store = store.clone();
-    let Some((tid, draft, seq, session, uid, db_gen)) = store.update(cx, |s, cx| {
-        let w = &mut s.wallpaper;
-        let e = w.editor.as_mut()?;
-        if e.busy || (matches!(change, Change::Save) && !e.dirty) {
-            return None;
-        }
-        cx.notify();
-        match change {
-            Change::Reset => {
-                e.draft = None;
-                e.dirty = true;
+    // Xử lý Làm mờ (Blur) trực tiếp không khóa thanh kéo: coalescing theo blur_seq + cache 4 mức.
+    if let Change::Adjust(effects) = change {
+        let blur_job = store.update(cx, |s, cx| {
+            let w = &mut s.wallpaper;
+            let e = w.editor.as_mut()?;
+            if e.saving {
                 return None;
             }
-            Change::Adjust(effects) => {
-                let draft = e.draft.as_mut()?;
-                if effects.blur == draft.effects.blur {
-                    draft.effects = effects;
-                    e.dirty = true;
-                    return None;
+            e.effects = effects;
+            e.dirty = true;
+            let Some(current) = e.draft.clone() else {
+                cx.notify();
+                return None;
+            };
+            if current.rendered_blur() == effects.blur {
+                if let Some(d) = e.draft.as_mut() {
+                    d.effects = effects;
                 }
+                cx.notify();
+                return None;
             }
-            _ => {}
+            // Kiểm tra cache mức mờ trong phiên chỉnh (kéo qua lại tức thì 0ms).
+            if let Some(cached) = e.cached_blur(effects.blur, &current).cloned() {
+                e.blur_seq = e.blur_seq.wrapping_add(1);
+                e.draft = Some(cached.with_effects(effects));
+                cx.notify();
+                return None;
+            }
+            // Lưu ảnh đang có vào cache trước khi render mức mờ mới.
+            e.cache_picture(&current);
+            // Cập nhật ngay `draft.effects` để slider/badge/Save phản ánh giá trị mới nhất.
+            if let Some(d) = e.draft.as_mut() {
+                d.effects = effects;
+            }
+            e.blur_seq = e.blur_seq.wrapping_add(1);
+            cx.notify();
+            Some((
+                current,
+                effects,
+                w.edit_seq,
+                e.blur_seq,
+                s.session_gen,
+                s.my_uid.clone(),
+                w.db_gen,
+            ))
+        });
+
+        if let Some((base, target_effects, edit_seq, blur_seq, session, uid, db_gen)) = blur_job {
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let rendered = spawn_bg(async move {
+                    tokio::task::spawn_blocking(move || base.adjust(target_effects))
+                        .await
+                        .ok()
+                        .flatten()
+                })
+                .await
+                .ok()
+                .flatten();
+
+                let Some(rendered) = rendered else { return };
+                store.update(cx, |s, cx| {
+                    let w = &mut s.wallpaper;
+                    if !s.logged_in
+                        || s.session_gen != session
+                        || w.db_gen != db_gen
+                        || api::wallpaper_db_gen() != db_gen
+                        || w.uid != uid
+                        || w.edit_seq != edit_seq
+                    {
+                        return;
+                    }
+                    let Some(e) = &mut w.editor else { return };
+                    let same = e
+                        .draft
+                        .as_ref()
+                        .is_some_and(|d| d.same_source(&rendered));
+                    if !same {
+                        return;
+                    }
+                    e.cache_picture(&rendered);
+                    if e.blur_seq == blur_seq {
+                        let latest_effects = e
+                            .draft
+                            .as_ref()
+                            .map(|d| d.effects)
+                            .unwrap_or(target_effects);
+                        e.draft = Some(rendered.with_effects(latest_effects));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
-        e.busy = true;
-        e.saving = matches!(change, Change::Save);
-        Some((
-            e.tid.clone(),
-            e.draft.clone(),
-            w.edit_seq,
-            s.session_gen,
-            s.my_uid.clone(),
-            w.db_gen,
-        ))
-    }) else {
+        return;
+    }
+
+    // Đổi mẫu nền SVG mượt không bật `busy`: highlight ngay lập tức, không nháy nút Áp dụng.
+    if let Change::Preset(id) = change {
+        let preset_job = store.update(cx, |s, cx| {
+            let w = &mut s.wallpaper;
+            let e = w.editor.as_mut()?;
+            if e.saving {
+                return None;
+            }
+            let effects = e.effects;
+            e.pending_preset = Some(id);
+            e.dirty = true;
+            e.source_seq = e.source_seq.wrapping_add(1);
+            e.blur_seq = e.blur_seq.wrapping_add(1);
+            e.blur_cache.clear();
+            cx.notify();
+            Some((
+                effects,
+                w.edit_seq,
+                e.source_seq,
+                s.session_gen,
+                s.my_uid.clone(),
+                w.db_gen,
+            ))
+        });
+
+        if let Some((effects, edit_seq, source_seq, session, uid, db_gen)) = preset_job {
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let rendered = spawn_bg(async move {
+                    tokio::task::spawn_blocking(move || Picture::render(id.svg().into(), effects))
+                        .await
+                        .ok()
+                        .flatten()
+                })
+                .await
+                .ok()
+                .flatten();
+
+                let follow_up_blur = store.update(cx, |s, cx| {
+                    let w = &mut s.wallpaper;
+                    if !s.logged_in
+                        || s.session_gen != session
+                        || w.db_gen != db_gen
+                        || api::wallpaper_db_gen() != db_gen
+                        || w.uid != uid
+                        || w.edit_seq != edit_seq
+                    {
+                        return None;
+                    }
+                    let e = w.editor.as_mut()?;
+                    if e.source_seq != source_seq {
+                        return None;
+                    }
+                    e.pending_preset = None;
+                    if let Some(picture) = rendered {
+                        let latest_effects = e.effects;
+                        let needs_blur = latest_effects.blur != picture.rendered_blur();
+                        let pic = picture.with_effects(latest_effects);
+                        e.cache_picture(&pic);
+                        e.draft = Some(pic);
+                        cx.notify();
+                        return needs_blur.then_some(latest_effects);
+                    }
+                    None
+                });
+                if let Some(latest_effects) = follow_up_blur {
+                    cx.update(|cx| self::change(&store, Change::Adjust(latest_effects), cx));
+                }
+            })
+            .detach();
+        }
+        return;
+    }
+
+    let Some((tid, draft, editor_effects, pending_preset, seq, source_seq, session, uid, db_gen)) =
+        store.update(cx, |s, cx| {
+            let w = &mut s.wallpaper;
+            let e = w.editor.as_mut()?;
+            if e.saving || (matches!(change, Change::Save) && !e.dirty) {
+                return None;
+            }
+            if matches!(change, Change::Pick) && e.picking {
+                return None;
+            }
+            cx.notify();
+            if matches!(change, Change::Reset) {
+                e.draft = None;
+                e.effects = Effects::default();
+                e.pending_preset = None;
+                e.dirty = true;
+                e.source_seq = e.source_seq.wrapping_add(1);
+                e.blur_cache.clear();
+                e.blur_seq = e.blur_seq.wrapping_add(1);
+                return None;
+            }
+            if matches!(change, Change::Pick) {
+                e.picking = true;
+            } else if matches!(change, Change::Save) {
+                e.saving = true;
+            }
+            Some((
+                e.tid.clone(),
+                e.draft.clone(),
+                e.effects,
+                e.pending_preset,
+                w.edit_seq,
+                e.source_seq,
+                s.session_gen,
+                s.my_uid.clone(),
+                w.db_gen,
+            ))
+        })
+    else {
         return;
     };
     let title = t(store.read(cx).lang(), "Chọn hình nền", "Choose wallpaper");
@@ -273,20 +633,24 @@ pub fn change(store: &Entity<AppStore>, change: Change, cx: &mut App) {
                 None
             };
             tokio::task::spawn_blocking(move || match change {
-                Change::Preset(id) => {
-                    let effects = draft.map(|p| p.effects).unwrap_or_default();
-                    Picture::render(id.svg().into(), effects)
-                        .map(Some)
-                        .ok_or(())
-                }
                 Change::Pick => Picture::import(&path.ok_or(())?).map(Some).ok_or(()),
-                Change::Adjust(effects) => draft.ok_or(())?.adjust(effects).map(Some).ok_or(()),
                 Change::Save => {
-                    let value = draft.as_ref().map(Picture::source);
+                    let final_pic = if let Some(preset) = pending_preset {
+                        Some(Picture::render(preset.svg().into(), editor_effects).ok_or(())?)
+                    } else {
+                        match draft {
+                            Some(p) if p.rendered_blur() != editor_effects.blur => {
+                                Some(p.adjust(editor_effects).ok_or(())?)
+                            }
+                            Some(p) => Some(p.with_effects(editor_effects)),
+                            None => None,
+                        }
+                    };
+                    let value = final_pic.as_ref().map(Picture::source);
                     api::save_wallpaper(&uid, db_gen, tid.as_deref(), value).map_err(|_| ())?;
-                    Ok(draft)
+                    Ok(final_pic)
                 }
-                Change::Reset => unreachable!(),
+                Change::Preset(_) | Change::Adjust(_) | Change::Reset => unreachable!(),
             })
             .await
             .map_err(|_| ())?
@@ -305,11 +669,19 @@ pub fn change(store: &Entity<AppStore>, change: Change, cx: &mut App) {
                 return;
             }
             let Some(e) = &mut w.editor else { return };
-            e.busy = false;
-            e.saving = false;
+            if matches!(change, Change::Pick) {
+                e.picking = false;
+            }
+            if matches!(change, Change::Save) {
+                e.saving = false;
+            }
             match result {
                 Ok(picture) if matches!(change, Change::Save) => {
                     let per_chat = e.per_chat();
+                    let saved_tid = e.tid.clone();
+                    if let Some(tid) = saved_tid {
+                        w.cache_thread(&tid, picture.clone());
+                    }
                     *w.slot(per_chat) = Slot {
                         picture,
                         ..Default::default()
@@ -317,8 +689,16 @@ pub fn change(store: &Entity<AppStore>, change: Change, cx: &mut App) {
                     w.editor = None;
                 }
                 Ok(Some(picture)) => {
-                    e.draft = Some(picture);
-                    e.dirty = true;
+                    if e.source_seq == source_seq {
+                        e.pending_preset = None;
+                        e.source_seq = e.source_seq.wrapping_add(1);
+                        e.blur_cache.clear();
+                        e.blur_seq = e.blur_seq.wrapping_add(1);
+                        e.cache_picture(&picture);
+                        e.effects = picture.effects;
+                        e.draft = Some(picture);
+                        e.dirty = true;
+                    }
                 }
                 Ok(None) => {}
                 Err(()) => {

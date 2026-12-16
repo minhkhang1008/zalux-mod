@@ -13,7 +13,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Entity, SharedString, Window, div, px};
+use crate::ui::zoom::px;
+use gpui::{AnyElement, App, Entity, SharedString, Window, div};
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;

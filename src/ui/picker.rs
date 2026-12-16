@@ -23,10 +23,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnyElement, App, AsyncApp, Context, Entity, Focusable as _, FontWeight, ImageSource,
     MouseButton, ObjectFit, Render, RenderImage, ScrollHandle, SharedString, Subscription, Window,
-    div, img, point, px,
+    div, img, point,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -2359,8 +2360,8 @@ impl Render for PickerView {
         // Tự động khoá/kẹp kích thước khung chọn Sticker/Emoji/GIF theo vùng khả dụng của khung chat
         // để khi cửa sổ hẹp (kiểu điện thoại / chia đôi màn hình) không bao giờ bị tràn ra ngoài.
         let vp = window.viewport_size();
-        let vw = f32::from(vp.width);
-        let vh = f32::from(vp.height);
+        let vw = logical(vp.width);
+        let vh = logical(vp.height);
         let side_w = if vw > 100.0 && vw < 900.0 {
             0.0
         } else if vw > 100.0 && vw < 1060.0 {

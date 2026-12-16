@@ -2811,6 +2811,7 @@ impl LightboxState {
 #[derive(Clone, Debug)]
 pub enum AppEvent {
     StateChanged,
+    ZoomChanged,
     ScrollChatBottom,
     ScrollChatToIndex(usize),
     ScrollSidebarTop,

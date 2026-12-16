@@ -1,16 +1,20 @@
 //! Hộp thoại Thiết lập Zalux trên GPUI (5 tab:
 //! Chung · Riêng tư · Âm thanh · Phản hồi nhanh · Hệ thống) + modal Đồng bộ lịch sử.
 
+mod font_picker;
+
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::ui::stepped_slider::{Scale, SteppedSlider};
+use crate::ui::zoom::{self, logical, px};
 use gpui::{
     AnyElement, App, AsyncApp, Bounds, Context, ElementId, Entity, FontWeight, ImageSource,
     MouseButton, ObjectFit, Pixels, Render, ScrollHandle, SharedString, Subscription, Window,
-    canvas, div, img, linear_color_stop, linear_gradient, px, relative,
+    canvas, div, img, linear_color_stop, linear_gradient, relative,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -86,6 +90,7 @@ fn apply_shell_patch(
 ) {
     let next = SystemManager::update_shell_settings(patch);
     let theme_now = next.theme.clone();
+    crate::ui::theme::set_oled_dark(next.oled_dark);
     crate::ui::theme::set_ui_font_pref(&next.font_family);
     crate::ui::theme::set_primary_color(&next.primary_color);
     store.update(cx, |s, cx| {
@@ -461,7 +466,9 @@ fn seg_btn(
     };
     let mut btn = div()
         .id(id)
-        .flex_1()
+        // Chia phần dư sau khi đủ chỗ cho icon và nhãn dài như “Hệ thống”.
+        .when(opt_icon.is_some(), |d| d.flex_auto())
+        .when(opt_icon.is_none(), |d| d.flex_1())
         .min_w_0()
         .h(px(26.0))
         .px(px(7.0))
@@ -499,21 +506,124 @@ fn seg_btn(
     btn.child(label).into_any_element()
 }
 
+// Đảo chiều từ vị trí hiện tại nếu người dùng đổi chế độ liên tiếp.
+#[derive(Default)]
+struct ToggleMotion {
+    start: Option<Instant>,
+    from: f32,
+    target: f32,
+}
+
+impl ToggleMotion {
+    fn sample(&mut self, enabled: bool, now: Instant, duration_ms: f32) -> f32 {
+        let target = if enabled { 1.0 } else { 0.0 };
+        let Some(start) = self.start else {
+            self.start = Some(now);
+            self.from = target;
+            self.target = target;
+            return target;
+        };
+        let t = (now.duration_since(start).as_secs_f32() * 1000.0 / duration_ms).min(1.0);
+        let value = if t >= 1.0 {
+            self.target
+        } else {
+            self.from + (self.target - self.from) * gpui::ease_out_quint()(t)
+        };
+        if target != self.target {
+            self.from = value;
+            self.target = target;
+            self.start = Some(now);
+        }
+        value
+    }
+}
+
+fn oled_slot(store: Entity<AppStore>, lang: Lang, pal: Palette, reveal: f32, level: f32) -> AnyElement {
+    let tip = t(
+        lang,
+        "Đen thuần OLED · Dùng nền đen tuyệt đối khi giao diện tối",
+        "OLED black · Use a pure black background in dark mode",
+    );
+    let glyph = gpui::svg()
+        .path(crate::ui::icons::icon_path(IconKind::Contrast))
+        .size(px(14.5))
+        .text_color(pal.muted.blend(hex(0xffffff).opacity(level)))
+        .with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI * level)));
+    let button = div()
+        .id("set-oled-dark")
+        .size(px(26.0))
+        .flex_shrink_0()
+        .rounded(px(6.5))
+        .border_1()
+        .border_color(pal.accent_border.opacity(level))
+        .bg(pal.accent_soft.opacity(level))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(pal.is_dark, |d| {
+            d.cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .hover(move |s| {
+                    if pal.is_oled { s.border_color(pal.accent) } else { s.bg(pal.surface3) }
+                })
+                .active(|s| s.opacity(0.68))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    apply_shell_patch(&store, json!({ "oled_dark": !pal.is_oled }), Some(window), cx);
+                })
+        })
+        .child(glyph);
+
+    // 26 + 4 + 1 + 1 px. Bù cả gap 3px của thanh khi thu gọn.
+    div()
+        .w(px(32.0 * reveal))
+        .h(px(26.0))
+        .mr(px(-3.0 * (1.0 - reveal)))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .opacity(reveal)
+        .flex()
+        .items_center()
+        .child(button)
+        .child(div().flex_shrink_0().ml(px(4.0)).w(px(1.0)).h(px(14.0)).bg(pal.border_strong))
+        .into_any_element()
+}
+
+// Flip the picker above its button when zoom leaves too little room below.
+fn picker_overlay(popup: impl IntoElement, offset: Pixels, priority: usize) -> impl IntoElement {
+    let picker = gpui::anchored()
+        .anchor(gpui::Anchor::TopRight)
+        .offset(gpui::point(px(0.0), offset))
+        .child(popup);
+    gpui::deferred(div().absolute().top_0().right_0().child(picker)).with_priority(priority)
+}
+
+fn appearance_icon(kind: IconKind, pal: Palette) -> gpui::Div {
+    div()
+        .size(px(26.0))
+        .rounded(px(7.5))
+        .bg(pal.accent_soft)
+        .border_1()
+        .border_color(pal.accent_border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(icon(kind, 14.0, pal.accent_fg))
+}
+
+const APPEARANCE_CONTROL_WIDTH: f32 = 282.0;
+
 fn grouped_seg_row(
     kind: IconKind,
     title: &'static str,
     with_top_divider: bool,
     pal: Palette,
+    leading: Option<AnyElement>,
     options: Vec<AnyElement>,
 ) -> AnyElement {
-    let pill_bg = if pal.is_dark {
-        hexa(0x080c14, 0.55)
-    } else {
-        pal.surface2
-    };
+    let pill_bg = pal.control_track;
     let mut seg_wrap = div()
-        .w(px(282.0))
-        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(3.0))
@@ -521,11 +631,21 @@ fn grouped_seg_row(
         .rounded(px(9.0))
         .bg(pill_bg)
         .border_1()
-        .border_color(pal.border);
+        .border_color(pal.border)
+        .children(leading);
     for opt in options {
         seg_wrap = seg_wrap.child(opt);
     }
+    appearance_row(kind, title, with_top_divider, pal, seg_wrap)
+}
 
+fn appearance_row(
+    kind: IconKind,
+    title: &'static str,
+    with_top_divider: bool,
+    pal: Palette,
+    control: gpui::Div,
+) -> AnyElement {
     div()
         .w_full()
         .px(px(12.0))
@@ -534,6 +654,7 @@ fn grouped_seg_row(
             d.border_t_1().border_color(pal.line_soft)
         })
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(10.0))
@@ -543,19 +664,7 @@ fn grouped_seg_row(
                 .items_center()
                 .gap(px(9.0))
                 .min_w_0()
-                .child(
-                    div()
-                        .size(px(26.0))
-                        .rounded(px(7.5))
-                        .bg(pal.accent_soft)
-                        .border_1()
-                        .border_color(pal.accent_border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(icon(kind, 14.0, pal.accent_fg)),
-                )
+                .child(appearance_icon(kind, pal))
                 .child(
                     div()
                         .text_size(px(12.5))
@@ -564,7 +673,12 @@ fn grouped_seg_row(
                         .child(title),
                 ),
         )
-        .child(seg_wrap)
+        .child(
+            control
+                .w(px(APPEARANCE_CONTROL_WIDTH))
+                .max_w_full()
+                .flex_shrink_0(),
+        )
         .into_any_element()
 }
 
@@ -724,6 +838,8 @@ pub struct SettingsModalView {
     store: Entity<AppStore>,
     tab: SettingsTab,
     was_open: bool,
+    oled_reveal: ToggleMotion,
+    oled_switch: ToggleMotion,
     sound_sub: usize, // 0 = Nhạc chuông, 1 = Thông báo
     playing_file: Option<String>,
     playing_seq: u64,
@@ -734,6 +850,7 @@ pub struct SettingsModalView {
     release_preview_open: bool,
     release_diff_only: bool,
     selected_release_tag: Option<String>,
+    font_picker: font_picker::Picker,
     font_dropdown_open: bool,
     font_closed_at: Option<std::time::Instant>,
     sidebar_config_open: bool,
@@ -837,6 +954,7 @@ impl SettingsModalView {
                 this.release_preview_open = false;
                 this.ai_subview_open = false;
                 this.ai_status_msg = None;
+                this.font_picker.cancel();
                 this.font_dropdown_open = false;
                 this.sidebar_config_open = false;
                 this.primary_hex_open = false;
@@ -911,6 +1029,8 @@ impl SettingsModalView {
             store,
             tab: SettingsTab::General,
             was_open: false,
+            oled_reveal: ToggleMotion::default(),
+            oled_switch: ToggleMotion::default(),
             sound_sub: 0,
             playing_file: None,
             playing_seq: 0,
@@ -921,6 +1041,7 @@ impl SettingsModalView {
             release_preview_open: false,
             release_diff_only: true,
             selected_release_tag: None,
+            font_picker: Default::default(),
             font_dropdown_open: false,
             font_closed_at: None,
             sidebar_config_open: false,
@@ -1123,6 +1244,7 @@ impl SettingsModalView {
         self.release_preview_open = false;
         self.ai_subview_open = false;
         self.ai_status_msg = None;
+        self.font_picker.cancel();
         self.font_dropdown_open = false;
         self.sidebar_config_open = false;
         self.primary_hex_open = false;
@@ -1149,6 +1271,7 @@ impl SettingsModalView {
         if tab != SettingsTab::QuickReply {
             self.editing_qr_idx = None;
         }
+        self.font_picker.cancel();
         self.font_dropdown_open = false;
         self.sidebar_config_open = false;
         self.primary_hex_open = false;
@@ -1863,11 +1986,7 @@ impl SettingsModalView {
         let cur_drop_col = cfg.sidebar_droplet_color.as_str();
         let cur_ttl = cfg.sidebar_bubble_ttl_ms;
 
-        let pill_bg = if pal.is_dark {
-            hexa(0x080c14, 0.55)
-        } else {
-            pal.surface2
-        };
+        let pill_bg = pal.control_track;
 
         let st_m_click = self.store.clone();
         let st_m_hover = self.store.clone();
@@ -2740,6 +2859,7 @@ impl SettingsModalView {
 
     fn render_general_tab(
         &self,
+        oled: Option<AnyElement>,
         lang: Lang,
         cfg: &window_state::ShellSettings,
         pal: Palette,
@@ -2747,7 +2867,6 @@ impl SettingsModalView {
     ) -> AnyElement {
         let cur_lang = lang.code();
         let cur_theme = cfg.theme.clone();
-        let cur_font = cfg.font_size.clone();
         let cur_font_fam = cfg.font_family.clone();
 
         let st_th_dark = self.store.clone();
@@ -2756,16 +2875,12 @@ impl SettingsModalView {
         let st_wallpaper = self.store.clone();
         let st_lang_vi = self.store.clone();
         let st_lang_en = self.store.clone();
-        let st_ff_sys = self.store.clone();
-        let st_ff_inter = self.store.clone();
-        let st_ff_bvp = self.store.clone();
-        let st_fn_sm = self.store.clone();
-        let st_fn_md = self.store.clone();
-        let st_fn_lg = self.store.clone();
         let st_enter = self.store.clone();
         let st_noti = self.store.clone();
         let st_preview = self.store.clone();
         let st_focus = self.store.clone();
+        let zoom_store = self.store.clone();
+        let zoom_label = t(lang, "Tỷ lệ hiển thị", "App zoom");
 
         let appearance_group = div()
             .w_full()
@@ -2781,6 +2896,7 @@ impl SettingsModalView {
                 t(lang, "Ngôn ngữ", "Language"),
                 false,
                 pal,
+                None,
                 vec![
                     seg_btn(
                         "set-lang-vi",
@@ -2826,6 +2942,7 @@ impl SettingsModalView {
                 t(lang, "Giao diện", "Theme"),
                 true,
                 pal,
+                oled,
                 vec![
                     seg_btn(
                         "set-theme-dark",
@@ -2874,9 +2991,179 @@ impl SettingsModalView {
                     ),
                 ],
             ))
+            // 3. Hình nền chung: 1 hàng chọn nhanh (Mặc định gạch chéo + 5 mẫu SVG) + nút Chi tiết
+            .child({
+                let (is_default, active_preset, is_custom, wall_busy) = {
+                    let s = self.store.read(cx);
+                    let w = &s.wallpaper;
+                    (
+                        w.common_is_default(),
+                        w.common_preset(),
+                        w.common_is_custom(),
+                        w.common_busy() || !s.logged_in,
+                    )
+                };
+                let st_def = self.store.clone();
+                let def_tip = t(lang, "Mặc định", "Default");
+                let mut wall_swatches = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("set-wall-default")
+                            .size(px(26.0))
+                            .rounded(px(7.0))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(pal.border_strong)
+                            .when(is_default, |d| {
+                                d.border_2().border_color(pal.accent).p(px(1.5))
+                            })
+                            .tooltip(move |window, cx| Tooltip::new(def_tip).build(window, cx))
+                            .when(!wall_busy && !is_default, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |s| s.border_color(pal.accent))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::app::wallpaper::quick_set_common(&st_def, None, cx);
+                                    })
+                            })
+                            .child(crate::ui::wallpaper::default_swatch_graphic(
+                                if is_default { 4.5 } else { 6.0 },
+                            )),
+                    );
+
+                for (i, preset) in crate::app::wallpaper::Preset::ALL.into_iter().enumerate() {
+                    let selected = active_preset == Some(preset);
+                    let tip = crate::ui::wallpaper::preset_title(preset, lang);
+                    let st_p = self.store.clone();
+                    wall_swatches = wall_swatches.child(
+                        div()
+                            .id(("set-wall-preset", i))
+                            .size(px(26.0))
+                            .rounded(px(7.0))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(pal.border_strong)
+                            .when(selected, |d| {
+                                d.border_2().border_color(pal.accent).p(px(1.5))
+                            })
+                            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                            .when(!wall_busy && !selected, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |s| s.border_color(pal.accent))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::app::wallpaper::quick_set_common(
+                                            &st_p,
+                                            Some(preset),
+                                            cx,
+                                        );
+                                    })
+                            })
+                            .child(
+                                img(crate::ui::wallpaper::preset_thumb(i))
+                                    .size_full()
+                                    .rounded(px(if selected { 4.5 } else { 6.0 }))
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                    );
+                }
+
+                div()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(pal.line_soft)
+                    .px(px(12.0))
+                    .py(px(5.5))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .size(px(26.0))
+                                    .rounded(px(7.5))
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon(IconKind::Image, 14.0, pal.accent_fg)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Hình nền", "Wallpaper")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(282.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(wall_swatches)
+                            .child(
+                                div()
+                                    .id("set-wallpaper")
+                                    .h(px(28.0))
+                                    .px(px(8.5))
+                                    .rounded(px(8.0))
+                                    .bg(pal.surface2)
+                                    .border_1()
+                                    .border_color(if is_custom {
+                                        pal.accent
+                                    } else {
+                                        pal.border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text2)
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(pal.surface3)
+                                            .border_color(pal.border_strong)
+                                            .text_color(pal.text)
+                                    })
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(t(
+                                            lang,
+                                            "Tuỳ chỉnh ảnh nền, độ đậm, độ sáng & làm mờ",
+                                            "Customize image, opacity, brightness & blur",
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::app::wallpaper::open(&st_wallpaper, None, cx);
+                                    })
+                                    .child(icon(IconKind::Settings, 13.0, pal.accent_fg))
+                                    .child(t(lang, "Chi tiết", "Details")),
+                            ),
+                    )
+            })
             // 3. Phông chữ giao diện dạng Dropdown popup nổi gọn gàng (cùng bề rộng với nút chọn, không đẩy bố cục)
             .child({
-                let font_choices: [(&'static str, &'static str); 3] = [
+                let font_choices = [
                     (
                         "system",
                         #[cfg(target_os = "windows")]
@@ -2889,7 +3176,10 @@ impl SettingsModalView {
                     ("inter", "Inter"),
                     ("be_vietnam_pro", "Be Vietnam Pro"),
                 ];
-                let active_key = if cur_font_fam.is_empty() {
+                let custom = crate::ui::theme::custom_font::is_custom(&cur_font_fam);
+                let active_key = if cur_font_fam.is_empty()
+                    || (custom && crate::ui::theme::custom_font::family().is_none())
+                {
                     "system"
                 } else {
                     cur_font_fam.as_str()
@@ -2899,6 +3189,11 @@ impl SettingsModalView {
                     .find(|(k, _)| *k == active_key)
                     .map(|(_, l)| *l)
                     .unwrap_or(t(lang, "Hệ thống", "System"));
+                let active_label = if custom && active_key != "system" {
+                    crate::ui::theme::current_ui_font_family()
+                } else {
+                    SharedString::from(active_label)
+                };
                 let dd_open = self.font_dropdown_open;
                 let view_toggle = cx.entity().clone();
                 let view_out = cx.entity().clone();
@@ -2915,11 +3210,7 @@ impl SettingsModalView {
                             .h(px(30.0))
                             .px(px(10.0))
                             .rounded(px(8.0))
-                            .bg(if pal.is_dark {
-                                hexa(0x080c14, 0.55)
-                            } else {
-                                pal.surface2
-                            })
+                            .bg(pal.control_track)
                             .border_1()
                             .border_color(if dd_open { pal.accent } else { pal.border })
                             .flex()
@@ -2942,6 +3233,9 @@ impl SettingsModalView {
                                         return;
                                     }
                                     this.font_dropdown_open = !this.font_dropdown_open;
+                                    if this.font_dropdown_open {
+                                        this.load_font_choices(cx);
+                                    }
                                     cx.notify();
                                 });
                             })
@@ -2967,13 +3261,9 @@ impl SettingsModalView {
                     );
 
                 if dd_open {
-                    let st_choices = [st_ff_sys, st_ff_inter, st_ff_bvp];
-                    let mut popup = div()
+                    let popup = div()
                         .id("set-font-dd-popup")
                         .occlude()
-                        .absolute()
-                        .top(px(34.0))
-                        .right_0()
                         .w(dd_w)
                         .p(px(4.0))
                         .rounded(px(10.0))
@@ -2996,14 +3286,24 @@ impl SettingsModalView {
                                 }
                             });
                         });
-                    for ((fkey, flabel), st_pick) in
-                        font_choices.into_iter().zip(st_choices.into_iter())
+                    let mut list = div()
+                        .id("set-font-list")
+                        .max_h(px(202.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    let saved = self.font_picker.choices.as_deref().unwrap_or_default();
+                    for (fkey, flabel) in font_choices.into_iter()
+                        .chain(saved.iter().map(|c| (c.key.as_str(), c.name.as_str())))
                     {
                         let is_sel = active_key == fkey;
+                        let fkey = fkey.to_owned();
                         let view_close = cx.entity().clone();
-                        popup = popup.child(
+                        list = list.child(
                             div()
                                 .id(SharedString::from(format!("set-ff-opt-{fkey}")))
+                                .flex_shrink_0()
                                 .w_full()
                                 .px(px(9.0))
                                 .py(px(6.5))
@@ -3019,18 +3319,9 @@ impl SettingsModalView {
                                 .gap(px(6.0))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(pal.surface2))
-                                .on_click(move |_, window, cx| {
+                                .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
-                                    apply_shell_patch(
-                                        &st_pick,
-                                        json!({ "font_family": fkey }),
-                                        Some(window),
-                                        cx,
-                                    );
-                                    view_close.update(cx, |this, cx| {
-                                        this.font_dropdown_open = false;
-                                        cx.notify();
-                                    });
+                                    view_close.update(cx, |this, cx| this.select_font(Some(fkey.clone()), cx));
                                 })
                                 .child(
                                     div()
@@ -3048,14 +3339,43 @@ impl SettingsModalView {
                                             pal.text
                                         })
                                         .truncate()
-                                        .child(flabel),
+                                        .child(flabel.to_owned()),
                                 )
                                 .when(is_sel, |d| {
                                     d.child(icon(IconKind::Check, 13.5, pal.accent_fg))
                                 }),
                         );
                     }
-                    dd_wrap = dd_wrap.child(gpui::deferred(popup).with_priority(72));
+                    let view_add = cx.entity();
+                    let popup = popup.child(list).child(
+                        div()
+                            .border_t_1()
+                            .border_color(pal.line_soft)
+                            .pt(px(3.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("set-font-add")
+                                    .rounded(px(7.0))
+                                    .px(px(9.0))
+                                    .py(px(6.5))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface2))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        view_add.update(cx, |this, cx| this.select_font(None, cx));
+                                    })
+                                    .child(icon(IconKind::Plus, 14.0, pal.muted))
+                                    .child(t(lang, "Thêm phông chữ…", "Add font…")),
+                            ),
+                    );
+                    dd_wrap = dd_wrap.child(picker_overlay(popup, px(34.0), 72));
                 }
 
                 div()
@@ -3097,59 +3417,29 @@ impl SettingsModalView {
                     )
                     .child(dd_wrap)
             })
-            // 4. Cỡ chữ tin nhắn (Nhỏ / Vừa / Lớn)
-            .child(grouped_seg_row(
-                IconKind::Sliders,
-                t(lang, "Cỡ chữ tin nhắn", "Font size"),
+            // 4. Tỷ lệ hiển thị
+            .child(appearance_row(
+                IconKind::ZoomIn,
+                zoom_label,
                 true,
                 pal,
-                vec![
-                    seg_btn(
-                        "set-font-sm",
-                        None,
-                        t(lang, "Nhỏ", "Small"),
-                        cur_font == "sm" || cur_font == "small",
-                        pal,
-                        move |window, cx| {
-                            apply_shell_patch(
-                                &st_fn_sm,
-                                json!({ "font_size": "sm" }),
-                                Some(window),
-                                cx,
-                            );
-                        },
-                    ),
-                    seg_btn(
-                        "set-font-md",
-                        None,
-                        t(lang, "Vừa", "Medium"),
-                        cur_font == "md" || cur_font == "medium" || cur_font.is_empty(),
-                        pal,
-                        move |window, cx| {
-                            apply_shell_patch(
-                                &st_fn_md,
-                                json!({ "font_size": "md" }),
-                                Some(window),
-                                cx,
-                            );
-                        },
-                    ),
-                    seg_btn(
-                        "set-font-lg",
-                        None,
-                        t(lang, "Lớn", "Large"),
-                        cur_font == "lg" || cur_font == "large",
-                        pal,
-                        move |window, cx| {
-                            apply_shell_patch(
-                                &st_fn_lg,
-                                json!({ "font_size": "lg" }),
-                                Some(window),
-                                cx,
-                            );
-                        },
-                    ),
-                ],
+                div().child(SteppedSlider {
+                    id: "set-ui-zoom".into(),
+                    label: zoom_label,
+                    inline: true,
+                    percent_input_max: Some(window_state::ShellSettings::MAX_ZOOM),
+                    scale: Scale::Progressive,
+                    steps: window_state::ShellSettings::ZOOM_STEPS,
+                    value: cfg.ui_zoom,
+                    default: window_state::ShellSettings::DEFAULT_ZOOM,
+                    format: |value, _| format!("{value}%"),
+                    // Keep the track stationary while dragging. Apply the scale on release.
+                    release_only: true,
+                    disabled: false,
+                    pal,
+                    lang,
+                    on_change: Rc::new(move |value, cx| zoom::set_percent(&zoom_store, value, cx)),
+                }),
             ))
             // 5. Màu chủ đạo (Primary) kèm chọn mã màu tuỳ chỉnh
             .child({
@@ -3409,9 +3699,6 @@ impl SettingsModalView {
 
                     let pop = div()
                         .id("set-pri-hex-popover")
-                        .absolute()
-                        .top(px(30.0))
-                        .right(px(0.0))
                         .w(px(236.0))
                         .p(px(10.0))
                         .rounded(px(12.0))
@@ -3521,7 +3808,7 @@ impl SettingsModalView {
                                         .child(t(lang, "Xong", "Done")),
                                 ),
                         );
-                    hex_wrap = hex_wrap.child(gpui::deferred(pop).with_priority(74));
+                    hex_wrap = hex_wrap.child(picker_overlay(pop, px(30.0), 74));
                 }
 
                 div()
@@ -3563,7 +3850,7 @@ impl SettingsModalView {
                     )
                     .child(
                         div()
-                            .w(px(282.0))
+                            .w(px(APPEARANCE_CONTROL_WIDTH))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -3579,11 +3866,7 @@ impl SettingsModalView {
                 let st_sb_click = self.store.clone();
                 let st_sb_hover = self.store.clone();
                 let view_open_cfg = cx.entity().clone();
-                let pill_bg = if pal.is_dark {
-                    hexa(0x080c14, 0.55)
-                } else {
-                    pal.surface2
-                };
+                let pill_bg = pal.control_track;
                 div()
                     .w_full()
                     .border_t_1()
@@ -3623,7 +3906,7 @@ impl SettingsModalView {
                     )
                     .child(
                         div()
-                            .w(px(282.0))
+                            .w(px(APPEARANCE_CONTROL_WIDTH))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -3814,39 +4097,10 @@ impl SettingsModalView {
             .flex()
             .flex_col()
             .gap(px(4.5))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(section_title(
-                        t(lang, "Giao diện & hiển thị", "Appearance & display"),
-                        pal,
-                    ))
-                    .child(
-                        div()
-                            .id("set-wallpaper")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .h(px(26.0))
-                            .px(px(9.0))
-                            .rounded(px(7.5))
-                            .bg(pal.surface2)
-                            .border_1()
-                            .border_color(pal.border)
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.accent_fg)
-                            .hover(move |s| s.bg(pal.surface3).border_color(pal.border_strong))
-                            .child(icon(IconKind::Image, 13.0, pal.accent_fg))
-                            .child(t(lang, "Hình nền", "Wallpaper"))
-                            .on_click(move |_, _, cx| {
-                                crate::app::wallpaper::open(&st_wallpaper, None, cx);
-                            }),
-                    ),
-            )
+            .child(section_title(
+                t(lang, "Giao diện & hiển thị", "Appearance & display"),
+                pal,
+            ))
             .child(appearance_group)
             .child(
                 div()
@@ -4260,11 +4514,7 @@ impl SettingsModalView {
                         .gap(px(3.0))
                         .p(px(3.0))
                         .rounded(px(9.0))
-                        .bg(if pal.is_dark {
-                            hexa(0x080c14, 0.55)
-                        } else {
-                            pal.surface2
-                        })
+                        .bg(pal.control_track)
                         .border_1()
                         .border_color(pal.border);
                     for minutes in INTERVALS {
@@ -7470,6 +7720,8 @@ impl Render for SettingsModalView {
             return div().into_any_element();
         }
         if !self.was_open {
+            self.oled_reveal = ToggleMotion::default();
+            self.oled_switch = ToggleMotion::default();
             self.was_open = true;
             if let Some(idx) = target_tab {
                 self.tab = SettingsTab::from_index(idx);
@@ -7550,7 +7802,16 @@ impl Render for SettingsModalView {
             });
         }
 
-        let pal = palette(&cfg.theme);
+        let mut pal = palette(&cfg.theme);
+        let now = Instant::now();
+        let reveal = self.oled_reveal.sample(pal.is_dark, now, 220.0);
+        let level = self.oled_switch.sample(cfg.oled_dark, now, 250.0);
+        if reveal != self.oled_reveal.target || level != self.oled_switch.target {
+            window.request_animation_frame();
+        }
+        if pal.is_dark && level != self.oled_switch.target {
+            pal = crate::ui::theme::transition_oled_surfaces(pal, level);
+        }
         let has_update_notice = update_state.has_update_notice();
         let update_ready = matches!(update_state.phase, UpdatePhase::ReadyToRestart { .. });
 
@@ -7622,10 +7883,10 @@ impl Render for SettingsModalView {
             );
 
         // Sleek 5-segment horizontal pill tab bar (`.za-tabs`)
-        let tabs_track_bg = if pal.is_dark {
+        let tabs_track_bg = if pal.is_dark && !pal.is_oled {
             hexa(0x080c14, 0.72)
         } else {
-            pal.surface2
+            pal.control_track
         };
         let mut tab_bar = div()
             .mx(px(16.0))
@@ -7717,7 +7978,11 @@ impl Render for SettingsModalView {
         }
 
         let body: AnyElement = match self.tab {
-            SettingsTab::General => self.render_general_tab(lang, &cfg, pal, cx),
+            SettingsTab::General => {
+                let oled = (reveal > 0.0)
+                    .then(|| oled_slot(self.store.clone(), lang, pal, reveal, level));
+                self.render_general_tab(oled, lang, &cfg, pal, cx)
+            }
             SettingsTab::Privacy => {
                 self.render_privacy_tab(lang, &cfg, hidden_pin_count, pal, cx)
             }
@@ -7726,8 +7991,8 @@ impl Render for SettingsModalView {
             SettingsTab::System => self.render_system_tab(lang, &cfg, &update_state, pal, cx),
         };
 
-        let vp_h = f32::from(window.viewport_size().height);
-        let modal_h = (vp_h - 68.0).clamp(560.0, 760.0);
+        let vp_h = logical(window.viewport_size().height);
+        let modal_h = (vp_h - 68.0).clamp(200.0, 760.0);
 
         if self.ai_subview_open {
             return self.render_ai_subview(lang, &cfg, modal_h, pal, window, cx);
@@ -7740,6 +8005,7 @@ impl Render for SettingsModalView {
         let card = div()
             .relative()
             .w(px(580.0))
+            .max_w_full()
             .h(px(modal_h))
             .max_h(px(780.0))
             .rounded(px(16.0))
@@ -8208,4 +8474,25 @@ pub fn render_sync_modal(
         },
         card,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oled_motion_starts_at_rest_and_reverses_without_jumping() {
+        let mut motion = ToggleMotion::default();
+        let start = Instant::now();
+        assert_eq!(motion.sample(true, start, 220.0), 1.0);
+        assert_eq!(motion.sample(false, start, 220.0), 1.0);
+        let mid = start + Duration::from_millis(55);
+        let partial = motion.sample(false, mid, 220.0);
+        assert!(partial > 0.0 && partial < 1.0);
+        assert_eq!(motion.sample(true, mid, 220.0), partial);
+        let end = mid + Duration::from_millis(220);
+        assert_eq!(motion.sample(true, end, 220.0), 1.0);
+        motion.sample(false, end, 220.0);
+        assert_eq!(motion.sample(false, end + Duration::from_millis(220), 220.0), 0.0);
+    }
 }

@@ -8,9 +8,10 @@
 use std::collections::HashSet;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnyElement, AsyncApp, Context, ElementId, Entity, FontWeight, MouseButton, Render,
-    SharedString, Subscription, Window, div, px,
+    SharedString, Subscription, Window, div,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
@@ -479,8 +480,8 @@ impl Render for StorageModalView {
         }
 
         let vp = window.viewport_size();
-        let max_w = (f32::from(vp.width) - 28.0).clamp(360.0, 580.0);
-        let max_h = (f32::from(vp.height) - 48.0).clamp(440.0, 700.0);
+        let max_w = (logical(vp.width) - 28.0).clamp(360.0, 580.0);
+        let max_h = (logical(vp.height) - 48.0).clamp(440.0, 700.0);
 
         let effective_dl = window_state::effective_download_dir();
         let effective_dl_str = effective_dl.to_string_lossy().to_string();

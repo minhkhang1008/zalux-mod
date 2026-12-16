@@ -12,10 +12,11 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, ElementId, Entity,
     FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, Render, SharedString, Window, div, img,
-    point, px,
+    point,
 };
 
 use crate::api;
@@ -75,7 +76,11 @@ pub fn set_quick_react_hover(
 ) {
     if hovered {
         store.update(cx, |s, cx| {
-            if s.lightbox.is_some() || s.react_for.is_some() {
+            if s.lightbox.is_some()
+                || s.settings_open
+                || s.sticker_open
+                || s.react_for.is_some()
+            {
                 if s.rx_hover_for.is_some() {
                     s.clear_quick_react_hover();
                     cx.notify();
@@ -362,7 +367,11 @@ pub fn render_reaction_pills(
             s.quick_react_code.clone()
         };
         let mine_rx = my_reaction(&s.messages, msg_idx, &s.my_uid).is_some();
-        let open = s.lightbox.is_none() && s.react_for.is_none() && s.rx_hover_for == Some(msg_idx);
+        let open = s.lightbox.is_none()
+            && !s.settings_open
+            && !s.sticker_open
+            && s.react_for.is_none()
+            && s.rx_hover_for == Some(msg_idx);
         let bar = if open {
             if s.shell_settings.quick_react_bar.is_empty() {
                 crate::system::window_state::default_quick_react_bar()
@@ -567,8 +576,8 @@ pub fn render_reaction_pills(
             })
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 st_ctx.update(cx, |s, cx| {
                     s.close_popovers();
                     s.react_at = (x, y);
@@ -828,8 +837,8 @@ fn render_floating_emote_strip(
         .on_click(move |ev, _, cx| {
             cx.stop_propagation();
             let pos = ev.position();
-            let x = f32::from(pos.x) as f64;
-            let y = f32::from(pos.y) as f64;
+            let x = logical(pos.x) as f64;
+            let y = logical(pos.y) as f64;
             st_more.update(cx, |s, cx| {
                 s.close_popovers();
                 s.react_at = (x, y);

@@ -12,10 +12,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AsyncApp, Context, Entity, FontWeight, Hsla,
     KeyDownEvent, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Subscription, Window,
-    div, ease_out_quint, linear_color_stop, linear_gradient, px,
+    div, ease_out_quint, linear_color_stop, linear_gradient,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -677,8 +678,8 @@ impl InfoPanelView {
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                         cx.stop_propagation();
-                        let x = f32::from(ev.position.x) as f64;
-                        let y = f32::from(ev.position.y) as f64;
+                        let x = logical(ev.position.x) as f64;
+                        let y = logical(ev.position.y) as f64;
                         let u = ctx_url.clone();
                         let th = ctx_thumb.clone();
                         let mid = ctx_mid.clone();
@@ -916,8 +917,8 @@ impl InfoPanelView {
             .hover(move |s| s.bg(pal.surface3))
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 let u = url_rctx.clone();
                 let ti = title_rctx.clone();
                 let lp = local_rctx.clone();
@@ -1048,8 +1049,8 @@ impl InfoPanelView {
             .hover(move |s| s.bg(pal.surface3))
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 let u = url_rctx.clone();
                 let ti = title_rctx.clone();
                 let th = thumb_rctx.clone();
@@ -2663,8 +2664,8 @@ impl Render for InfoPanelView {
                                                     sender: p_ctx.sender.clone(),
                                                     title: p_ctx.title.clone(),
                                                 },
-                                                x: f32::from(ev.position.x) as f64,
-                                                y: f32::from(ev.position.y) as f64,
+                                                x: logical(ev.position.x) as f64,
+                                                y: logical(ev.position.y) as f64,
                                             });
                                             cx.notify();
                                         });
@@ -2917,8 +2918,8 @@ impl Render for InfoPanelView {
                                                     poll: p_ctx.clone(),
                                                     ts: ts_v,
                                                 },
-                                                x: f32::from(ev.position.x) as f64,
-                                                y: f32::from(ev.position.y) as f64,
+                                                x: logical(ev.position.x) as f64,
+                                                y: logical(ev.position.y) as f64,
                                             });
                                             cx.notify();
                                         });
@@ -3075,8 +3076,8 @@ impl Render for InfoPanelView {
                                                     ts: r_ctx.ts,
                                                     creator: creator_ctx.clone(),
                                                 },
-                                                x: f32::from(ev.position.x) as f64,
-                                                y: f32::from(ev.position.y) as f64,
+                                                x: logical(ev.position.x) as f64,
+                                                y: logical(ev.position.y) as f64,
                                             });
                                             cx.notify();
                                         });
@@ -3672,7 +3673,7 @@ impl Render for InfoPanelView {
             body = body.child(danger);
         }
 
-        let live_vw = f32::from(window.viewport_size().width);
+        let live_vw = logical(window.viewport_size().width);
         let is_overlay = live_vw > 100.0 && live_vw < 1160.0;
         let info_w = if is_overlay {
             (live_vw - 64.0 - 44.0).clamp(260.0, 312.0)
@@ -4303,8 +4304,8 @@ pub fn render_person_card(
     }
 
     let vp = window.viewport_size();
-    let max_card_w = (f32::from(vp.width) - 32.0).max(280.0);
-    let max_card_h = (f32::from(vp.height) - 48.0).max(280.0);
+    let max_card_w = (logical(vp.width) - 32.0).max(280.0);
+    let max_card_h = (logical(vp.height) - 48.0).max(280.0);
 
     // Hàng tên / tên gợi nhớ: chiều cao cố định `34px` ở cả 2 trạng thái View & Inline Edit
     // (0px layout shift, nút sửa đặt ngay trên trường tên, Enter lưu / Esc huỷ, fade 150ms ease-out).
@@ -5870,7 +5871,7 @@ pub fn render_group_card(
         let has_hidden_banner = total > members.len() as i64;
         // Trừ thêm padding p(14) (+28px) và banner thành viên công khai (~48px) để không cắt đáy trên cửa sổ thấp.
         let extra_chrome_h = 28.0 + if has_hidden_banner { 48.0 } else { 0.0 };
-        let mem_max_h = (f32::from(vp_m.height) - 130.0 - extra_chrome_h).max(160.0);
+        let mem_max_h = (logical(vp_m.height) - 130.0 - extra_chrome_h).max(160.0);
         let mem_list_h = ((members.len() as f32) * 52.0 + 4.0).min(mem_max_h);
         let mut mlist = div()
             .id("gc-mem-scroll")
@@ -6596,7 +6597,7 @@ pub fn render_group_card(
             .into_any_element();
 
         let vp_g = window.viewport_size();
-        let gc_scroll_max = (f32::from(vp_g.height) - 48.0).max(240.0);
+        let gc_scroll_max = (logical(vp_g.height) - 48.0).max(240.0);
         let st_set_top = st_set.clone();
         let mut body = div()
             .px(px(18.0))
@@ -6885,8 +6886,8 @@ pub fn render_group_card(
     };
 
     let vp_gc = window.viewport_size();
-    let max_gc_w = (f32::from(vp_gc.width) - 32.0).max(280.0);
-    let max_gc_h = (f32::from(vp_gc.height) - 48.0).max(280.0);
+    let max_gc_w = (logical(vp_gc.width) - 32.0).max(280.0);
+    let max_gc_h = (logical(vp_gc.height) - 48.0).max(280.0);
     let card = div()
         .w(px(390.0_f32.min(max_gc_w)))
         .max_w(px(max_gc_w))

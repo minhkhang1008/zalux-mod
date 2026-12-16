@@ -230,6 +230,8 @@ pub struct AppStore {
     pub side_tab: usize,
     pub side_filter_open: bool,
     pub compact_layout: bool,
+    /// Giao diện một khung kiểu điện thoại khi cửa sổ hẹp (< 900px): danh sách <-> chat + viên nang nổi.
+    pub mobile_layout: bool,
     pub compact_sidebar_open: bool,
     pub sidebar_drawer_gen: u64,
     pub info_drawer_gen: u64,
@@ -503,6 +505,7 @@ impl AppStore {
             side_tab: 0,
             side_filter_open: false,
             compact_layout: false,
+            mobile_layout: false,
             compact_sidebar_open: false,
             sidebar_drawer_gen: 0,
             info_drawer_gen: 0,
@@ -1573,6 +1576,43 @@ impl AppStore {
         self.react_for = None;
         self.react_more_open = false;
         self.side_filter_open = false;
+    }
+
+    /// Kiểm tra xem có bất kỳ modal/overlay chặn toàn màn hình nào đang mở hay không
+    /// (nguồn sự thật duy nhất dùng chung giữa RootShell và MobileDockView để tránh lỗi Z-order).
+    pub fn has_blocking_modal(&self) -> bool {
+        self.app_lock.locked()
+            || self.settings_open
+            || self.sync_open
+            || self.storage_modal_open
+            || self.contact_manager_open.is_some()
+            || self.label_manager_open
+            || self.profile_modal_open
+            || self.person_card.is_some()
+            || self.group_popup_open
+            || self.lightbox.is_some()
+            || self.wallpaper.editor.is_some()
+            || self.forward_for.is_some()
+            || self.forward_batch.is_some()
+            || self.forward_media.is_some()
+            || self.poll_modal_open
+            || self.reminder_modal_open
+            || self.todo_modal_open
+            || self.poll_detail_modal.is_some()
+            || self.reminder_detail.is_some()
+            || self.sticker_preview_pack.is_some()
+            || self.msg_preview_modal.is_some()
+            || self.hide_conv_for.is_some()
+            || self.confirm_thread_act.is_some()
+            || self.add_to_group_for.is_some()
+            || self.logout_confirm
+            || self.react_detail.is_some()
+            || self.msg_detail.is_some()
+            || self.create_group_open
+            || self.invite_group_open
+            || self.group_call_pick_open
+            || self.group_call_invite_open
+            || self.send_card_open
     }
 
     pub fn close_overlay_modals(&mut self) {

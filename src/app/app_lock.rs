@@ -177,6 +177,7 @@ pub struct AppLock {
     pub input: String,
     first: String,
     pub error: Option<LockError>,
+    pub max_shake_seq: usize,
     pub boot_pending: bool,
     pub closed: bool,
     failures: u8,
@@ -194,6 +195,7 @@ impl Default for AppLock {
             input: String::new(),
             first: String::new(),
             error: None,
+            max_shake_seq: 0,
             boot_pending: true,
             closed: false,
             failures: 0,
@@ -214,6 +216,7 @@ impl AppLock {
     pub fn enter(&mut self, mode: Mode) {
         self.mode = mode;
         self.error = None;
+        self.max_shake_seq = 0;
         self.first.clear();
         self.input.clear();
         self.last_input = Instant::now();
@@ -284,6 +287,7 @@ impl AppLock {
         self.closed = false;
         self.input.clear();
         self.error = None;
+        self.max_shake_seq = 0;
         true
     }
 

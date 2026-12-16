@@ -167,16 +167,20 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           perl -v
           cmake --version
           cargo build --release --bin zalux-r
-      - name: Verify Windows release tests pass (reuses release deps)
+      - name: Verify Windows release tests (zalux-r)
         shell: pwsh
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: |
-          cargo test --release --bin zalux-r -- --skip live
-          cargo test --release -p zalo-media --lib
+        run: cargo test --release --bin zalux-r -- --skip live
+      - name: Verify Windows release tests (zalo-media)
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+        run: cargo test --release -p zalo-media --lib
       - name: Fetch pinned FFmpeg essentials for Windows (ffmpeg.exe + ffprobe.exe)
         shell: pwsh
         run: |
@@ -210,6 +214,7 @@ jobs:
       - name: Package Windows Installer (Zalux-Setup-x64.exe) & Portable (.zip)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $versionLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $version = $versionLine.Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force -Path dist/zalux-r-windows-x64/bin | Out-Null

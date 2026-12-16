@@ -38,6 +38,11 @@ pub struct ThreadInteractionStat {
     pub last_my_ts: i64,
 }
 
+pub(crate) struct ThreadDeleteCutoff {
+    row_id: i64,
+    preview_ts: i64,
+}
+
 #[derive(Clone)]
 pub struct Db {
     pub conn: Arc<Mutex<rusqlite::Connection>>,
@@ -5894,18 +5899,50 @@ fn merge_call_content(old: &str, new: &str) -> String {
         repair_synced_message_labels_in_conn(&conn)
     }
 
-    /// Xoá hội thoại cục bộ (sau khi gọi API `deleteconver` thành công).
-    pub fn delete_thread_local(&self, thread_id: &str) {
-        let tid = thread_id.trim();
-        if tid.is_empty() {
-            return;
+    /// Chụp mốc AUTOINCREMENT trước khi gọi API để giữ cả tin đến sau có cùng timestamp.
+    pub(crate) fn thread_delete_cutoff(&self, tid: &str) -> Result<ThreadDeleteCutoff, String> {
+        self.with_read(|conn| {
+            conn.query_row(
+                "SELECT COALESCE((SELECT MAX(id) FROM messages), 0),
+                        COALESCE((SELECT last_ts FROM conversations WHERE id = ?1), 0)",
+                [tid],
+                |r| {
+                    Ok(ThreadDeleteCutoff {
+                        row_id: r.get(0)?,
+                        preview_ts: r.get(1)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())
+        })?
+    }
+
+    /// Chỉ xoá phần lịch sử có trước yêu cầu `deleteconver` đã thành công.
+    pub(crate) fn delete_thread_local(
+        &self,
+        tid: &str,
+        cutoff: ThreadDeleteCutoff,
+        db_gen: u64,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        if self.current_db_gen() != db_gen {
+            return Err("phiên đã thay đổi".into());
         }
-        let Ok(mut conn) = self.lock() else { return };
-        if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-            let _ = tx.execute("DELETE FROM messages WHERE thread_id = ?1", rusqlite::params![tid]);
-            let _ = tx.execute("DELETE FROM conversations WHERE id = ?1", rusqlite::params![tid]);
-            let _ = tx.commit();
-        };
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM messages WHERE thread_id = ?1 AND id <= ?2",
+            rusqlite::params![tid, cutoff.row_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM conversations WHERE id = ?1 AND last_ts <= ?2
+             AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = ?1)",
+            rusqlite::params![tid, cutoff.preview_ts],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Cờ trạng thái hội thoại (ẩn/tắt thông báo/ghim/số chưa đọc). `None`
@@ -10180,6 +10217,68 @@ mod tests {
         db.remember_group("", "rác", "", 1);
         db.remember_group("0", "rác", "", 1);
         assert!(db.conversations().iter().all(|r| r.name != "rác"));
+    }
+
+    fn cache_oa(db: &Db, id: &str, ts: i64) {
+        assert!(db.cache_message("oa1", "them", "OA", id, ts, Some(id), None, "webchat", ""));
+        db.update_conversation_last("oa1", "oa", id, "webchat", ts, id, "");
+    }
+
+    #[test]
+    fn thread_delete_keeps_arrivals_and_preview_after_reopen() {
+        let dir = TempDir::new("delete-arrival");
+        let db = Db::open_for_account(&dir.0, "1001").unwrap();
+        cache_oa(&db, "100", 1000);
+        let cutoff = db.thread_delete_cutoff("oa1").unwrap();
+        cache_oa(&db, "101", 1000);
+        db.delete_thread_local("oa1", cutoff, db.current_db_gen())
+            .unwrap();
+        drop(db);
+
+        let db = Db::open_for_account(&dir.0, "1001").unwrap();
+        let history = db.history("oa1", None, None, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["msgId"], "101");
+        assert_eq!(db.conversations()[0].last_msg_id, "101");
+        let cutoff = db.thread_delete_cutoff("oa1").unwrap();
+        db.delete_thread_local("oa1", cutoff, db.current_db_gen())
+            .unwrap();
+        assert!(db.history("oa1", None, None, 10).unwrap().is_empty());
+        assert!(db.conversations().is_empty());
+    }
+
+    #[test]
+    fn thread_delete_rolls_back_when_preview_delete_fails() {
+        let dir = TempDir::new("delete-rollback");
+        let db = Db::open_for_account(&dir.0, "1001").unwrap();
+        cache_oa(&db, "100", 1000);
+        let cutoff = db.thread_delete_cutoff("oa1").unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON conversations
+             BEGIN SELECT RAISE(ABORT, 'cannot remove preview'); END;",
+            )
+            .unwrap();
+        let err = db
+            .delete_thread_local("oa1", cutoff, db.current_db_gen())
+            .unwrap_err();
+        assert!(err.contains("cannot remove preview"));
+        assert_eq!(db.history("oa1", None, None, 10).unwrap().len(), 1);
+        assert_eq!(db.conversations()[0].last_msg_id, "100");
+    }
+
+    #[test]
+    fn thread_delete_rejects_account_switch() {
+        let dir = TempDir::new("delete-switch");
+        let db = Db::open_for_account(&dir.0, "1001").unwrap();
+        cache_oa(&db, "100", 1000);
+        let generation = db.current_db_gen();
+        let cutoff = db.thread_delete_cutoff("oa1").unwrap();
+        db.switch_account(&dir.0, "1002").unwrap();
+        cache_oa(&db, "200", 1000);
+        assert!(db.delete_thread_local("oa1", cutoff, generation).is_err());
+        assert_eq!(db.history("oa1", None, None, 1).unwrap()[0]["msgId"], "200");
     }
 
     #[test]

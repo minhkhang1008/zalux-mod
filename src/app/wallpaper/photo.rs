@@ -16,6 +16,7 @@ const EDGE: u32 = 1600;
 struct Photo {
     bytes: Arc<[u8]>,
     image: Arc<RenderImage>,
+    rendered_blur: u8,
 }
 
 impl Drop for Photo {
@@ -77,6 +78,21 @@ impl Picture {
         self.photo.image.clone()
     }
 
+    pub fn rendered_blur(&self) -> u8 {
+        self.photo.rendered_blur
+    }
+
+    pub fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.photo.bytes, &other.photo.bytes) || self.photo.bytes == other.photo.bytes
+    }
+
+    pub fn with_effects(&self, effects: Effects) -> Self {
+        Self {
+            photo: self.photo.clone(),
+            effects,
+        }
+    }
+
     pub fn import(path: &Path) -> Option<Self> {
         let file = std::fs::File::open(path).ok()?;
         if !file.metadata().ok()?.is_file() {
@@ -100,7 +116,11 @@ impl Picture {
                 .ok()?;
             if effects.blur == 0 {
                 return Some(Self {
-                    photo: Arc::new(Photo { bytes, image }),
+                    photo: Arc::new(Photo {
+                        bytes,
+                        image,
+                        rendered_blur: 0,
+                    }),
                     effects,
                 });
             }
@@ -125,13 +145,17 @@ impl Picture {
             pixels.into_rgba8().into_raw(),
         )?;
         Some(Self {
-            photo: Arc::new(Photo { bytes, image }),
+            photo: Arc::new(Photo {
+                bytes,
+                image,
+                rendered_blur: effects.blur,
+            }),
             effects,
         })
     }
 
     pub fn adjust(&self, effects: Effects) -> Option<Self> {
-        if self.effects.blur == effects.blur {
+        if self.photo.rendered_blur == effects.blur {
             Some(Self {
                 photo: self.photo.clone(),
                 effects,
@@ -221,11 +245,13 @@ mod tests {
         };
         assert_eq!(w.preview(&reset).unwrap().effects.opacity, 60);
         assert_eq!(w.current("a").unwrap().effects.opacity, 80);
-        assert!(w.current("b").is_none());
+        // Sang hội thoại khác không rò nền riêng của "a", rơi ngay về nền chung 60 (không nháy trống).
+        assert_eq!(w.current("b").unwrap().effects.opacity, 60);
         w.thread.picture = None;
         assert_eq!(w.current("a").unwrap().effects.opacity, 60);
         w.thread.loading = true;
-        assert!(w.current("a").is_none());
+        // Trong lúc đang nạp nền riêng vẫn giữ nền chung 60 để tránh chớp nền trống 60ms.
+        assert_eq!(w.current("a").unwrap().effects.opacity, 60);
         assert!(w.preview(&Editor::default()).is_none());
     }
 

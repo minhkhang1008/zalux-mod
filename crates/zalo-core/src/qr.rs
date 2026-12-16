@@ -256,9 +256,11 @@ pub enum QrStatus {
     Scanned { avatar: String, name: String },
     Confirmed(serde_json::Value),
     Expired,
-    /// Server xoay mã mới (kèm QR + URL poll mới): UI phải hiển thị lại.
+    /// Server có thể chỉ gửi token thay vì ảnh PNG khi xoay mã.
     NewQr {
         qr_image_b64: String,
+        token: String,
+        retry_secs: i64,
         scan_url: String,
         confirm_url: String,
     },
@@ -272,6 +274,9 @@ pub enum QrStatus {
 /// - Ngược lại, khi mới có `avatar`/`display_name` hoặc chưa có `zpw_sek`, trả `QrStatus::Scanned`
 ///   để vòng poll tiếp tục gọi `chk_wait_cfirm` (`poll_confirm`).
 fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) -> QrStatus {
+    if let Some(status) = rotation_status(resp) {
+        return status;
+    }
     let data = &resp["data"];
     let avatar = data
         .get("avatar")
@@ -291,9 +296,6 @@ fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) ->
     if has_profile_preview || has_uid {
         return QrStatus::Scanned { avatar, name };
     }
-    if let Some(nq) = extract_fresh_qr(resp) {
-        return nq;
-    }
     expired_or(resp)
 }
 
@@ -302,6 +304,9 @@ fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) ->
 /// - Nếu `uid` xuất hiện nhưng chưa có `zpw_sek`, giữ `QrStatus::Waiting` để tiếp tục poll thay vì gọi
 ///   `complete_login` sớm gây lỗi 102.
 fn classify_confirm_response(resp: &serde_json::Value, has_session_cookie: bool) -> QrStatus {
+    if let Some(status) = rotation_status(resp) {
+        return status;
+    }
     let data = &resp["data"];
     let has_uid = json_uid_string(data.get("uid")).is_some();
     let ok_ec = resp.get("error_code").and_then(|c| c.as_i64()) == Some(0);
@@ -310,9 +315,6 @@ fn classify_confirm_response(resp: &serde_json::Value, has_session_cookie: bool)
     }
     if has_uid && !has_session_cookie {
         return QrStatus::Waiting;
-    }
-    if let Some(nq) = extract_fresh_qr(resp) {
-        return nq;
     }
     expired_or(resp)
 }
@@ -337,18 +339,29 @@ pub async fn poll_confirm(client: &reqwest::Client, confirm_url: &str) -> Result
     ))
 }
 
-/// Server đôi khi trả QR mới ngay trong poll ("Vui lòng thử lại QR mới").
-fn extract_fresh_qr(resp: &serde_json::Value) -> Option<QrStatus> {
-    let data = resp.get("data")?;
-    let img = data.get("base64_qr").and_then(|s| s.as_str()).unwrap_or("");
-    let scan = data.get("chk_wait_scan").and_then(|s| s.as_str()).unwrap_or("");
-    if img.is_empty() || scan.is_empty() {
+/// Kiểm tra trước uid vì phản hồi đổi QR cũng có thể chứa uid (#111).
+fn rotation_status(resp: &serde_json::Value) -> Option<QrStatus> {
+    let data = &resp["data"];
+    let field = |key: &str| data[key].as_str().unwrap_or("").trim();
+    let img = field("base64_qr");
+    let scan = field("chk_wait_scan");
+    let confirm = field("chk_wait_cfirm");
+    // Giữ nguyên token để render_login_qr phát hiện cả ký tự điều khiển ở hai đầu.
+    let token = data["ntk"].as_str().unwrap_or("");
+    let rotates_token = !token.is_empty() && !scan.is_empty();
+    if img.is_empty() && !rotates_token && resp["error_code"].as_i64() != Some(-20) {
         return None;
     }
+    // Không dùng lại URL xác nhận của mã trước khi thiếu dữ liệu.
+    if scan.is_empty() || confirm.is_empty() || (img.is_empty() && token.is_empty()) {
+        return Some(QrStatus::Expired);
+    }
     Some(QrStatus::NewQr {
-        qr_image_b64: img.to_string(),
-        scan_url: scan.to_string(),
-        confirm_url: data.get("chk_wait_cfirm").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+        qr_image_b64: img.to_owned(),
+        token: token.to_owned(),
+        retry_secs: data["qr_retry"].as_i64().unwrap_or(3),
+        scan_url: scan.to_owned(),
+        confirm_url: confirm.to_owned(),
     })
 }
 
@@ -897,6 +910,30 @@ mod tests {
         assert_eq!(sanitize_hostname("Máy Tính Của Tuấn"), "MyTnhCaTun");
         assert_eq!(sanitize_hostname("   "), "Zalux");
         assert_eq!(sanitize_hostname("work-pc_01.local"), "work-pc_01.local");
+    }
+
+    #[test]
+    fn rotation_with_uid_and_no_image_precedes_scan_and_confirm() {
+        let mut response = json!({
+            "error_code": -20, "error_message": "Vui lòng thử lại QR mới.",
+            "data": {
+                "uid": "1234", "regen_qr": 0, "token_id": "old", "ntk": "new",
+                "chk_wait_scan": "scan2", "chk_wait_cfirm": "confirm2", "qr_retry": 1
+            }
+        });
+        for cookie in [false, true] {
+            for classify in [classify_scan_response, classify_confirm_response] {
+                assert!(matches!(
+                    classify(&response, cookie),
+                    QrStatus::NewQr { token, scan_url, confirm_url, retry_secs: 1, .. }
+                        if token == "new" && scan_url == "scan2" && confirm_url == "confirm2"
+                ));
+            }
+        }
+        response["error_code"] = json!(0);
+        assert!(matches!(classify_scan_response(&response, false), QrStatus::NewQr { .. }));
+        response["data"]["chk_wait_cfirm"] = json!("");
+        assert!(matches!(classify_scan_response(&response, false), QrStatus::Expired));
     }
 
     /// Bug #79: server xoay QR với `error_code -20` kèm QR + URL poll mới

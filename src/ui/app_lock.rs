@@ -2,6 +2,7 @@
 use super::{
     icons::{icon, IconKind},
     theme::{self, hexa, Palette},
+    zoom::px,
 };
 use crate::app::{
     app_lock::{self, IdleTimer, LockError, Mode, Outcome},
@@ -11,7 +12,7 @@ use crate::i18n::{t, Lang};
 use crate::system::auth::{NativeAuth, SystemAuth};
 use gpui::prelude::*;
 use gpui::{
-    div, ease_out_quint, img, linear_color_stop, linear_gradient, point, px, Animation,
+    div, ease_out_quint, img, linear_color_stop, linear_gradient, point, Animation,
     AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Div, ElementId, Entity, FocusHandle,
     FontWeight, ImageSource, ObjectFit, SharedString, Stateful, Window,
 };
@@ -277,12 +278,16 @@ fn input(store: &Entity<AppStore>, key: &str, cx: &mut App) {
             "escape" if !l.locked() => l.enter(Mode::Ready),
             "backspace" => {
                 l.input.pop();
+                l.max_shake_seq = 0;
             }
-            k if k.len() == 1
-                && k.as_bytes()[0].is_ascii_digit()
-                && l.input.len() < app_lock::MAX_PIN =>
-            {
-                l.input.push_str(k)
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() => {
+                if l.input.len() < app_lock::MAX_PIN {
+                    l.input.push_str(k);
+                    l.max_shake_seq = 0;
+                } else {
+                    // Đã đủ 8 số: tăng nhịp rung mỗi lần gõ thêm.
+                    l.max_shake_seq = l.max_shake_seq.wrapping_add(1).max(1);
+                }
             }
             _ => return,
         }
@@ -490,6 +495,7 @@ pub fn render(
     let mut card = div()
         .id("al-card")
         .relative()
+        .flex_shrink_0()
         .w_full()
         .max_w(px(404.0))
         .rounded(px(24.0))
@@ -581,6 +587,17 @@ pub fn render(
                     Animation::new(Duration::from_millis(340)).with_easing(|d: f32| d),
                     |el, d| {
                         let dx = (d * 4.0 * std::f32::consts::PI).sin() * 9.0 * (1.0 - d);
+                        el.ml(px(dx))
+                    },
+                )
+                .into_any_element()
+        } else if l.max_shake_seq > 0 {
+            dots_row
+                .with_animation(
+                    ("al-max-shake", l.max_shake_seq),
+                    Animation::new(Duration::from_millis(240)).with_easing(|d: f32| d),
+                    |el, d| {
+                        let dx = (d * 3.0 * std::f32::consts::PI).sin() * 7.5 * (1.0 - d);
                         el.ml(px(dx))
                     },
                 )
@@ -1116,16 +1133,26 @@ pub fn render(
         )
         .child(
             div()
+                .id("app-lock-scroll")
                 .relative()
                 .size_full()
+                .overflow_y_scroll()
                 .px(px(16.0))
                 .py(px(8.0))
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
-                .child(card)
-                .child(trust_hint),
+                .child(
+                    div()
+                        .my_auto()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(card)
+                        .child(trust_hint),
+                ),
         )
         .into_any_element()
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, AsyncApp, BoxShadow, ClipboardItem, ElementId, Entity, FontWeight,
-    HighlightStyle, Overflow, SharedString, StyleRefinement, Window, div, point, px, rems,
+    HighlightStyle, Overflow, SharedString, StyleRefinement, Window, div, point, rems,
 };
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::tooltip::Tooltip;
@@ -22,7 +22,8 @@ use crate::app::{AppStore, ai_agent, chat_actions, copy_to_clipboard, open_exter
 use crate::i18n::{Lang, t};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::rich::extract_first_url;
-use crate::ui::theme::{Palette, hexa, msg_font_px};
+use crate::ui::theme::{Palette, hexa};
+use crate::ui::zoom::px;
 
 /// Gom khoảng trắng/xuống dòng về 1 dòng gọn và cắt an toàn theo ranh giới ký tự UTF-8.
 fn compact_single_line(raw: &str, max_chars: usize) -> String {
@@ -526,7 +527,7 @@ pub fn render_ai_turn_row(
         let s = store.read(cx);
         (
             s.lang(),
-            msg_font_px(&s.shell_settings.font_size).clamp(13.0, 15.5),
+            14.0_f32,
             s.ai_confirm_del_id == Some(turn.id),
         )
     };

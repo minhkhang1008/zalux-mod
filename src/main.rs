@@ -13,6 +13,7 @@ mod api;
 mod app;
 mod emoji_shortcode;
 mod i18n;
+mod message_code;
 mod reaction;
 mod selftest;
 #[allow(dead_code)]
@@ -25,7 +26,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    px, size, App, AppContext, AsyncApp, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds,
+    App, AppContext, AsyncApp, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowHandle, WindowOptions,
 };
 use gpui_component::Root;
@@ -100,8 +101,32 @@ fn open_main_window(
     } else {
         (boot_win.inner_w, boot_win.inner_h, boot_win.maximized)
     };
-    let win_size = size(px(w as f32), px(h as f32));
-    let bounds = Bounds::centered(None, win_size, cx);
+    let win_size = if logged_in || boot_win.has_saved_session {
+        ui::zoom::unscaled_window_size(w, h)
+    } else {
+        ui::zoom::window_size(w, h, cx.primary_display().as_deref())
+    };
+    let mut bounds = Bounds::centered(None, win_size, cx);
+    if logged_in || boot_win.has_saved_session {
+        if let Some((x, y)) = system::saved_chat_window_origin() {
+            let monitors: Vec<system::window_state::Rect> = cx
+                .displays()
+                .iter()
+                .map(|d| {
+                    let b = d.bounds();
+                    (
+                        f32::from(b.origin.x) as i32,
+                        f32::from(b.origin.y) as i32,
+                        f32::from(b.size.width) as u32,
+                        f32::from(b.size.height) as u32,
+                    )
+                })
+                .collect();
+            if system::window_state::position_is_sane(x as i32, y as i32, &monitors) {
+                bounds.origin = ui::zoom::unscaled_window_origin(x, y);
+            }
+        }
+    }
     let window_bounds = if maximized && !selftest::is_headless_self_test() {
         WindowBounds::Maximized(bounds)
     } else {
@@ -124,7 +149,7 @@ fn open_main_window(
         is_resizable: true,
         is_minimizable: true,
         app_id: Some("zalux-r".to_string()),
-        window_min_size: Some(size(px(boot_win.min_w as f32), px(boot_win.min_h as f32))),
+        window_min_size: Some(ui::zoom::unscaled_window_size(boot_win.min_w, boot_win.min_h)),
         window_decorations: Some(WindowDecorations::Server),
         icon,
         ..Default::default()
@@ -145,12 +170,7 @@ fn open_main_window(
         let store_close = store_win.clone();
         window.on_window_should_close(cx, move |window, cx| {
             if store_close.read(cx).logged_in {
-                let vp = window.viewport_size();
-                system::SystemManager::save_window_geometry(
-                    f32::from(vp.width) as f64,
-                    f32::from(vp.height) as f64,
-                    window.is_maximized(),
-                );
+                system::SystemManager::save_window_geometry(system::window_geometry(window));
             }
             true
         });
@@ -458,6 +478,7 @@ fn main() {
     system::SystemManager::install(api::events_tx());
 
     let boot_win = system::startup_window_plan();
+    let custom_font = ui::theme::custom_font::startup_font();
     let app_icon = image::load_from_memory(include_bytes!("../assets/zalux.png"))
         .ok()
         .map(|im| Arc::new(im.to_rgba8()));
@@ -507,6 +528,7 @@ fn main() {
         });
 
         let store = cx.new(|_| app::AppStore::new());
+        ui::zoom::init(store.clone(), cx);
         let (initial_theme, initial_font, initial_primary) = {
             let s = store.read(cx);
             (
@@ -515,6 +537,14 @@ fn main() {
                 s.shell_settings.primary_color.clone(),
             )
         };
+        if ui::theme::custom_font::is_custom(&initial_font) {
+            if let Some(font) = custom_font.and_then(|f| f.register(cx.text_system()).ok()) {
+                font.activate();
+            } else {
+                tracing::warn!("[ui-font] Không thể nạp phông tuỳ chỉnh, dùng phông hệ thống");
+            }
+        }
+        ui::theme::set_oled_dark(store.read(cx).shell_settings.oled_dark);
         ui::theme::set_ui_font_pref(&initial_font);
         ui::theme::set_primary_color(&initial_primary);
         ui::theme::sync_gpui_component_theme(&initial_theme, None, cx);
@@ -587,12 +617,9 @@ fn main() {
                     let logged_in = store_cmd_w.read(cx).logged_in;
                     let _ = win.update(cx, |_, window, _| {
                         if is_main && logged_in {
-                            let vp = window.viewport_size();
-                            system::SystemManager::save_window_geometry(
-                                f32::from(vp.width) as f64,
-                                f32::from(vp.height) as f64,
-                                window.is_maximized(),
-                            );
+                            system::SystemManager::save_window_geometry(system::window_geometry(
+                                window,
+                            ));
                         }
                         window.remove_window();
                     });
@@ -639,12 +666,7 @@ fn main() {
                             let logged_in = store.read(cx).logged_in;
                             let _ = h.update(cx, |_, window, _| {
                                 if logged_in {
-                                    let vp = window.viewport_size();
-                                    system::SystemManager::save_window_geometry(
-                                        f32::from(vp.width) as f64,
-                                        f32::from(vp.height) as f64,
-                                        window.is_maximized(),
-                                    );
+                                    system::SystemManager::save_window_geometry(system::window_geometry(window));
                                 }
                                 window.remove_window();
                             });
@@ -695,12 +717,7 @@ fn main() {
                         let logged_in = store.read(cx).logged_in;
                         let _ = h.update(cx, |_, window, _| {
                             if logged_in {
-                                let vp = window.viewport_size();
-                                system::SystemManager::save_window_geometry(
-                                    f32::from(vp.width) as f64,
-                                    f32::from(vp.height) as f64,
-                                    window.is_maximized(),
-                                );
+                                system::SystemManager::save_window_geometry(system::window_geometry(window));
                             }
                         });
                     }

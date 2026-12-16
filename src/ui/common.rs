@@ -12,10 +12,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
+use crate::ui::zoom::px;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Div, ElementId, Entity,
     FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, RenderImage, SharedString, Window, div,
-    ease_out_quint, img, point, px,
+    ease_out_quint, img, point,
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use time::format_description::FormatItem;
@@ -441,7 +442,8 @@ pub fn split_mentions(
     let mut out = Vec::new();
     let mut plain_start = 0usize;
     let mut scan = 0usize;
-    while let Some(rel) = text[scan..].find('@') {
+    let plain = crate::message_code::prose(text);
+    while let Some(rel) = plain[scan..].find('@') {
         let at_idx = scan + rel;
         if !is_mention_boundary_before(text, at_idx) {
             scan = at_idx + 1;

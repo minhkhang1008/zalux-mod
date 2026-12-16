@@ -3784,11 +3784,20 @@ impl AppCore {
     /// Xoá lịch sử hội thoại phía máy này (`message/deleteconver` hoặc `group/deleteconver`).
     pub async fn delete_conversation(&self, thread_id: &str) -> Result<Value, String> {
         let parts = self.session_parts()?;
+        let guard = self.session_guard_for_uid(parts.uid.clone());
+        let thread_id = thread_id.trim();
+        if thread_id.is_empty() {
+            return Err("Thiếu mã hội thoại".into());
+        }
         let mut ctx: Context = parts.ctx;
         ctx.api_type = PC_API_TYPE;
         ctx.api_version = PC_API_VERSION;
         let is_group = self.is_group(thread_id);
-        let latest = self.db.history(thread_id, None, None, 1).ok().and_then(|mut v| v.pop());
+        let cutoff = self.db.thread_delete_cutoff(thread_id)?;
+        let latest = self.db.history(thread_id, None, None, 1)?.pop();
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
         let last_msg_id = latest
             .as_ref()
             .and_then(|m| m.get("msgId").or_else(|| m.get("msg_id")).and_then(|x| x.as_str()))
@@ -3866,11 +3875,14 @@ impl AppCore {
             Some(&parts.cookies),
         )
         .await
-        .map_err(|e| e.to_string());
-        if r.is_ok() {
-            self.db.delete_thread_local(thread_id);
+        .map_err(|e| e.to_string())?;
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
         }
-        r
+        self.db
+            .delete_thread_local(thread_id, cutoff, guard.db_gen)
+            .map_err(|e| format!("Chưa xoá được lịch sử trên máy: {e}"))?;
+        Ok(r)
     }
 
     fn alias_cache_slot() -> &'static std::sync::Mutex<((u64, String), std::collections::HashMap<String, String>)> {

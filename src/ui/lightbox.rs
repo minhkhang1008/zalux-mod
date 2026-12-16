@@ -17,10 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnyElement, App, AsyncApp, Context, Entity, FocusHandle, Focusable, FontWeight, ImageSource,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription, Window, div, img, px,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription, Window, div, img,
     relative,
 };
 use gpui_component::tooltip::Tooltip;
@@ -643,8 +644,8 @@ impl Render for LightboxView {
 
         // Tính kích thước khung sân khấu từ viewport thực tế của cửa sổ.
         let vp = window.viewport_size();
-        let vw = f32::from(vp.width).max(640.0);
-        let vh = f32::from(vp.height).max(480.0);
+        let vw = logical(vp.width).max(1.0);
+        let vh = logical(vp.height).max(1.0);
         let vid_fs = is_video && self.video_fullscreen;
         let top_bar_h = if vid_fs { 0.0_f32 } else { 56.0_f32 };
         let strip_h = if vid_fs {
@@ -654,11 +655,11 @@ impl Render for LightboxView {
         } else {
             20.0_f32
         };
-        let stage_w = if vid_fs { vw } else { (vw - 128.0).max(320.0) };
+        let stage_w = if vid_fs { vw } else { (vw - 128.0).max(1.0) };
         let stage_h = if vid_fs {
             vh
         } else {
-            (vh - top_bar_h - strip_h - 24.0).max(240.0)
+            (vh - top_bar_h - strip_h - 24.0).max(1.0)
         };
 
         // --- Thanh công cụ trên ---
@@ -870,15 +871,11 @@ impl Render for LightboxView {
             } else {
                 None
             };
-            let avail_w = if vid_fs {
-                (vw - 16.0).max(360.0)
-            } else {
-                (vw - 88.0).max(360.0)
-            };
+            let avail_w = (vw - if vid_fs { 16.0 } else { 88.0 }).max(1.0);
             let avail_h = if vid_fs {
-                (vh - 68.0).max(240.0)
+                (vh - 68.0).max(1.0)
             } else {
-                (vh - top_bar_h - strip_h - 76.0).max(260.0)
+                (vh - top_bar_h - strip_h - 76.0).max(1.0)
             };
             // Tính khung hình vừa khít tỷ lệ thật của video để phóng to tối đa theo màn xem
             // (cả video ngang 16:9 lẫn video dọc 9:16), không bó hẹp 1080×680 như trước.
@@ -887,8 +884,8 @@ impl Render for LightboxView {
                 let fh = snap.height as f32;
                 let scale = (avail_w / fw).min(avail_h / fh);
                 (
-                    (fw * scale).round().clamp(220.0, avail_w),
-                    (fh * scale).round().clamp(220.0, avail_h),
+                    (fw * scale).round().max(220.0).min(avail_w),
+                    (fh * scale).round().max(220.0).min(avail_h),
                 )
             } else {
                 (avail_w, avail_h)
@@ -1514,8 +1511,8 @@ impl Render for LightboxView {
             .overflow_hidden()
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 let u = rctx_url.clone();
                 let th = rctx_thumb.clone();
                 let tid = rctx_tid.clone();
@@ -1574,8 +1571,8 @@ impl Render for LightboxView {
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
                     let on_media = std::mem::take(&mut this.down_on_media);
-                    let mx = f32::from(ev.position.x) as f64;
-                    let my = f32::from(ev.position.y) as f64;
+                    let mx = logical(ev.position.x) as f64;
+                    let my = logical(ev.position.y) as f64;
                     this.backdrop_down_pos = if !on_media && this.zoom <= 1.01 {
                         Some((mx, my))
                     } else {
@@ -1609,8 +1606,8 @@ impl Render for LightboxView {
                     cx.notify();
                     return;
                 }
-                let mx = f32::from(ev.position.x) as f64;
-                let my = f32::from(ev.position.y) as f64;
+                let mx = logical(ev.position.x) as f64;
+                let my = logical(ev.position.y) as f64;
                 this.pan_x = m::clamp_pan(tx0 + (mx - sx));
                 this.pan_y = m::clamp_pan(ty0 + (my - sy));
                 cx.notify();
@@ -1637,8 +1634,8 @@ impl Render for LightboxView {
                 cx.stop_propagation();
                 let down_pos = this.backdrop_down_pos.take();
                 let is_clean_backdrop_click = down_pos.is_some_and(|(x0, y0)| {
-                    let x1 = f32::from(ev.position().x) as f64;
-                    let y1 = f32::from(ev.position().y) as f64;
+                    let x1 = logical(ev.position().x) as f64;
+                    let y1 = logical(ev.position().y) as f64;
                     (x1 - x0).abs() <= 6.0 && (y1 - y0).abs() <= 6.0
                 });
                 if !is_clean_backdrop_click {
@@ -1830,8 +1827,8 @@ impl Render for LightboxView {
                                 })
                                 .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
                                     cx.stop_propagation();
-                                    let x = f32::from(ev.position.x) as f64;
-                                    let y = f32::from(ev.position.y) as f64;
+                                    let x = logical(ev.position.x) as f64;
+                                    let y = logical(ev.position.y) as f64;
                                     st_pick.update(cx, |s, cx| {
                                         let same = s.react_for == Some(msg_idx);
                                         s.close_popovers();

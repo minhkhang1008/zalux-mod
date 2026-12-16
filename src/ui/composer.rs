@@ -16,11 +16,12 @@
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnimationExt as _, AnyElement, App, BoxShadow, ClipboardEntry, Context, Entity, Focusable as _,
     FontStyle, FontWeight, HighlightStyle, ImageSource, KeyDownEvent, MouseButton, ObjectFit,
     Render, SharedString, StrikethroughStyle, Subscription, UnderlineStyle, Window, div, img,
-    linear_color_stop, linear_gradient, point, px,
+    linear_color_stop, linear_gradient, point,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{
@@ -738,7 +739,8 @@ fn sync_composer_emoji_tokens(input: &Entity<TextareaState>, cx: &mut App) {
         }
         let text = ed.value().to_string();
         let sel = ed.selected_range();
-        let spans = filter_spans_splitting_selection(api::find_composer_emoji_spans(&text), sel);
+        let plain = crate::message_code::prose(&text);
+        let spans = filter_spans_splitting_selection(api::find_composer_emoji_spans(&plain), sel);
         let mut content = InputContent::new(text.clone());
         for (range, pos) in spans {
             if let Some(tok_text) = text.get(range.clone()) {
@@ -1163,6 +1165,26 @@ impl ComposerView {
         cx.notify();
     }
 
+    fn toggle_code(
+        store: &Entity<AppStore>,
+        input: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if store.read(cx).is_active_group_send_locked() || input.read(cx).is_composing() {
+            return;
+        }
+        input.update(cx, |ed, cx| {
+            let text = ed.value();
+            let sel = ed.selected_range();
+            let (range, replacement, selection) = crate::message_code::toggle(&text, sel);
+            ed.set_selected_range(range, cx);
+            ed.replace(replacement, window, cx);
+            ed.set_selected_range(selection, cx);
+            ed.focus(window, cx);
+        });
+    }
+
     fn apply_fmt_op(
         store: &Entity<AppStore>,
         input: &Entity<TextareaState>,
@@ -1385,6 +1407,15 @@ impl ComposerView {
                 cx.stop_propagation();
                 return;
             }
+        }
+
+        if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("m") {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !ev.is_held {
+                Self::toggle_code(&self.store, &self.draft_input, window, cx);
+            }
+            return;
         }
 
         if ctrl && !mods.alt && !mods.shift {
@@ -2094,7 +2125,7 @@ impl ComposerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let vw = f32::from(window.viewport_size().width);
+        let vw = logical(window.viewport_size().width);
         let max_stickers = if beside_emoji_picker {
             if vw > 100.0 && vw < 760.0 { 4 } else { 5 }
         } else if vw > 100.0 && vw < 580.0 {
@@ -2295,6 +2326,8 @@ impl ComposerView {
         let st_l1 = self.store.clone();
         let st_l2 = self.store.clone();
         let st_clr = self.store.clone();
+        let st_code = self.store.clone();
+        let in_code = self.draft_input.clone();
         let in_b = self.draft_input.clone();
         let in_i = self.draft_input.clone();
         let in_u = self.draft_input.clone();
@@ -2403,6 +2436,21 @@ impl ComposerView {
                     .child("S")
                     .into_any_element(),
                 Box::new(move |_, cx| Self::apply_fmt_op(&st_s, &in_s, FmtOp::ToggleStrike, cx)),
+            ))
+            .child(fmt_btn(
+                "fmt-code",
+                t(
+                    lang,
+                    "Mã nguồn (Ctrl+Shift+M). Chọn nhiều dòng để tạo khối mã.",
+                    "Code (Ctrl+Shift+M). Select multiple lines for a code block.",
+                ),
+                false,
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("</>")
+                    .into_any_element(),
+                Box::new(move |window, cx| Self::toggle_code(&st_code, &in_code, window, cx)),
             ))
             .child(sep())
             // Cỡ chữ định dạng văn bản: Nhỏ `A-` (`f_13`) / Lớn `A+` (`f_18`)
@@ -2923,6 +2971,7 @@ impl Render for ComposerView {
 
         let is_focused = self.draft_input.focus_handle(cx).is_focused(window);
 
+        let st_comp_hov = self.store.clone();
         let mut root = div()
             .id("composer-wrap")
             .relative()
@@ -2934,7 +2983,11 @@ impl Render for ComposerView {
             .px(px(16.0))
             .pt(px(4.0))
             .pb(px(12.0))
-            .bg(pal.chat_bg)
+            .on_hover(move |hovered, _, cx| {
+                if *hovered {
+                    crate::ui::bubbles::clear_msg_hover(&st_comp_hov, cx);
+                }
+            })
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             // Chặn trực tiếp GPUI actions của `Textarea` ở pha capture (giống `list_popup.rs`
             // trong `gpui-component`) để ↑/↓ đổi người, Tab/Enter chọn người mà KHÔNG gửi nhầm tin nhắn!
@@ -3119,6 +3172,8 @@ impl Render for ComposerView {
         let mut shell = div()
             .id("composer-shell")
             .w_full()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .rounded(px(16.0))
@@ -3251,7 +3306,9 @@ impl Render for ComposerView {
                 }
                 // Chế độ Rich Text (`Aa`): giữ nguyên định dạng từ nguồn ngoài (HTML hoặc Markdown)
                 // thay vì dán chữ thuần làm mất in đậm/nghiêng/gạch chân/màu/danh sách.
-                if store_paste.read(cx).composer_fmt_open {
+                if store_paste.read(cx).composer_fmt_open
+                    && !plain_opt.as_deref().is_some_and(|v| !crate::message_code::spans(v).is_empty())
+                {
                     let parsed = crate::app::read_clipboard_html()
                         .and_then(|html| crate::app::types::parse_html_to_rich_paste(&html))
                         .or_else(|| {

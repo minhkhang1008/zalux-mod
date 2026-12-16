@@ -1,23 +1,55 @@
-//! Cùng một lớp nền cho khung tin nhắn và bản xem trước.
+//! Cùng một lớp nền cho khung tin nhắn, bản xem trước và bộ chọn hình nền dùng chung.
 use gpui::prelude::*;
 use gpui::{
-    div, img, linear_color_stop, linear_gradient, px, AnyElement, App, Div, Entity, FontWeight,
-    Image, ImageFormat, ObjectFit,
+    div, img, AnyElement, App, Div, Entity, FontWeight, Image, ImageFormat, ObjectFit,
 };
 use gpui_component::tooltip::Tooltip;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
-use super::common::{modal_backdrop, modal_header};
+use super::common::{action_btn, modal_backdrop, modal_header};
 use super::icons::{icon, IconKind};
 use super::stepped_slider::{Scale, SteppedSlider};
 use super::theme::{hexa, Palette};
+use super::zoom::px;
 use crate::app::wallpaper::{self, Change, Effects, Picture, Preset};
 use crate::app::AppStore;
 use crate::i18n::{t, Lang};
-use std::rc::Rc;
+
+static PRESET_THUMBS: LazyLock<[Arc<Image>; Preset::ALL.len()]> = LazyLock::new(|| {
+    Preset::ALL.map(|id| Arc::new(Image::from_bytes(ImageFormat::Svg, id.svg().to_vec())))
+});
+
+pub fn preset_thumb(idx: usize) -> Arc<Image> {
+    PRESET_THUMBS[idx].clone()
+}
+
+pub fn preset_title(id: Preset, lang: Lang) -> &'static str {
+    match id {
+        Preset::TeaHills => t(lang, "Đồi trà", "Tea hills"),
+        Preset::Harbour => t(lang, "Cửa biển", "Harbour"),
+        Preset::Bamboo => t(lang, "Mành tre", "Bamboo"),
+        Preset::Tide => t(lang, "Thuỷ triều", "Tide"),
+        Preset::Courtyard => t(lang, "Hiên nắng", "Sunlit courtyard"),
+    }
+}
+
+static DEFAULT_THUMB: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    const SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><polygon points="0,0 64,0 0,64" fill="#eef2f6"/><polygon points="64,0 64,64 0,64" fill="#1e293b"/><line x1="64" y1="0" x2="0" y2="64" stroke="#94a3b8" stroke-opacity="0.55" stroke-width="2"/></svg>"##;
+    Arc::new(Image::from_bytes(ImageFormat::Svg, SVG.to_vec()))
+});
+
+/// Ô hình nền mặc định chia chéo 2 nửa sáng / tối phẳng đơn giản (cùng pipeline bo góc GPU với ảnh preset).
+pub fn default_swatch_graphic(radius: f32) -> AnyElement {
+    img(DEFAULT_THUMB.clone())
+        .size_full()
+        .rounded(px(radius))
+        .object_fit(ObjectFit::Cover)
+        .into_any_element()
+}
 
 pub fn background(picture: &Picture) -> Div {
-    layer(picture, 0.)
+    layer(picture, 0.0)
 }
 
 fn layer(picture: &Picture, radius: f32) -> Div {
@@ -81,7 +113,7 @@ fn preview(picture: Option<&Picture>, pal: Palette, lang: Lang) -> Div {
         .border_1()
         .border_color(pal.border_strong)
         .bg(pal.chat_bg)
-        .children(picture.map(|picture| layer(picture, 11.)))
+        .children(picture.map(|picture| layer(picture, 11.0)))
         .child(
             div()
                 .size_full()
@@ -93,7 +125,7 @@ fn preview(picture: Option<&Picture>, pal: Palette, lang: Lang) -> Div {
                 .child(
                     div().flex().justify_center().child(
                         div()
-                            .px(px(12.))
+                            .px(px(12.0))
                             .py(px(3.5))
                             .rounded_full()
                             .bg(pal.surface)
@@ -125,13 +157,15 @@ pub fn visible(s: &AppStore) -> bool {
 
 fn controls(
     store: &Entity<AppStore>,
-    draft: &Picture,
-    busy: bool,
+    editor: &wallpaper::Editor,
     pal: Palette,
     lang: Lang,
 ) -> Div {
-    let effects = draft.effects;
     let defaults = Effects::default();
+    let effects = editor.effects;
+    let inactive = editor.is_default();
+    let disabled = editor.saving || inactive;
+
     let row = |id: &'static str,
                label,
                scale,
@@ -139,47 +173,51 @@ fn controls(
                value,
                default,
                format: fn(i16, Lang) -> String,
-               release_only,
                apply: fn(&mut Effects, i16)| {
         let st = store.clone();
         SteppedSlider {
             id: id.into(),
             scale,
             label,
+            inline: false,
+            percent_input_max: None,
             steps,
             value,
             default,
             format,
-            disabled: busy,
-            release_only,
+            disabled,
+            release_only: false,
             pal,
             lang,
             on_change: Rc::new(move |value, cx| {
-                let Some(draft) = st
+                let Some(current_fx) = st
                     .read(cx)
                     .wallpaper
                     .editor
                     .as_ref()
-                    .and_then(|e| e.draft.as_ref())
+                    .filter(|e| !e.is_default())
+                    .map(|e| e.effects)
                 else {
                     return;
                 };
-                let mut next = draft.effects;
+                let mut next = current_fx;
                 apply(&mut next, value);
-                if next != draft.effects {
+                if next != current_fx {
                     wallpaper::change(&st, Change::Adjust(next), cx);
                 }
             }),
         }
     };
+
     div()
         .flex()
         .flex_col()
         .flex_shrink_0()
         .bg(pal.surface2)
-        .rounded(px(12.))
+        .rounded(px(12.0))
         .border_1()
         .border_color(pal.border)
+        .when(inactive, |d| d.opacity(0.48))
         .child(row(
             "wall-opacity",
             t(lang, "Độ đậm", "Opacity"),
@@ -188,10 +226,9 @@ fn controls(
             effects.opacity.into(),
             defaults.opacity.into(),
             |v, _| format!("{v}%"),
-            false,
             |fx, v| fx.opacity = v as u8,
         ))
-        .child(div().h(px(1.)).mx(px(12.)).bg(pal.line_soft))
+        .child(div().h(px(1.0)).mx(px(12.0)).bg(pal.line_soft))
         .child(row(
             "wall-light",
             t(lang, "Độ sáng", "Brightness"),
@@ -206,10 +243,9 @@ fn controls(
                     format!("{v:+}%")
                 }
             },
-            false,
             |fx, v| fx.brightness = v as i8,
         ))
-        .child(div().h(px(1.)).mx(px(12.)).bg(pal.line_soft))
+        .child(div().h(px(1.0)).mx(px(12.0)).bg(pal.line_soft))
         .child(row(
             "wall-blur",
             t(lang, "Làm mờ", "Blur"),
@@ -226,53 +262,67 @@ fn controls(
                 }
                 .into()
             },
-            true,
             |fx, v| fx.blur = v as u8,
         ))
 }
 
-fn presets(store: &Entity<AppStore>, editor: &wallpaper::Editor, pal: Palette, lang: Lang) -> Div {
-    // GPUI nạp và cache ảnh thu nhỏ 48×36, chỉ dựng bản lớn khi chọn.
-    static THUMBS: LazyLock<[Arc<Image>; Preset::ALL.len()]> = LazyLock::new(|| {
-        Preset::ALL.map(|id| Arc::new(Image::from_bytes(ImageFormat::Svg, id.svg().to_vec())))
-    });
-    let current = editor
-        .draft
-        .as_ref()
-        .and_then(|p| Preset::from_svg(p.source().0));
-    let mut strip = div().flex().items_center().gap(px(5.)).flex_shrink_0();
+fn swatches(store: &Entity<AppStore>, editor: &wallpaper::Editor, pal: Palette, lang: Lang) -> Div {
+    let current = editor.selected_preset();
+    let is_default = editor.is_default();
+    let default_tip = if editor.per_chat() {
+        t(lang, "Dùng nền chung", "Use default")
+    } else {
+        t(lang, "Mặc định", "Default")
+    };
+    let st_def = store.clone();
+
+    let mut strip = div().flex().items_center().gap(px(6.0)).flex_shrink_0().child(
+        div()
+            .id("wall-preset-default")
+            .size(px(28.0))
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .aria_label(default_tip)
+            .tooltip(move |window, cx| Tooltip::new(default_tip).build(window, cx))
+            .border_1()
+            .border_color(pal.border_strong)
+            .when(is_default, |d| {
+                d.border_2().border_color(pal.accent).p(px(1.5))
+            })
+            .when(!editor.saving && !is_default, |d| {
+                d.cursor_pointer()
+                    .hover(move |h| h.border_color(pal.accent))
+                    .on_click(move |_, _, cx| wallpaper::change(&st_def, Change::Reset, cx))
+            })
+            .child(default_swatch_graphic(if is_default { 5.0 } else { 7.0 })),
+    );
+
     for (i, id) in Preset::ALL.into_iter().enumerate() {
-        let title = match id {
-            Preset::TeaHills => t(lang, "Đồi trà", "Tea hills"),
-            Preset::Harbour => t(lang, "Cửa biển", "Harbour"),
-            Preset::Bamboo => t(lang, "Mành tre", "Bamboo"),
-            Preset::Tide => t(lang, "Thuỷ triều", "Tide"),
-            Preset::Courtyard => t(lang, "Hiên nắng", "Sunlit courtyard"),
-        };
+        let title = preset_title(id, lang);
         let st = store.clone();
         let selected = current == Some(id);
         strip = strip.child(
             div()
                 .id(("wall-preset", i))
-                .size(px(28.))
-                .rounded(px(8.))
+                .size(px(28.0))
+                .rounded(px(8.0))
                 .overflow_hidden()
                 .aria_label(title)
                 .tooltip(move |window, cx| Tooltip::new(title).build(window, cx))
                 .border_1()
                 .border_color(pal.border_strong)
                 .when(selected, |d| {
-                    d.border_2().border_color(pal.accent).p(px(1.))
+                    d.border_2().border_color(pal.accent).p(px(1.5))
                 })
-                .when(!editor.busy && !selected, |d| {
+                .when(!editor.saving && !selected, |d| {
                     d.cursor_pointer()
                         .hover(move |h| h.border_color(pal.accent))
                         .on_click(move |_, _, cx| wallpaper::change(&st, Change::Preset(id), cx))
                 })
                 .child(
-                    img(THUMBS[i].clone())
+                    img(preset_thumb(i))
                         .size_full()
-                        .rounded(px(6.))
+                        .rounded(px(if selected { 5.0 } else { 7.0 }))
                         .object_fit(ObjectFit::Cover),
                 ),
         );
@@ -283,10 +333,9 @@ fn presets(store: &Entity<AppStore>, editor: &wallpaper::Editor, pal: Palette, l
 pub fn render(store: &Entity<AppStore>, pal: Palette, lang: Lang, cx: &App) -> Option<AnyElement> {
     let w = &store.read(cx).wallpaper;
     let editor = w.editor.as_ref()?;
-    let (title, reset, hint) = if editor.per_chat() {
+    let (title, hint) = if editor.per_chat() {
         (
             t(lang, "Hình nền trò chuyện", "Chat wallpaper"),
-            t(lang, "Dùng nền chung", "Use default"),
             t(
                 lang,
                 "Chỉ áp dụng cho cuộc trò chuyện này trên máy bạn.",
@@ -296,7 +345,6 @@ pub fn render(store: &Entity<AppStore>, pal: Palette, lang: Lang, cx: &App) -> O
     } else {
         (
             t(lang, "Hình nền chung", "Default chat wallpaper"),
-            t(lang, "Mặc định", "Reset"),
             t(
                 lang,
                 "Áp dụng trên máy này cho các cuộc trò chuyện chưa có nền riêng.",
@@ -304,91 +352,81 @@ pub fn render(store: &Entity<AppStore>, pal: Palette, lang: Lang, cx: &App) -> O
             ),
         )
     };
-    let button = |id: &'static str, label: &'static str| {
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(6.))
-            .rounded(px(8.))
-            .h(px(32.))
-            .px(px(10.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_size(px(13.))
-            .text_color(pal.text2)
-            .child(label)
-    };
     let pick = store.clone();
-    let restore = store.clone();
-    let mut actions = div()
+    let actions = div()
         .flex()
-        .flex_wrap()
         .flex_shrink_0()
         .items_center()
         .justify_between()
-        .gap(px(6.))
+        .gap(px(10.0))
+        .child(swatches(store, editor, pal, lang))
         .child(
             div()
+                .id("wall-pick")
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .child(
-                    button("wall-pick", t(lang, "Chọn ảnh", "Choose image"))
-                        .flex_row_reverse()
-                        .hover(move |h| h.bg(pal.surface3))
-                        .bg(pal.surface2)
-                        .border_1()
-                        .border_color(pal.border)
-                        .child(icon(IconKind::Image, 15., pal.text2))
-                        .when(!editor.busy, |d| {
-                            d.cursor_pointer().on_click(move |_, _, cx| {
-                                wallpaper::change(&pick, Change::Pick, cx)
-                            })
-                        }),
-                )
-                .child(presets(store, editor, pal, lang)),
-        );
-    if editor.draft.is_some() || w.failed(editor) {
-        actions = actions.child(
-            button("wall-reset", reset)
-                .flex_row_reverse()
-                .hover(move |h| h.bg(pal.hover_subtle))
-                .child(icon(IconKind::Refresh, 14., pal.muted))
-                .when(!editor.busy, |d| {
+                .justify_center()
+                .gap(px(6.0))
+                .rounded(px(8.5))
+                .h(px(32.0))
+                .px(px(11.0))
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.border)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(12.5))
+                .text_color(pal.text)
+                .flex_shrink_0()
+                .when(!editor.saving, |d| {
                     d.cursor_pointer()
-                        .on_click(move |_, _, cx| wallpaper::change(&restore, Change::Reset, cx))
-                }),
+                        .hover(move |h| h.bg(pal.surface3).border_color(pal.border_strong))
+                        .on_click(move |_, _, cx| wallpaper::change(&pick, Change::Pick, cx))
+                })
+                .child(icon(IconKind::Image, 15.0, pal.accent_fg))
+                .child(t(lang, "Chọn ảnh", "Choose image")),
         );
-    }
-    let mut body = div()
+
+    let hint_text = if w.failed(editor) {
+        t(
+            lang,
+            "Không đọc được nền đã lưu. Chọn ô mặc định hoặc ảnh mới.",
+            "Saved wallpaper unavailable. Choose default or another image.",
+        )
+    } else {
+        hint
+    };
+
+    // Luôn dựng đủ cả preview + dải ô chọn + khối 3 thanh kéo để chiều cao modal cố định 100%.
+    let body = div()
         .id("wall-scroll")
         .overflow_y_scroll()
         .min_h_0()
         .flex()
         .flex_col()
         .px(px(16.0))
-        .py(px(14.))
+        .py(px(14.0))
         .gap(px(12.0))
         .text_size(px(13.0))
-        .child(div().text_color(pal.text2).child(hint))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(if w.failed(editor) {
+                    pal.danger
+                } else {
+                    pal.text2
+                })
+                .child(hint_text),
+        )
         .child(preview(w.preview(editor), pal, lang))
-        .child(actions);
-    if w.failed(editor) {
-        body = body.child(div().text_color(pal.danger).child(t(
-            lang,
-            "Không đọc được nền đã lưu. Bạn có thể đặt lại hoặc chọn ảnh mới.",
-            "Saved wallpaper unavailable. Reset it or choose another image.",
-        )));
-    }
-    if let Some(draft) = &editor.draft {
-        body = body.child(controls(store, draft, editor.busy, pal, lang));
-    }
+        .child(actions)
+        .child(controls(store, editor, pal, lang));
+
     let close =
         |st: Entity<AppStore>| move |_: &mut gpui::Window, cx: &mut App| wallpaper::close(&st, cx);
     let cancel = store.clone();
     let save = store.clone();
-    let enabled = editor.dirty && !editor.busy;
+    let enabled = editor.dirty;
+
     let footer = div()
         .flex()
         .flex_shrink_0()
@@ -397,46 +435,38 @@ pub fn render(store: &Entity<AppStore>, pal: Palette, lang: Lang, cx: &App) -> O
         .gap(px(8.0))
         .border_t_1()
         .border_color(pal.border)
-        .px(px(16.))
-        .py(px(12.))
-        .when(editor.busy, |d| {
-            d.child(
-                div()
-                    .flex_1()
-                    .text_size(px(12.))
-                    .text_color(pal.muted)
-                    .child(t(lang, "Đang xử lý…", "Working…")),
-            )
-        })
+        .px(px(16.0))
+        .py(px(12.0))
+        .child(action_btn(
+            "wall-cancel",
+            t(lang, "Huỷ", "Cancel"),
+            false,
+            false,
+            pal,
+            move |_, cx| wallpaper::close(&cancel, cx),
+        ))
         .child(
-            button("wall-cancel", t(lang, "Hủy", "Cancel"))
-                .hover(move |h| h.bg(pal.hover_subtle))
-                .cursor_pointer()
-                .on_click(move |_, _, cx| wallpaper::close(&cancel, cx)),
-        )
-        .child(
-            button("wall-apply", t(lang, "Áp dụng", "Apply"))
-                .px(px(16.))
+            div()
+                .id("wall-apply")
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(14.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(if enabled { pal.accent } else { pal.surface3 })
+                .text_color(if enabled { pal.accent_ink } else { pal.muted })
+                .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .bg(linear_gradient(
-                    160.,
-                    linear_color_stop(pal.accent_grad_start, 0.),
-                    linear_color_stop(pal.accent_grad_end, 1.),
-                ))
-                .text_color(pal.accent_ink)
-                .opacity(if enabled { 1. } else { 0.5 })
-                .hover(move |h| {
-                    h.bg(linear_gradient(
-                        160.,
-                        linear_color_stop(pal.accent_grad_hover_start, 0.),
-                        linear_color_stop(pal.accent_grad_hover_end, 1.),
-                    ))
-                })
+                .whitespace_nowrap()
                 .when(enabled, |d| {
                     d.cursor_pointer()
+                        .hover(move |s| s.bg(pal.accent2))
                         .on_click(move |_, _, cx| wallpaper::change(&save, Change::Save, cx))
-                }),
+                })
+                .child(t(lang, "Áp dụng", "Apply")),
         );
+
     let card = div()
         .flex()
         .flex_col()
@@ -444,17 +474,20 @@ pub fn render(store: &Entity<AppStore>, pal: Palette, lang: Lang, cx: &App) -> O
         .max_w_full()
         .max_h_full()
         .bg(pal.surface)
+        .border_1()
+        .border_color(pal.border_strong)
         .text_color(pal.text)
         .rounded(px(16.0))
         .overflow_hidden()
         .shadow_lg()
         .child(
             modal_header(title, pal, close(store.clone()))
-                .py(px(13.))
+                .py(px(13.0))
                 .flex_shrink_0(),
         )
         .child(body)
         .child(footer);
+
     Some(modal_backdrop(
         "wallpaper-dialog",
         pal,
