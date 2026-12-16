@@ -131,18 +131,53 @@ pub fn start_event_pump(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Khởi động vòng làm mới hội thoại định kỳ 45s khi đã đăng nhập.
+/// Khởi động vòng làm mới hội thoại định kỳ 45s khi đã đăng nhập (tự dừng khi ngủ đông chạy nền không cửa sổ).
 pub fn start_periodic_refresh(store: Entity<AppStore>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| loop {
         cx.background_executor()
             .timer(Duration::from_secs(45))
             .await;
-        let logged_in = cx.update(|cx| store.read(cx).logged_in);
-        if logged_in {
+        let should_refresh = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && !s.background_hibernated && !cx.windows().is_empty()
+        });
+        if should_refresh {
             load_threads_async(store.clone(), cx).await;
         }
     })
     .detach();
+}
+
+/// Đánh thức các bộ đệm UI thiết yếu sau khi người dùng mở lại cửa sổ chính từ chế độ chạy nền tiết kiệm RAM.
+pub fn resume_from_background(store: Entity<AppStore>, reload_active: bool, cx: &mut App) {
+    let (was_hibernated, logged_in, need_emoji, active_to_reload, show_info) =
+        store.update(cx, |s, _| {
+            let was = std::mem::replace(&mut s.background_hibernated, false);
+            let reload = if was
+                && reload_active
+                && s.logged_in
+                && !s.app_lock.locked()
+                && s.messages.is_empty()
+            {
+                s.active.clone()
+            } else {
+                None
+            };
+            (was, s.logged_in, s.emoji_entries.is_empty(), reload, s.show_info)
+        });
+    if was_hibernated && logged_in {
+        if need_emoji {
+            load_emoji(store.clone(), cx);
+        }
+        chat_actions::load_threads(store.clone(), cx);
+        if let Some(tid) = active_to_reload {
+            chat_actions::load_chat(store.clone(), tid, cx);
+            chat_actions::mark_active_read_now(store.clone(), cx);
+            if show_info {
+                load_info_now(store.clone(), cx);
+            }
+        }
+    }
 }
 
 /// Khôi phục phiên lúc mở app:
@@ -195,8 +230,14 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
             chat_actions::hydrate_threads_local_instant_async(store.clone(), cx).await;
             chat_actions::hydrate_saved_files_async(store.clone(), cx).await;
             cx.update(|cx| {
-                if store.read(cx).logged_in {
-                    load_emoji(store.clone(), cx);
+                let (logged_in, hibernated) = {
+                    let s = store.read(cx);
+                    (s.logged_in, s.background_hibernated)
+                };
+                if logged_in {
+                    if !hibernated {
+                        load_emoji(store.clone(), cx);
+                    }
                     load_me(store.clone(), cx);
                     chat_actions::load_threads(store.clone(), cx);
                 }
@@ -1616,7 +1657,7 @@ fn handle_post_sync_or_reconnect(
             return;
         }
         load_threads_async(store_s.clone(), cx).await;
-        if store_s.read_with(cx, |s, _| s.app_lock.locked()) {
+        if store_s.read_with(cx, |s, _| s.app_lock.locked() || s.background_hibernated) {
             return;
         }
         let active_tid = store_s.read_with(cx, |s, _| {
@@ -1751,7 +1792,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
         api::invalidate_thread_msg_cache(&tid);
     }
     let active = store.read(cx).active.as_deref() == Some(tid.as_str())
-        && !store.read(cx).app_lock.locked();
+        && !store.read(cx).app_lock.locked()
+        && !store.read(cx).background_hibernated;
 
     match kind {
         "message" => {
@@ -2688,6 +2730,7 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
             if tid.is_empty() {
                 return;
             }
+            resume_from_background(store.clone(), false, cx);
             store.update(cx, |s, cx| {
                 s.close_overlay_modals();
                 s.rail_tab = 0;
@@ -2697,6 +2740,7 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
             select_thread(store.clone(), tid, cx);
         }
         "open-messages" => {
+            resume_from_background(store.clone(), false, cx);
             let pick = store.update(cx, |s, cx| {
                 s.close_overlay_modals();
                 s.rail_tab = 0;

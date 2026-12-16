@@ -20,6 +20,46 @@ use serde_json::Value;
 use super::window_state::{self, sanitize_file_name, ShellSettings};
 
 pub const PLACEHOLDER_FILE: &str = "noti-default.wav";
+pub const DEFAULT_NOTI_FILE: &str = "noti-messenger.mp3";
+pub const DEFAULT_RINGTONE_FILE: &str = "ringtone-zalo.mp3";
+
+/// Danh sách 25 file Mixkit thế hệ cũ cần tự dọn khỏi thư mục `sounds` khi nâng cấp
+/// (không chạm tới các file âm thanh riêng do người dùng tự chép vào).
+pub const LEGACY_MIXKIT_SOUNDS: &[&str] = &[
+    "noti-bells.mp3",
+    "noti-bubble.mp3",
+    "noti-chime.mp3",
+    "noti-confirm.mp3",
+    "noti-digital.mp3",
+    "noti-doorbell.mp3",
+    "noti-elevator.mp3",
+    "noti-flute.mp3",
+    "noti-interface.mp3",
+    "noti-longpop.mp3",
+    "noti-magic.mp3",
+    "noti-pop.mp3",
+    "noti-positive.mp3",
+    "noti-scifi.mp3",
+    "ringtone-classic.mp3",
+    "ringtone-futuristic.mp3",
+    "ringtone-hold.mp3",
+    "ringtone-marimba.mp3",
+    "ringtone-marimba-waiting.mp3",
+    "ringtone-old.mp3",
+    "ringtone-spell.mp3",
+    "ringtone-toy.mp3",
+    "ringtone-urgent.mp3",
+    "ringtone-vintage.mp3",
+    "ringtone-waiting.mp3",
+];
+
+pub fn is_legacy_mixkit_sound(name: &str) -> bool {
+    LEGACY_MIXKIT_SOUNDS.contains(&name.trim())
+}
+
+pub fn is_bundled_sound(name: &str) -> bool {
+    BUNDLED_SOUNDS.iter().any(|(n, _)| *n == name)
+}
 
 /// Thư mục âm thanh theo chuẩn dữ liệu XDG của ứng dụng (`zalux`, cho phép
 /// lại được; cho phép override bằng env cho test).
@@ -47,11 +87,14 @@ pub fn sounds_dir() -> PathBuf {
             .join("zalux")
             .join("sounds");
     }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| dirs_home().join(".local").join("share"));
-    base.join("zalux").join("sounds")
+    #[cfg(not(target_os = "macos"))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| dirs_home().join(".local").join("share"));
+        base.join("zalux").join("sounds")
+    }
 }
 
 /// Thư mục cấu hình người dùng của ứng dụng (hỗ trợ ghi đè qua biến môi trường khi test).
@@ -119,34 +162,30 @@ pub struct SoundItem {
     pub name: String,
 }
 
-/// Tên hiển thị tiếng Việt tinh gọn cho bộ âm thanh Mixkit đi kèm Zalux Studio.
+/// Tên hiển thị rõ ràng cho bộ âm báo & nhạc chuông chính thức của các ứng dụng và hệ điều hành.
 pub fn pretty_sound_name(file: &str, prefix: &str) -> String {
     match file {
-        "ringtone-classic.mp3" => "Điện thoại văn phòng".into(),
-        "ringtone-old.mp3" => "Điện thoại cổ điển".into(),
-        "ringtone-marimba.mp3" => "Marimba".into(),
-        "ringtone-marimba-waiting.mp3" => "Marimba chờ".into(),
-        "ringtone-hold.mp3" => "Chờ máy".into(),
-        "ringtone-waiting.mp3" => "Nhạc chờ".into(),
-        "ringtone-urgent.mp3" => "Khẩn cấp".into(),
-        "ringtone-futuristic.mp3" => "Tương lai".into(),
-        "ringtone-spell.mp3" => "Phép thuật".into(),
-        "ringtone-toy.mp3" => "Chuông vui nhộn".into(),
-        "ringtone-vintage.mp3" => "Cổ điển nhẹ".into(),
-        "noti-bells.mp3" => "Chuông gió".into(),
-        "noti-bubble.mp3" => "Bong bóng".into(),
-        "noti-chime.mp3" => "Chuông thanh".into(),
-        "noti-confirm.mp3" => "Xác nhận".into(),
-        "noti-digital.mp3" => "Kỹ thuật số".into(),
-        "noti-doorbell.mp3" => "Chuông cửa".into(),
-        "noti-elevator.mp3" => "Thang máy".into(),
-        "noti-flute.mp3" => "Tiếng sáo".into(),
-        "noti-interface.mp3" => "Giao diện".into(),
-        "noti-longpop.mp3" => "Bật nhẹ".into(),
-        "noti-magic.mp3" => "Lung linh".into(),
-        "noti-pop.mp3" => "Pop ngắn".into(),
-        "noti-positive.mp3" => "Tích cực".into(),
-        "noti-scifi.mp3" => "Khoa học viễn tưởng".into(),
+        "ringtone-zalo.mp3" => "Zalo".into(),
+        "ringtone-facetime.mp3" => "iOS / FaceTime (Reflection)".into(),
+        "ringtone-messenger.mp3" => "Messenger".into(),
+        "ringtone-telegram.mp3" => "Telegram".into(),
+        "ringtone-discord.mp3" => "Discord".into(),
+        "ringtone-whatsapp.mp3" => "WhatsApp".into(),
+        "ringtone-teams.mp3" => "Microsoft Teams".into(),
+        "ringtone-pixel.mp3" => "Google Pixel".into(),
+        "noti-messenger.mp3" => "Messenger".into(),
+        "noti-imessage.mp3" => "iMessage".into(),
+        "noti-telegram.mp3" => "Telegram".into(),
+        "noti-discord.mp3" => "Discord".into(),
+        "noti-slack.mp3" => "Slack".into(),
+        "noti-whatsapp.mp3" => "WhatsApp".into(),
+        "noti-teams.mp3" => "Microsoft Teams".into(),
+        "noti-ios-rebound.mp3" => "iOS Rebound".into(),
+        "noti-ios-note.mp3" => "iOS Note".into(),
+        "noti-ios-tritone.mp3" => "iOS Tri-tone".into(),
+        "noti-macos-glass.mp3" => "macOS Glass".into(),
+        "noti-win11.mp3" => "Windows 11".into(),
+        "noti-samsung.mp3" => "Samsung Whistle".into(),
         "noti-default.wav" => "Mặc định (Ding)".into(),
         _ => Path::new(file.strip_prefix(prefix).unwrap_or(file))
             .file_stem()
@@ -183,20 +222,29 @@ pub(crate) fn list_dir_names(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// File phát cho notification: setting → mọi `noti-*` trong dir →
-/// placeholder → None.
+/// File phát cho notification: setting → file custom người dùng thêm → mặc định (`noti-messenger.mp3`) → mọi `noti-*` → placeholder → None.
 pub fn resolve_notification_sound(dir: &Path, cfg: &ShellSettings) -> Option<PathBuf> {
     let pick = |name: &str| -> Option<PathBuf> {
+        if name.is_empty() {
+            return None;
+        }
         let p = dir.join(name);
         (p.is_file()).then_some(p)
     };
     if let Some(p) = pick(&cfg.noti_sound) {
         return Some(p);
     }
-    if let Some(item) = list_by_prefix(&list_dir_names(dir), "noti-")
-        .into_iter()
-        .find(|i| i.file != PLACEHOLDER_FILE)
+    let items = list_by_prefix(&list_dir_names(dir), "noti-");
+    if let Some(custom) = items
+        .iter()
+        .find(|i| i.file != PLACEHOLDER_FILE && !is_bundled_sound(&i.file))
     {
+        return Some(dir.join(&custom.file));
+    }
+    if let Some(p) = pick(DEFAULT_NOTI_FILE) {
+        return Some(p);
+    }
+    if let Some(item) = items.into_iter().find(|i| i.file != PLACEHOLDER_FILE) {
         return Some(dir.join(item.file));
     }
     pick(PLACEHOLDER_FILE)
@@ -760,7 +808,7 @@ pub fn play_preview(file: &Path) -> bool {
     play_preview_checked(file).is_ok()
 }
 
-/// Tìm file nhạc chuông đang chọn (hoặc ringtone-marimba mặc định / placeholder).
+/// Tìm file nhạc chuông đang chọn (hoặc `ringtone-zalo.mp3` mặc định / placeholder).
 pub fn resolve_ringtone_sound(dir: &Path, cfg: &ShellSettings) -> Option<PathBuf> {
     let pick = |name: &str| -> Option<PathBuf> {
         let p = dir.join(name);
@@ -771,7 +819,7 @@ pub fn resolve_ringtone_sound(dir: &Path, cfg: &ShellSettings) -> Option<PathBuf
             return Some(p);
         }
     }
-    if let Some(p) = pick("ringtone-marimba.mp3") {
+    if let Some(p) = pick(DEFAULT_RINGTONE_FILE) {
         return Some(p);
     }
     if let Some(item) = list_by_prefix(&list_dir_names(dir), "ringtone-").into_iter().next() {
@@ -808,7 +856,10 @@ pub fn start_ringtone_loop() {
             };
             let cell = RING_CHILD.get_or_init(|| std::sync::Mutex::new(None));
             if let Ok(mut g) = cell.lock() {
-                *g = Some(child);
+                if let Some(mut old) = g.replace(child) {
+                    let _ = old.kill();
+                    let _ = old.wait();
+                }
             }
             // Chờ phát xong 1 lượt (poll nhẹ để ngắt tức thì khi người dùng nghe/từ chối).
             loop {
@@ -857,33 +908,29 @@ pub fn stop_ringtone_loop() {
     }
 }
 
-/// Bộ âm thanh Mixkit (giấy phép Mixkit Free License) đi kèm Zalux Studio.
+/// Bộ âm báo tin nhắn ngắn (< 1.5s) và nhạc chuông phổ biến của các ứng dụng nhắn tin & hệ điều hành.
 const BUNDLED_SOUNDS: &[(&str, &[u8])] = &[
-    ("noti-bells.mp3", include_bytes!("../../assets/sounds/noti-bells.mp3")),
-    ("noti-bubble.mp3", include_bytes!("../../assets/sounds/noti-bubble.mp3")),
-    ("noti-chime.mp3", include_bytes!("../../assets/sounds/noti-chime.mp3")),
-    ("noti-confirm.mp3", include_bytes!("../../assets/sounds/noti-confirm.mp3")),
-    ("noti-digital.mp3", include_bytes!("../../assets/sounds/noti-digital.mp3")),
-    ("noti-doorbell.mp3", include_bytes!("../../assets/sounds/noti-doorbell.mp3")),
-    ("noti-elevator.mp3", include_bytes!("../../assets/sounds/noti-elevator.mp3")),
-    ("noti-flute.mp3", include_bytes!("../../assets/sounds/noti-flute.mp3")),
-    ("noti-interface.mp3", include_bytes!("../../assets/sounds/noti-interface.mp3")),
-    ("noti-longpop.mp3", include_bytes!("../../assets/sounds/noti-longpop.mp3")),
-    ("noti-magic.mp3", include_bytes!("../../assets/sounds/noti-magic.mp3")),
-    ("noti-pop.mp3", include_bytes!("../../assets/sounds/noti-pop.mp3")),
-    ("noti-positive.mp3", include_bytes!("../../assets/sounds/noti-positive.mp3")),
-    ("noti-scifi.mp3", include_bytes!("../../assets/sounds/noti-scifi.mp3")),
-    ("ringtone-classic.mp3", include_bytes!("../../assets/sounds/ringtone-classic.mp3")),
-    ("ringtone-futuristic.mp3", include_bytes!("../../assets/sounds/ringtone-futuristic.mp3")),
-    ("ringtone-hold.mp3", include_bytes!("../../assets/sounds/ringtone-hold.mp3")),
-    ("ringtone-marimba.mp3", include_bytes!("../../assets/sounds/ringtone-marimba.mp3")),
-    ("ringtone-marimba-waiting.mp3", include_bytes!("../../assets/sounds/ringtone-marimba-waiting.mp3")),
-    ("ringtone-old.mp3", include_bytes!("../../assets/sounds/ringtone-old.mp3")),
-    ("ringtone-spell.mp3", include_bytes!("../../assets/sounds/ringtone-spell.mp3")),
-    ("ringtone-toy.mp3", include_bytes!("../../assets/sounds/ringtone-toy.mp3")),
-    ("ringtone-urgent.mp3", include_bytes!("../../assets/sounds/ringtone-urgent.mp3")),
-    ("ringtone-vintage.mp3", include_bytes!("../../assets/sounds/ringtone-vintage.mp3")),
-    ("ringtone-waiting.mp3", include_bytes!("../../assets/sounds/ringtone-waiting.mp3")),
+    ("noti-discord.mp3", include_bytes!("../../assets/sounds/noti-discord.mp3")),
+    ("noti-imessage.mp3", include_bytes!("../../assets/sounds/noti-imessage.mp3")),
+    ("noti-ios-note.mp3", include_bytes!("../../assets/sounds/noti-ios-note.mp3")),
+    ("noti-ios-rebound.mp3", include_bytes!("../../assets/sounds/noti-ios-rebound.mp3")),
+    ("noti-ios-tritone.mp3", include_bytes!("../../assets/sounds/noti-ios-tritone.mp3")),
+    ("noti-macos-glass.mp3", include_bytes!("../../assets/sounds/noti-macos-glass.mp3")),
+    ("noti-messenger.mp3", include_bytes!("../../assets/sounds/noti-messenger.mp3")),
+    ("noti-samsung.mp3", include_bytes!("../../assets/sounds/noti-samsung.mp3")),
+    ("noti-slack.mp3", include_bytes!("../../assets/sounds/noti-slack.mp3")),
+    ("noti-teams.mp3", include_bytes!("../../assets/sounds/noti-teams.mp3")),
+    ("noti-telegram.mp3", include_bytes!("../../assets/sounds/noti-telegram.mp3")),
+    ("noti-whatsapp.mp3", include_bytes!("../../assets/sounds/noti-whatsapp.mp3")),
+    ("noti-win11.mp3", include_bytes!("../../assets/sounds/noti-win11.mp3")),
+    ("ringtone-discord.mp3", include_bytes!("../../assets/sounds/ringtone-discord.mp3")),
+    ("ringtone-facetime.mp3", include_bytes!("../../assets/sounds/ringtone-facetime.mp3")),
+    ("ringtone-messenger.mp3", include_bytes!("../../assets/sounds/ringtone-messenger.mp3")),
+    ("ringtone-pixel.mp3", include_bytes!("../../assets/sounds/ringtone-pixel.mp3")),
+    ("ringtone-teams.mp3", include_bytes!("../../assets/sounds/ringtone-teams.mp3")),
+    ("ringtone-telegram.mp3", include_bytes!("../../assets/sounds/ringtone-telegram.mp3")),
+    ("ringtone-whatsapp.mp3", include_bytes!("../../assets/sounds/ringtone-whatsapp.mp3")),
+    ("ringtone-zalo.mp3", include_bytes!("../../assets/sounds/ringtone-zalo.mp3")),
 ];
 
 fn which_in_dirs<I>(dirs: I, name: &str, windows_exe: bool) -> bool
@@ -930,8 +977,18 @@ pub fn play(file: &Path) {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        if cmd.spawn().is_err() {
-            debug!("[shell] spawn {player} thất bại — bỏ qua sound");
+        match cmd.spawn() {
+            Ok(mut child) => {
+                // Reap tiến trình phát ngắn hạn ngay khi kết thúc để 0% tích tụ zombie process.
+                let _ = std::thread::Builder::new()
+                    .name("zalux-snd-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+            Err(_) => {
+                debug!("[shell] spawn {player} thất bại — bỏ qua sound");
+            }
         }
     }
 }
@@ -945,10 +1002,16 @@ pub fn play_notification_sound() {
     }
 }
 
-/// Khởi tạo sounds dir: mkdir + giải nén bộ âm thanh Mixkit đi kèm + placeholder wav.
+/// Khởi tạo sounds dir: mkdir + dọn sạch 25 file Mixkit thế hệ cũ + giải nén bộ âm thanh mới + placeholder wav.
 pub fn prepare(dir: &Path) {
     if fs::create_dir_all(dir).is_err() {
         return;
+    }
+    for legacy in LEGACY_MIXKIT_SOUNDS {
+        let p = dir.join(legacy);
+        if p.is_file() {
+            let _ = fs::remove_file(&p);
+        }
     }
     let ph = dir.join(PLACEHOLDER_FILE);
     if !ph.is_file() {
@@ -956,13 +1019,32 @@ pub fn prepare(dir: &Path) {
     }
     for (name, bytes) in BUNDLED_SOUNDS {
         let p = dir.join(name);
-        if !p.is_file() {
+        let needs_write = match fs::metadata(&p) {
+            Ok(m) => !m.is_file() || m.len() != bytes.len() as u64,
+            Err(_) => true,
+        };
+        if needs_write {
             let _ = fs::write(&p, bytes);
         }
     }
     let readme = dir.join("README.txt");
     if !readme.is_file() {
         let _ = fs::write(&readme, PLACEHOLDER_README);
+    }
+    if dir == sounds_dir() {
+        let cfg = window_state::settings();
+        let reset_noti = is_legacy_mixkit_sound(&cfg.noti_sound);
+        let reset_ring = is_legacy_mixkit_sound(&cfg.ringtone);
+        if reset_noti || reset_ring {
+            let mut patch = serde_json::Map::new();
+            if reset_noti {
+                patch.insert("noti_sound".into(), Value::String(DEFAULT_NOTI_FILE.into()));
+            }
+            if reset_ring {
+                patch.insert("ringtone".into(), Value::String(String::new()));
+            }
+            window_state::update_settings(&Value::Object(patch));
+        }
     }
 }
 
@@ -1098,30 +1180,37 @@ mod tests {
         let mut cfg = ShellSettings::default();
         // rỗng → None khi chưa có gì
         assert_eq!(resolve_notification_sound(&dir, &cfg), None);
+        // Dựng giả file Mixkit cũ + file riêng của user trước khi gọi prepare()
+        fs::write(dir.join("noti-bells.mp3"), b"legacy").unwrap();
+        fs::write(dir.join("ringtone-marimba.mp3"), b"legacy").unwrap();
+        fs::write(dir.join("noti-my-custom.mp3"), b"user").unwrap();
         prepare(&dir);
-        // prepare() giải nén đủ bộ Mixkit (noti-bells.mp3 đầu bảng chữ cái)
+        // File Mixkit cũ bị dọn sạch, file custom của người dùng vẫn giữ nguyên
+        assert!(!dir.join("noti-bells.mp3").exists());
+        assert!(!dir.join("ringtone-marimba.mp3").exists());
+        assert_eq!(fs::read(dir.join("noti-my-custom.mp3")).unwrap(), b"user");
+        // Có file custom do user thả vào → ưu tiên hơn âm mặc định đi kèm
         assert_eq!(
             resolve_notification_sound(&dir, &cfg),
-            Some(dir.join("noti-bells.mp3"))
+            Some(dir.join("noti-my-custom.mp3"))
         );
-        // user thêm noti-aaa.mp3 (đầu bảng) → ưu tiên hơn noti-bells
-        fs::write(dir.join("noti-aaa.mp3"), b"x").unwrap();
+        // Xoá file custom → rơi về âm mặc định `noti-messenger.mp3`
+        fs::remove_file(dir.join("noti-my-custom.mp3")).unwrap();
         assert_eq!(
             resolve_notification_sound(&dir, &cfg),
-            Some(dir.join("noti-aaa.mp3"))
+            Some(dir.join(DEFAULT_NOTI_FILE))
         );
         // setting trỏ thẳng file → ưu tiên nhất
-        cfg.noti_sound = "noti-custom.mp3".into();
-        fs::write(dir.join("noti-custom.mp3"), b"x").unwrap();
+        cfg.noti_sound = "noti-telegram.mp3".into();
         assert_eq!(
             resolve_notification_sound(&dir, &cfg),
-            Some(dir.join("noti-custom.mp3"))
+            Some(dir.join("noti-telegram.mp3"))
         );
-        // setting trỏ file mất → rơi về noti-aaa, không crash
+        // setting trỏ file mất → rơi về mặc định, không crash
         cfg.noti_sound = "gone.mp3".into();
         assert_eq!(
             resolve_notification_sound(&dir, &cfg),
-            Some(dir.join("noti-aaa.mp3"))
+            Some(dir.join(DEFAULT_NOTI_FILE))
         );
         fs::remove_dir_all(&dir).ok();
     }

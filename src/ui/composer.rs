@@ -205,6 +205,16 @@ fn sticker_keyword_for_ascii_emoticon(token: &str) -> Option<String> {
 /// - Khi gõ qua từ/cụm từ mới: tự đổi sang gợi ý mới hoặc tự ẩn nếu cụm mới là chữ trung tính.
 /// - Không còn giới hạn 36 ký tự cả câu; hỗ trợ đầy đủ tiếng Việt có dấu, không dấu, teencode và emoji.
 pub fn sticker_suggest_keyword(draft: &str) -> Option<String> {
+    let lead = draft.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '\u{200B}' | '\u{FEFF}' | '\u{2060}')
+    });
+    // Tuyệt đối không bắn từ khoá gợi ý sticker lên máy chủ Zalo khi người dùng đang gõ lệnh riêng tư `@AI`.
+    if crate::app::ai_agent::is_ai_draft(draft)
+        || lead == "@"
+        || lead.get(..2).is_some_and(|h| h.eq_ignore_ascii_case("@a"))
+    {
+        return None;
+    }
     let raw = draft.trim();
     // Emoticon ASCII ở cuối nháp (`:D`, `:))`, `<3`, `/-heart`, `:v`…): gợi ý sticker theo cảm xúc đó.
     if !raw.contains("http://") && !raw.contains("https://") {
@@ -598,19 +608,28 @@ fn find_group_mention_byte_ranges(
     out
 }
 
-/// Dựng danh sách ứng viên `@mention` khớp truy vấn (có hỗ trợ tìm không dấu tiếng Việt).
+/// Dựng danh sách ứng viên `@mention` khớp truy vấn (hỗ trợ `@AI` riêng tư ở đầu câu cho cả chat 1-1 lẫn nhóm,
+/// cùng `@All` và thành viên nhóm có tìm không dấu tiếng Việt).
 fn compute_mention_candidates(
     draft: &str,
     is_group: bool,
     group_members: &[api::GroupMember],
     aliases: &std::collections::HashMap<String, String>,
-) -> Option<(usize, String, bool, Vec<api::GroupMember>)> {
-    if !is_group {
-        return None;
-    }
+) -> Option<(usize, String, bool, bool, Vec<api::GroupMember>)> {
     let (at, q) = trailing_mention_query(draft)?;
     let ql = q.to_lowercase();
     let q_ascii = fold_vi_ascii(q);
+    // `@AI` chỉ gợi ý khi `@` đứng ở đầu tin nhắn (tránh trùng khi tag giữa câu).
+    let include_ai = draft[..at].trim().is_empty() && "ai".starts_with(&ql);
+
+    if !is_group {
+        return if include_ai {
+            Some((at, q.to_string(), true, false, Vec::new()))
+        } else {
+            None
+        };
+    }
+
     let include_all = ql.is_empty()
         || "all".starts_with(&ql)
         || "mọi người".contains(&ql)
@@ -649,10 +668,10 @@ fn compute_mention_candidates(
         });
     }
     list.truncate(7);
-    if !include_all && list.is_empty() {
+    if !include_ai && !include_all && list.is_empty() {
         None
     } else {
-        Some((at, q.to_string(), include_all, list))
+        Some((at, q.to_string(), include_ai, include_all, list))
     }
 }
 
@@ -962,35 +981,48 @@ impl ComposerView {
     fn active_mention_context(
         &self,
         cx: &App,
-    ) -> Option<(String, usize, String, bool, Vec<api::GroupMember>)> {
+    ) -> Option<(String, usize, String, bool, bool, Vec<api::GroupMember>)> {
         let draft = self.draft_input.read(cx).value().to_string();
         let (is_group, members, aliases) = {
             let s = self.store.read(cx);
             let grp = s.active_thread().map(|t| t.group).unwrap_or(false);
             (grp, s.group_info.members.clone(), s.user_aliases.clone())
         };
-        let (at, q, include_all, list) =
+        let (at, q, include_ai, include_all, list) =
             compute_mention_candidates(&draft, is_group, &members, &aliases)?;
         if self.mention_dismissed_at == Some(at) {
             return None;
         }
-        Some((draft, at, q, include_all, list))
+        Some((draft, at, q, include_ai, include_all, list))
     }
 
     fn try_accept_active_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((draft, at, _q, include_all, members)) = self.active_mention_context(cx) else {
+        let Some((draft, at, q, include_ai, include_all, members)) = self.active_mention_context(cx) else {
             return false;
         };
-        let total = usize::from(include_all) + members.len();
+        // Nếu người dùng đã gõ đủ `@AI` kèm sẵn tệp/tin Reply và bấm Enter -> gửi thẳng lệnh `@AI` thay vì chỉ thêm dấu cách.
+        if include_ai && q.eq_ignore_ascii_case("ai") {
+            let has_ctx = {
+                let s = self.store.read(cx);
+                !s.pending_attachments.is_empty() || s.reply_to.is_some()
+            };
+            if has_ctx {
+                return false;
+            }
+        }
+        let prefix_count = usize::from(include_ai) + usize::from(include_all);
+        let total = prefix_count + members.len();
         if total == 0 {
             return false;
         }
         let sel = self.mention_sel_idx.min(total - 1);
         let base = &draft[..at];
-        let next_draft = if include_all && sel == 0 {
+        let next_draft = if include_ai && sel == 0 {
+            format!("{base}@AI ")
+        } else if include_all && sel == usize::from(include_ai) {
             format!("{base}@All ")
         } else {
-            let m_idx = if include_all { sel - 1 } else { sel };
+            let m_idx = sel - prefix_count;
             let Some(m) = members.get(m_idx) else {
                 return false;
             };
@@ -1277,10 +1309,10 @@ impl ComposerView {
     }
 
     fn move_mention_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
-        let Some((_draft, _at, _q, include_all, members)) = self.active_mention_context(cx) else {
+        let Some((_draft, _at, _q, include_ai, include_all, members)) = self.active_mention_context(cx) else {
             return false;
         };
-        let total = usize::from(include_all) + members.len();
+        let total = usize::from(include_ai) + usize::from(include_all) + members.len();
         if total == 0 {
             return false;
         }
@@ -1295,7 +1327,7 @@ impl ComposerView {
     }
 
     fn dismiss_active_mention(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((_draft, at, _q, _include_all, _members)) = self.active_mention_context(cx) else {
+        let Some((_draft, at, _q, _include_ai, _include_all, _members)) = self.active_mention_context(cx) else {
             return false;
         };
         self.mention_dismissed_at = Some(at);
@@ -1630,6 +1662,7 @@ impl ComposerView {
         &self,
         draft: &str,
         at_pos: usize,
+        include_ai: bool,
         include_all: bool,
         members: &[api::GroupMember],
         selected_idx: usize,
@@ -1661,7 +1694,11 @@ impl ComposerView {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.muted)
-                            .child(t(lang, "Nhắc thành viên", "Mention member")),
+                            .child(if !include_all && members.is_empty() {
+                                t(lang, "Trợ lý riêng tư", "Private assistant")
+                            } else {
+                                t(lang, "Nhắc tên / Trợ lý @AI", "Mention / @AI Assistant")
+                            }),
                     )
                     .child(
                         div()
@@ -1671,9 +1708,81 @@ impl ComposerView {
                     ),
             );
 
+        if include_ai {
+            let ai_draft = format!("{base}@AI ");
+            let is_sel = selected_idx == 0;
+            list = list.child(
+                div()
+                    .id("mn-ai-private")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(5.5))
+                    .rounded(px(8.0))
+                    .bg(if is_sel {
+                        pal.accent_soft
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if is_sel {
+                        hexa(pal.accent_rgb, 0.38)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(if is_sel { pal.accent_soft } else { pal.surface3 }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.mention_sel_idx = 0;
+                        this.mention_dismissed_at = None;
+                        this.set_draft_and_focus(ai_draft.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(24.0))
+                            .rounded_full()
+                            .bg(pal.accent_soft)
+                            .border_1()
+                            .border_color(hexa(pal.accent_rgb, 0.32))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(IconKind::Sparkles, 12.5, pal.accent_fg)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_fg)
+                                    .child("@AI"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(t(
+                                        lang,
+                                        "Trợ lý riêng tư · Chỉ mình bạn thấy (đọc chat, tệp & tìm Web)",
+                                        "Private assistant · Only visible to you (read chat, files & web)",
+                                    )),
+                            ),
+                    ),
+            );
+        }
+
         if include_all {
             let all_draft = format!("{base}@All ");
-            let is_sel = selected_idx == 0;
+            let is_sel = selected_idx == usize::from(include_ai);
             list = list.child(
                 div()
                     .id("mn-all")
@@ -1745,7 +1854,7 @@ impl ComposerView {
         }
 
         for (idx, m) in members.iter().enumerate() {
-            let item_pos = idx + usize::from(include_all);
+            let item_pos = idx + usize::from(include_ai) + usize::from(include_all);
             let is_sel = selected_idx == item_pos;
             let mname = m.name.clone();
             // Alias chỉ cho nhãn; `next_draft` giữ tên gốc.
@@ -2785,7 +2894,7 @@ impl Render for ComposerView {
         let mention_aliases = self.store.read(cx).user_aliases.clone();
         let mention_ctx =
             compute_mention_candidates(&draft, is_group, &group_members, &mention_aliases);
-        if let Some((at_pos, ref q, include_all, ref list)) = mention_ctx {
+        if let Some((at_pos, ref q, include_ai, include_all, ref list)) = mention_ctx {
             let query_key = format!("{at_pos}:{q}");
             if self.mention_last_query != query_key {
                 self.mention_last_query = query_key;
@@ -2794,7 +2903,7 @@ impl Render for ComposerView {
                     self.mention_dismissed_at = None;
                 }
             }
-            let total = usize::from(include_all) + list.len();
+            let total = usize::from(include_ai) + usize::from(include_all) + list.len();
             if total > 0 && self.mention_sel_idx >= total {
                 self.mention_sel_idx = 0;
             }
@@ -2803,7 +2912,8 @@ impl Render for ComposerView {
             self.mention_last_query.clear();
             self.mention_dismissed_at = None;
         }
-        let mention_ctx = mention_ctx.filter(|(at_pos, _, _, _)| self.mention_dismissed_at != Some(*at_pos));
+        let mention_ctx =
+            mention_ctx.filter(|(at_pos, _, _, _, _)| self.mention_dismissed_at != Some(*at_pos));
 
         let store_paste = self.store.clone();
         let input_paste = self.draft_input.clone();
@@ -2879,11 +2989,12 @@ impl Render for ComposerView {
                 }
             }));
 
-        // Gợi ý @mention trong nhóm (hỗ trợ cả @All + chọn nhanh bằng ↑↓ / Tab / Enter).
-        if let Some((at_pos, _q, include_all, members)) = mention_ctx {
+        // Gợi ý @mention / @AI (hỗ trợ cả chat 1-1 lẫn nhóm + chọn nhanh bằng ↑↓ / Tab / Enter).
+        if let Some((at_pos, _q, include_ai, include_all, members)) = mention_ctx {
             root = root.child(self.render_mention_popup(
                 &draft,
                 at_pos,
+                include_ai,
                 include_all,
                 &members,
                 self.mention_sel_idx,
@@ -2891,6 +3002,91 @@ impl Render for ComposerView {
                 pal,
                 cx,
             ));
+        }
+
+        // Huy hiệu rõ ràng khi đang ở chế độ `@AI` để người dùng yên tâm 100% nội dung không gửi lên Zalo.
+        if crate::app::ai_agent::is_ai_draft(&draft) {
+            let st_cfg = self.store.clone();
+            let model_lbl = {
+                let m = self.store.read(cx).shell_settings.ai_model.trim().to_string();
+                if m.is_empty() {
+                    t(lang, "Chưa chọn model", "Model not set").to_string()
+                } else {
+                    m
+                }
+            };
+            root = root.child(
+                div()
+                    .id("composer-ai-private-banner")
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(hexa(pal.accent_rgb, 0.34))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(icon(IconKind::Sparkles, 13.5, pal.accent_fg))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_fg)
+                                    .whitespace_nowrap()
+                                    .child(t(
+                                        lang,
+                                        "Trợ lý @AI · Chỉ mình bạn thấy",
+                                        "@AI Assistant · Only visible to you",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(t(
+                                        lang,
+                                        "— không gửi tin nhắn lên cuộc trò chuyện Zalo",
+                                        "— never sent to the Zalo conversation",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("composer-ai-open-cfg")
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded_full()
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text2)
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(pal.accent_fg))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_cfg.update(cx, |s, cx| {
+                                    s.settings_open = true;
+                                    s.settings_target_tab = Some(4);
+                                    s.open_ai_settings_subview = true;
+                                    cx.notify();
+                                });
+                            })
+                            .child(model_lbl),
+                    ),
+            );
         }
 
         // Gợi ý sticker dạng thẻ nổi overlay (hiện cả khi đang mở Emoji Picker để bổ sung ngay khi chọn emoji!).
@@ -3282,6 +3478,25 @@ mod tests {
         let kept_partial = filter_spans_splitting_selection(spans, 1..6);
         assert_eq!(kept_partial.len(), 1);
         assert_eq!(kept_partial[0].0, 10..12);
+    }
+
+    #[test]
+    fn mention_candidates_offers_ai_at_start_in_both_dm_and_group() {
+        let empty_aliases = std::collections::HashMap::new();
+        // Trong chat 1-1: gõ `@` hoặc `@a` ở đầu câu gợi ý `@AI`, nhưng giữa câu thì không.
+        let dm = compute_mention_candidates("@a", false, &[], &empty_aliases).expect("dm @a");
+        assert!(dm.2 && !dm.3 && dm.4.is_empty());
+        assert!(compute_mention_candidates("alo @a", false, &[], &empty_aliases).is_none());
+
+        // Trong nhóm: gõ `@` ở đầu câu hiện cả `@AI` lẫn `@All`.
+        let grp = compute_mention_candidates("@", true, &[], &empty_aliases).expect("group @");
+        assert!(grp.2 && grp.3);
+
+        // Chế độ riêng tư `@AI`: tuyệt đối không rò rỉ từ khoá sang gợi ý sticker của Zalo!
+        assert_eq!(sticker_suggest_keyword("@"), None);
+        assert_eq!(sticker_suggest_keyword("@a"), None);
+        assert_eq!(sticker_suggest_keyword("@AI tìm mật khẩu ngân hàng :D"), None);
+        assert_eq!(sticker_suggest_keyword("\u{200B}@ai tóm tắt lương thưởng ❤️"), None);
     }
 
 }

@@ -167,6 +167,34 @@ pub struct ShellSettings {
     pub sidebar_droplet_y_ratio: f32,
     /// Ghi nhớ trạng thái đang thu gọn thanh danh sách desktop.
     pub sidebar_collapsed: bool,
+    /// Bật trợ lý riêng tư `@AI` ngay trong ô soạn tin ("Chỉ mình bạn thấy").
+    pub ai_enabled: bool,
+    /// Preset kết nối nhanh: `"ollama"` | `"lmstudio"` | `"openai"` | `"openrouter"` | `"deepseek"` | `"gemini"` | `"custom"`.
+    pub ai_preset: String,
+    /// Base URL chuẩn OpenAI-compatible (vd `http://localhost:11434/v1` hoặc `https://api.openai.com/v1`).
+    pub ai_base_url: String,
+    /// Tên model đang chọn (vd `qwen2.5:7b`, `gpt-4o-mini`, `deepseek-chat`).
+    pub ai_model: String,
+    /// API Key đã mã hoá AES-256-GCM qua OS Keychain (`v1$...` hoặc `mem1$...`, rỗng nếu chạy local không cần key).
+    pub ai_encrypted_api_key: String,
+    /// Cho phép `@AI` tra cứu thông tin trên Web khi cần.
+    pub ai_allow_web_search: bool,
+    /// Cho phép `@AI` tìm chéo sang các hội thoại khác (vẫn luôn chặn cứng mọi hội thoại ẩn / khoá PIN).
+    pub ai_allow_cross_chat: bool,
+    /// Tạm ẩn các thẻ `@AI` trên luồng chat hiện tại để xem khung chat nguyên bản.
+    pub ai_hide_cards: bool,
+}
+
+pub fn ai_preset_base_url(preset: &str) -> Option<&'static str> {
+    match preset.trim() {
+        "ollama" => Some("http://localhost:11434/v1"),
+        "lmstudio" => Some("http://localhost:1234/v1"),
+        "openai" => Some("https://api.openai.com/v1"),
+        "openrouter" => Some("https://openrouter.ai/api/v1"),
+        "deepseek" => Some("https://api.deepseek.com/v1"),
+        "gemini" => Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+        _ => None,
+    }
 }
 
 /// Trạng thái định dạng văn bản giàu `Aa` được lưu bền vững trong `shell-settings.json`.
@@ -233,6 +261,14 @@ impl Default for ShellSettings {
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: false,
+            ai_enabled: true,
+            ai_preset: "ollama".into(),
+            ai_base_url: "http://localhost:11434/v1".into(),
+            ai_model: String::new(),
+            ai_encrypted_api_key: String::new(),
+            ai_allow_web_search: true,
+            ai_allow_cross_chat: false,
+            ai_hide_cards: false,
         }
     }
 }
@@ -272,7 +308,11 @@ impl ShellSettings {
                 | "allow_unencrypted_storage"
                 | "account_display_seen"
                 | "sidebar_collapsed"
-                | "sidebar_bubble_timer_bar" => {
+                | "sidebar_bubble_timer_bar"
+                | "ai_enabled"
+                | "ai_allow_web_search"
+                | "ai_allow_cross_chat"
+                | "ai_hide_cards" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
                         "send_on_enter" => out.send_on_enter = b,
@@ -292,6 +332,10 @@ impl ShellSettings {
                         "account_display_seen" => out.account_display_seen = b,
                         "sidebar_collapsed" => out.sidebar_collapsed = b,
                         "sidebar_bubble_timer_bar" => out.sidebar_bubble_timer_bar = b,
+                        "ai_enabled" => out.ai_enabled = b,
+                        "ai_allow_web_search" => out.ai_allow_web_search = b,
+                        "ai_allow_cross_chat" => out.ai_allow_cross_chat = b,
+                        "ai_hide_cards" => out.ai_hide_cards = b,
                         _ => out.quick_reply_enabled = b,
                     }
                 }
@@ -462,6 +506,55 @@ impl ShellSettings {
                         }
                     }
                 }
+                "ai_preset" => {
+                    if let Some(s) = v.as_str() {
+                        let clean = s.trim();
+                        if matches!(
+                            clean,
+                            "ollama"
+                                | "lmstudio"
+                                | "openai"
+                                | "openrouter"
+                                | "deepseek"
+                                | "gemini"
+                                | "custom"
+                        ) {
+                            out.ai_preset = clean.to_string();
+                        }
+                    }
+                }
+                "ai_base_url" => {
+                    if let Some(s) = v.as_str() {
+                        let clean = s.trim().trim_end_matches('/');
+                        if clean.len() <= 512
+                            && (clean.is_empty()
+                                || clean.starts_with("http://")
+                                || clean.starts_with("https://"))
+                        {
+                            out.ai_base_url = clean.to_string();
+                        }
+                    }
+                }
+                "ai_model" => {
+                    if let Some(s) = v.as_str() {
+                        let clean = s.trim();
+                        if clean.len() <= 192 {
+                            out.ai_model = clean.to_string();
+                        }
+                    }
+                }
+                "ai_encrypted_api_key" => {
+                    if let Some(s) = v.as_str() {
+                        let clean = s.trim();
+                        // Tuyệt đối từ chối chuỗi dạng rõ (chỉ chấp nhận rỗng hoặc bản mã hoá AES-GCM v1$/mem1$).
+                        if clean.is_empty()
+                            || ((clean.starts_with("v1$") || clean.starts_with("mem1$"))
+                                && clean.len() <= 2048)
+                        {
+                            out.ai_encrypted_api_key = clean.to_string();
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -600,6 +693,11 @@ pub fn save_shell_settings(dir: &Path, settings: &ShellSettings) {
     }
     if let Ok(json) = serde_json::to_string_pretty(settings) {
         if fs::write(&tmp, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
             if fs::rename(&tmp, &path).is_err() {
                 let _ = fs::remove_file(&tmp);
             }
@@ -614,6 +712,7 @@ static SETTINGS: std::sync::OnceLock<std::sync::Mutex<ShellSettings>> = std::syn
 fn settings_mutex() -> &'static std::sync::Mutex<ShellSettings> {
     SETTINGS.get_or_init(|| {
         let dir = shell_data_dir();
+        #[allow(unused_mut)]
         let mut st = load_shell_settings(&dir);
         #[cfg(target_os = "linux")]
         {
@@ -1117,11 +1216,19 @@ mod tests {
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: true,
+            ai_enabled: true,
+            ai_preset: "ollama".into(),
+            ai_base_url: "http://localhost:11434/v1".into(),
+            ai_model: String::new(),
+            ai_encrypted_api_key: String::new(),
+            ai_allow_web_search: true,
+            ai_allow_cross_chat: false,
+            ai_hide_cards: false,
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 37);
+        assert_eq!(obj.len(), 45);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");
         assert_eq!(v["sidebar_reveal_mode"], "hover");

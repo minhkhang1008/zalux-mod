@@ -1473,7 +1473,7 @@ fn responsive_bubble_max_w(chat_w: f32, mine: bool) -> f32 {
 
 /// Cập nhật trạng thái hover của hàng tin nhắn kèm độ trễ thoát 180ms để khi di chuột từ
 /// bong bóng sang thanh hành động nhanh hoặc nút thả tim góc dưới không bao giờ bị tắt đột ngột.
-fn set_msg_hover(store: &Entity<AppStore>, msg_idx: usize, hovered: bool, cx: &mut App) {
+pub(crate) fn set_msg_hover(store: &Entity<AppStore>, msg_idx: usize, hovered: bool, cx: &mut App) {
     if hovered {
         let need_notify = store.update(cx, |s, cx| {
             if s.lightbox.is_some() {
@@ -1621,7 +1621,8 @@ pub fn render_message_row(
             let inner_text_max_w = (bubble_max_w - 28.0).max(140.0);
             let is_row_hovered = {
                 let s = store.read(cx);
-                s.lightbox.is_none() && s.hovered_msg_idx == Some(*idx)
+                s.lightbox.is_none()
+                    && (s.hovered_msg_idx == Some(*idx) || s.rx_hover_for == Some(*idx))
             };
 
             let is_recalled = msg.kind == "recall" || msg.kind == "chat.undo";

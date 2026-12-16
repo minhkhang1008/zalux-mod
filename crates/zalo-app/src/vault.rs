@@ -38,7 +38,13 @@ static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
 /// Mặc định `false` ở bản sản phẩm (chỉ giữ phiên trong RAM + cảnh báo UI, 0% âm thầm hạ cấp plaintext).
 /// Trong `#[cfg(test)]` mặc định `true` để tương thích các test đĩa cục bộ không có Keyring thật.
 static ALLOW_UNENCRYPTED_STORAGE: AtomicBool = AtomicBool::new(cfg!(test));
+static DISABLE_OS_KEYRING: AtomicBool = AtomicBool::new(cfg!(test));
 static KEYRING_UNAVAILABLE_REASON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// Tắt truy cập OS Keyring thật (dùng cho unit test của binary UI để không bật hộp thoại Keychain hoặc chạm dữ liệu thật).
+pub fn set_disable_os_keyring(disable: bool) {
+    DISABLE_OS_KEYRING.store(disable, Ordering::Release);
+}
 
 fn reason_lock() -> &'static Mutex<Option<String>> {
     KEYRING_UNAVAILABLE_REASON.get_or_init(|| Mutex::new(None))
@@ -174,6 +180,11 @@ pub fn try_load_or_create_master_key() -> Result<[u8; 32], String> {
 
     #[cfg(not(test))]
     {
+        if DISABLE_OS_KEYRING.load(Ordering::Acquire)
+            || std::env::var_os("ZALUX_TEST_NO_KEYRING").is_some()
+        {
+            return Err("OS Keyring bị bỏ qua trong chế độ kiểm thử".to_string());
+        }
         if let Ok(g) = cache_lock().lock() {
             if let Some(k) = *g {
                 return Ok(k);
@@ -304,6 +315,114 @@ pub fn decrypt_session_secrets(
     let parsed: SessionSecretsPayload =
         serde_json::from_slice(&plain).map_err(|e| format!("JSON phiên giải mã lỗi: {e}"))?;
     Ok((parsed.secret_key, parsed.cookies))
+}
+
+const AI_KEY_V1_PREFIX: &str = "v1$";
+const AI_KEY_MEM_PREFIX: &str = "mem1$";
+const AI_KEY_AAD: &[u8] = b"zalux-ai-key-v1";
+
+fn ephemeral_ram_master_key() -> Result<[u8; 32], String> {
+    static RAM_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    if let Some(k) = RAM_KEY.get() {
+        return Ok(*k);
+    }
+    let fresh = random_bytes::<32>()?;
+    Ok(*RAM_KEY.get_or_init(|| fresh))
+}
+
+/// Mã hoá API Key của Trợ lý `@AI` bằng AES-256-GCM dẫn xuất HKDF (`info = "ai-api-key-v1"`).
+/// Chuỗi rỗng trả về chuỗi rỗng (hỗ trợ chạy local Ollama / LM Studio không cần key).
+pub fn encrypt_ai_api_key_with(master: &[u8; 32], api_key: &str) -> Result<String, String> {
+    let clean = api_key.trim();
+    if clean.is_empty() {
+        return Ok(String::new());
+    }
+    let key_bytes = derive_subkey(master, b"ai-api-key-v1");
+    let cipher =
+        Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| format!("khởi tạo AES-GCM AI key: {e}"))?;
+    let nonce_bytes = random_bytes::<12>()?;
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: clean.as_bytes(),
+                aad: AI_KEY_AAD,
+            },
+        )
+        .map_err(|e| format!("mã hoá AES-GCM AI key: {e}"))?;
+    let mut combined = Vec::with_capacity(12 + ct.len());
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&ct);
+    Ok(format!(
+        "{AI_KEY_V1_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(combined)
+    ))
+}
+
+/// Giải mã API Key của Trợ lý `@AI` đã mã hoá bởi [`encrypt_ai_api_key_with`].
+pub fn decrypt_ai_api_key_with(master: &[u8; 32], encoded: &str) -> Result<String, String> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let b64 = trimmed
+        .strip_prefix(AI_KEY_V1_PREFIX)
+        .or_else(|| trimmed.strip_prefix(AI_KEY_MEM_PREFIX))
+        .ok_or_else(|| "định dạng khoá AI mã hoá không hợp lệ".to_string())?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("giải mã base64 AI key: {e}"))?;
+    if raw.len() <= 12 {
+        return Err("dữ liệu AI key mã hoá quá ngắn".to_string());
+    }
+    let (nonce_bytes, ct) = raw.split_at(12);
+    let key_bytes = derive_subkey(master, b"ai-api-key-v1");
+    let cipher =
+        Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| format!("khởi tạo AES-GCM AI key: {e}"))?;
+    let plain = cipher
+        .decrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload {
+                msg: ct,
+                aad: AI_KEY_AAD,
+            },
+        )
+        .map_err(|_| "không giải mã được API Key (khoá Keychain không khớp hoặc dữ liệu hỏng)".to_string())?;
+    String::from_utf8(plain).map_err(|_| "API Key giải mã không phải UTF-8".to_string())
+}
+
+/// Mã hoá API Key `@AI` qua OS Keychain (`v1$...`); nếu Keychain vắng mặt thì dùng khoá RAM tạm (`mem1$...`)
+/// để tuyệt đối 0% ghi plaintext xuống đĩa.
+pub fn encrypt_ai_api_key(api_key: &str) -> Result<String, String> {
+    let clean = api_key.trim();
+    if clean.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some(master) = load_or_create_master_key() {
+        encrypt_ai_api_key_with(&master, clean)
+    } else {
+        let ram = ephemeral_ram_master_key()?;
+        let v1 = encrypt_ai_api_key_with(&ram, clean)?;
+        Ok(format!(
+            "{AI_KEY_MEM_PREFIX}{}",
+            v1.strip_prefix(AI_KEY_V1_PREFIX).unwrap_or(&v1)
+        ))
+    }
+}
+
+/// Giải mã API Key `@AI` từ chuỗi lưu trong cấu hình (`v1$...` hoặc `mem1$...`).
+pub fn decrypt_ai_api_key(encoded: &str) -> Result<String, String> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.starts_with(AI_KEY_MEM_PREFIX) {
+        let ram = ephemeral_ram_master_key()?;
+        return decrypt_ai_api_key_with(&ram, trimmed);
+    }
+    let master = load_or_create_master_key()
+        .ok_or_else(|| "OS Keychain không khả dụng để giải mã API Key @AI".to_string())?;
+    decrypt_ai_api_key_with(&master, trimmed)
 }
 
 fn argon2id_engine() -> Argon2<'static> {
@@ -544,5 +663,31 @@ mod tests {
         .expect("valid 64-hex should load");
         assert_eq!(loaded, created);
         assert!(!rewrote);
+    }
+
+    #[test]
+    fn ai_api_key_aes_gcm_roundtrip_and_tamper_rejection() {
+        let master = [0x42u8; 32];
+        let other_master = [0x24u8; 32];
+        let secret = "sk-proj-super-secret-token-123456";
+
+        assert_eq!(encrypt_ai_api_key_with(&master, "   ").unwrap(), "");
+        assert_eq!(decrypt_ai_api_key_with(&master, "").unwrap(), "");
+
+        let enc = encrypt_ai_api_key_with(&master, secret).expect("encrypt ok");
+        assert!(enc.starts_with("v1$"));
+        assert!(!enc.contains("sk-proj"), "ciphertext must never leak plaintext");
+
+        let dec = decrypt_ai_api_key_with(&master, &enc).expect("decrypt ok");
+        assert_eq!(dec, secret);
+
+        assert!(
+            decrypt_ai_api_key_with(&other_master, &enc).is_err(),
+            "wrong master key must fail closed"
+        );
+        assert!(
+            decrypt_ai_api_key_with(&master, "sk-plaintext").is_err(),
+            "unencrypted prefix must be rejected"
+        );
     }
 }

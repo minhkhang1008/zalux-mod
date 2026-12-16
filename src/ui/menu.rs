@@ -2267,6 +2267,17 @@ const EXTRA_REACTIONS: &[(&str, &str, &str)] = &[
     (":-dig", "Ngạc nhiên", "Surprised"),
 ];
 
+pub(crate) fn reaction_label_for(code: &str, lang: crate::i18n::Lang) -> Option<&'static str> {
+    let norm = crate::reaction::norm_icon(code);
+    if norm.is_empty() {
+        return None;
+    }
+    EXTRA_REACTIONS
+        .iter()
+        .find(|(c, _, _)| crate::reaction::norm_icon(c) == norm)
+        .map(|(_, vi, en)| if lang.is_en() { *en } else { *vi })
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn quick_bar_expanded_h(bar_count: usize) -> f64 {
     const TILE: f64 = 36.0;

@@ -804,7 +804,202 @@ mod platform {
     }
 }
 
-#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+pub fn on_app_launched() {
+    #[cfg(target_os = "macos")]
+    platform::on_app_launched();
+}
+
+pub fn deactivate_macos_app() {
+    #[cfg(target_os = "macos")]
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(mtm).deactivate();
+    }
+}
+
+pub fn unhide_macos_without_activation() {
+    #[cfg(target_os = "macos")]
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(mtm).unhideWithoutActivation();
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use crate::i18n::{Lang, t};
+    use crate::system::{EventTx, window_state};
+    use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{
+        NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    };
+    use objc2_foundation::{NSData, NSObject, NSSize, NSString};
+    use std::ffi::c_void;
+
+    // GPUI must create GPUIApplication before any AppKit singleton is accessed.
+    pub fn install(event_tx: EventTx) {
+        let _ = EVENT_TX.set(event_tx);
+    }
+
+    fn emit(action: &str) {
+        if let Some(tx) = EVENT_TX.get() {
+            let _ = tx.send(("system-event".into(), serde_json::json!({ "action": action })));
+        }
+    }
+
+    define_class!(
+        #[unsafe(super = NSObject)]
+        #[thread_kind = MainThreadOnly]
+        struct ZaluxStatusMenuTarget;
+
+        impl ZaluxStatusMenuTarget {
+            #[unsafe(method(onOpenZalux:))]
+            fn open(&self, _sender: &AnyObject) {
+                if !menu_event_is_echo(crate::system::unix_ms()) {
+                    request_show_main();
+                }
+            }
+
+            #[unsafe(method(onOpenSettings:))]
+            fn settings(&self, _sender: &AnyObject) {
+                if !menu_event_is_echo(crate::system::unix_ms()) {
+                    emit("open-settings");
+                }
+            }
+
+            #[unsafe(method(onQuitZalux:))]
+            fn quit(&self, _sender: &AnyObject) {
+                crate::system::mark_quitting();
+                emit("quit");
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    std::process::exit(0);
+                });
+            }
+        }
+    );
+
+    struct Status {
+        item: Retained<NSStatusItem>,
+        target: Retained<ZaluxStatusMenuTarget>,
+    }
+
+    thread_local! {
+        static STATUS: std::cell::OnceCell<Status> = const { std::cell::OnceCell::new() };
+    }
+
+    fn icon_png(unread: i64) -> Option<Vec<u8>> {
+        // Decode and downsample the bundled artwork only once.
+        static BASE: std::sync::OnceLock<Option<(Vec<u8>, usize)>> = std::sync::OnceLock::new();
+        let (mut rgba, size) = BASE.get_or_init(|| tray_icon_rgba(64)).clone()?;
+        if unread > 0 {
+            bake_badge(&mut rgba, size, &badge_label(unread));
+        }
+        let img = image::RgbaImage::from_raw(64, 64, rgba)?;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
+        Some(bytes.into_inner())
+    }
+
+    impl Status {
+        fn update(&self, mtm: MainThreadMarker, menu_dirty: bool) -> bool {
+            let unread = unread_total();
+            let Some(button) = self.item.button(mtm) else { return false };
+            let Some(png) = icon_png(unread) else { return false };
+            let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))
+            else { return false };
+            image.setSize(NSSize::new(18.0, 18.0));
+            image.setTemplate(false);
+            button.setImage(Some(&image));
+            button.setToolTip(Some(&NSString::from_str(&window_title(unread))));
+            if menu_dirty {
+                let lang = Lang::from_code(&window_state::settings().lang);
+                let menu = NSMenu::new(mtm);
+                let add = |title: &str, action| {
+                    // Each selector takes one sender. Status owns the weak menu target.
+                    unsafe {
+                        let entry = NSMenuItem::initWithTitle_action_keyEquivalent(
+                            NSMenuItem::alloc(mtm),
+                            &NSString::from_str(title),
+                            Some(action),
+                            &NSString::from_str(""),
+                        );
+                        entry.setTarget(Some(&self.target));
+                        menu.addItem(&entry);
+                    }
+                };
+                add(t(lang, "Mở Zalux", "Open Zalux"), sel!(onOpenZalux:));
+                add(t(lang, "Cài đặt", "Settings"), sel!(onOpenSettings:));
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                add(t(lang, "Thoát", "Quit"), sel!(onQuitZalux:));
+                self.item.setMenu(Some(&menu));
+            }
+            true
+        }
+    }
+
+    extern "C" fn update_on_main(_: *mut c_void) {
+        if let Some(mtm) = MainThreadMarker::new() {
+            STATUS.with(|slot| {
+                if let Some(status) = slot.get() {
+                    status.update(mtm, MENU_DIRTY.swap(false, ORDERING));
+                }
+            });
+        }
+    }
+
+    pub fn on_app_launched() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        if crate::selftest::is_headless_self_test() || STARTED.swap(true, ORDERING) {
+            return;
+        }
+        let bar = NSStatusBar::systemStatusBar();
+        let status = Status {
+            item: bar.statusItemWithLength(NSVariableStatusItemLength),
+            target: unsafe { msg_send![ZaluxStatusMenuTarget::alloc(mtm), init] },
+        };
+        BADGE_DIRTY.store(false, ORDERING);
+        if !status.update(mtm, true) {
+            bar.removeStatusItem(&status.item);
+            STARTED.store(false, ORDERING);
+            return;
+        }
+        STATUS.with(|slot| { let _ = slot.set(status); });
+        TRAY_ALIVE.store(true, ORDERING);
+        note_installed();
+        drop(crate::app::spawn_bg(async {
+            extern "C" {
+                static mut _dispatch_main_q: c_void;
+                fn dispatch_async_f(queue: *mut c_void, ctx: *mut c_void, work: extern "C" fn(*mut c_void));
+            }
+            loop {
+                tray_notify().notified().await;
+                if BADGE_DIRTY.swap(false, ORDERING) || MENU_DIRTY.load(ORDERING) {
+                    unsafe {
+                        dispatch_async_f(std::ptr::addr_of_mut!(_dispatch_main_q),
+                            std::ptr::null_mut(), update_on_main);
+                    }
+                }
+            }
+        }));
+    }
+
+    #[test]
+    fn status_icon_png_has_badge() {
+        let decode = |unread| {
+            let png = icon_png(unread).unwrap();
+            assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
+            let img = image::load_from_memory(&png).unwrap().into_rgba8();
+            assert_eq!(img.dimensions(), (64, 64));
+            img
+        };
+        assert_ne!(decode(0), decode(5));
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod platform {
     use super::EVENT_TX;
     use crate::system::EventTx;

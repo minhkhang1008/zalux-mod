@@ -144,6 +144,11 @@ fn publisher_loop() {
     }
 }
 
+pub fn refresh_now() {
+    #[cfg(target_os = "macos")]
+    set_macos_dock_badge(crate::system::tray::unread_total());
+}
+
 #[cfg(target_os = "macos")]
 fn set_macos_dock_badge(count: i64) {
     use std::ffi::{CString, c_char, c_void};

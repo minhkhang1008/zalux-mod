@@ -400,7 +400,7 @@ pub fn notify_incoming(msg: IncomingMessage) {
 }
 
 /// Phát một notification hệ thống + nối callback click → `system-event`.
-/// Linux dùng DBus (`zbus` thuần Rust); Windows/macOS dùng API native của `notify-rust`.
+/// Linux dùng DBus (`zbus` thuần Rust); Windows dùng toast, macOS dùng UserNotifications.
 #[cfg(target_os = "linux")]
 fn show(req: &NotificationRequest) {
     use tracing::debug;
@@ -539,13 +539,218 @@ fn show(req: &NotificationRequest) {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn init_desktop_notifications() {
+    #[cfg(target_os = "macos")]
+    {
+        mac::install();
+        if window_state::settings().notifications {
+            request_notification_permission_if_needed();
+        }
+    }
+}
+
+pub fn request_notification_permission_if_needed() {
+    #[cfg(target_os = "macos")]
+    mac::request_permission();
+}
+
+#[cfg(target_os = "macos")]
 fn show(req: &NotificationRequest) {
-    let _ = notify_rust::Notification::new()
-        .appname("Zalux")
-        .summary(&req.title)
-        .body(&req.body)
-        .show();
+    mac::post(&req.title, &req.body, mac::Payload::Message(req));
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{emit_system_event, json, NotificationRequest, OnceLock};
+    use crate::system::tray;
+    use block2::{DynBlock, RcBlock};
+    use objc2::{
+        define_class, msg_send,
+        rc::{autoreleasepool, Retained},
+        runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject},
+        AnyThread,
+    };
+    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+    use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSSet, NSString};
+    use objc2_user_notifications::*;
+
+    const CALL_ID: &str = "zalux-incoming-call";
+    const CATEGORY: &str = "ZALUX_INCOMING_CALL";
+
+    fn bundled() -> bool {
+        NSBundle::mainBundle().bundleIdentifier().is_some_and(|id| id.length() > 0)
+    }
+
+    fn call_action(action: &str, group: bool) -> Option<&'static str> {
+        match (action, group) {
+            ("accept", false) => Some("call-accept"),
+            ("accept", true) => Some("group-call-accept"),
+            ("decline", false) => Some("call-decline"),
+            ("decline", true) => Some("group-call-decline"),
+            _ => None,
+        }
+    }
+
+    fn respond(response: &UNNotificationResponse) {
+        let info = response.notification().request().content().userInfo();
+        let value = |key: &str| {
+            info.objectForKey(&NSString::from_str(key))?
+                .downcast::<NSString>().ok().map(|s| s.to_string())
+        };
+        let action = response.actionIdentifier();
+        // SAFETY: framework constant is valid for the process lifetime.
+        let clicked = action.isEqualToString(unsafe { UNNotificationDefaultActionIdentifier });
+        if let Some(call_id) = value("call_id") {
+            let act_str = action.to_string();
+            if let Some(event) = call_action(&act_str, value("is_group").as_deref() == Some("1")) {
+                emit_system_event(json!({"action": event, "call_id": call_id}));
+                if act_str == "decline" {
+                    return;
+                }
+            } else if clicked {
+                tray::request_show_main();
+            } else {
+                return;
+            }
+        } else if let Some(thread_id) = value("thread_id").filter(|_| clicked) {
+            tray::request_open_thread(thread_id);
+        } else {
+            return;
+        }
+        NSRunningApplication::currentApplication()
+            .activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+    }
+
+    define_class!(
+        #[unsafe(super = NSObject)]
+        #[name = "ZaluxNotificationDelegate"]
+        struct Delegate;
+
+        unsafe impl NSObjectProtocol for Delegate {}
+        // SAFETY: selectors and block signatures match UNUserNotificationCenterDelegate.
+        unsafe impl UNUserNotificationCenterDelegate for Delegate {
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn present(&self, _center: &UNUserNotificationCenter, _note: &UNNotification,
+                done: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>) {
+                autoreleasepool(|_| done.call((UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List,)));
+            }
+
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn receive(&self, _center: &UNUserNotificationCenter, response: &UNNotificationResponse,
+                done: &DynBlock<dyn Fn()>) {
+                autoreleasepool(|_| {
+                    respond(response);
+                    done.call(());
+                });
+            }
+        }
+    );
+
+    pub(super) fn install() {
+        autoreleasepool(|_| {
+            if !bundled() { return; }
+            // The notification center keeps only a weak reference.
+            static DELEGATE: OnceLock<Retained<Delegate>> = OnceLock::new();
+            let delegate = DELEGATE.get_or_init(|| {
+                let this = Delegate::alloc().set_ivars(());
+                // SAFETY: stateless NSObject subclass with inherited initializer.
+                unsafe { msg_send![super(this), init] }
+            });
+            let center = UNUserNotificationCenter::currentNotificationCenter();
+            center.setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
+            let lang = crate::i18n::current();
+            let action = |id: &str, title: &str, options| {
+                UNNotificationAction::actionWithIdentifier_title_options(
+                    &NSString::from_str(id), &NSString::from_str(title), options)
+            };
+            let actions = NSArray::from_retained_slice(&[
+                action("accept", crate::i18n::t(lang, "Nghe máy", "Answer"), UNNotificationActionOptions::Foreground),
+                action("decline", crate::i18n::t(lang, "Từ chối", "Decline"), UNNotificationActionOptions::Destructive),
+            ]);
+            let category = UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+                &NSString::from_str(CATEGORY), &actions, &NSArray::new(), UNNotificationCategoryOptions::empty());
+            center.setNotificationCategories(&NSSet::from_retained_slice(&[category]));
+        });
+    }
+
+    pub(super) fn request_permission() {
+        autoreleasepool(|_| {
+            if !bundled() { return; }
+            let done = RcBlock::new(|_granted: Bool, error: *mut NSError| {
+                if !error.is_null() { tracing::warn!("macOS notification authorization failed"); }
+            });
+            UNUserNotificationCenter::currentNotificationCenter()
+                .requestAuthorizationWithOptions_completionHandler(
+                    UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound | UNAuthorizationOptions::Badge, &done);
+        });
+    }
+
+    pub(super) enum Payload<'a> {
+        Message(&'a NotificationRequest),
+        Call(&'a str, bool),
+    }
+
+    pub(super) fn post(title: &str, body: &str, payload: Payload<'_>) {
+        autoreleasepool(|_| {
+            if !bundled() {
+                let _ = std::process::Command::new("/usr/bin/osascript")
+                    .args(["-e", "on run argv", "-e",
+                        "display notification (item 2 of argv) with title (item 1 of argv)",
+                        "-e", "end run", "--", title, body]).status();
+                return;
+            }
+            let content = UNMutableNotificationContent::new();
+            content.setTitle(&NSString::from_str(title));
+            content.setBody(&NSString::from_str(body));
+            // Leave sound nil. Zalux owns sound playback and mute preferences.
+            let (id, info) = match payload {
+                Payload::Message(req) => {
+                    let thread = NSString::from_str(&req.thread_id);
+                    content.setThreadIdentifier(&thread);
+                    (format!("zalux-msg-{}", req.dbus_id), NSDictionary::<NSString, NSString>::from_slices::<NSString>(
+                        &[&NSString::from_str("thread_id")], &[&thread]))
+                }
+                Payload::Call(call_id, group) => {
+                    content.setCategoryIdentifier(&NSString::from_str(CATEGORY));
+                    (CALL_ID.to_owned(), NSDictionary::<NSString, NSString>::from_slices::<NSString>(
+                        &[&NSString::from_str("call_id"), &NSString::from_str("is_group")],
+                        &[&NSString::from_str(call_id), &NSString::from_str(if group { "1" } else { "0" })]))
+                }
+            };
+            // SAFETY: erase immutable dictionary generics. All keys and values are
+            // NSString instances, valid property-list objects for userInfo.
+            unsafe { content.setUserInfo(&Retained::cast_unchecked(info)); }
+            let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                &NSString::from_str(&id), &content, None);
+            let done = RcBlock::new(|error: *mut NSError| {
+                if !error.is_null() { tracing::warn!("macOS notification delivery failed"); }
+            });
+            UNUserNotificationCenter::currentNotificationCenter()
+                .addNotificationRequest_withCompletionHandler(&request, Some(&done));
+        });
+    }
+
+    pub(super) fn close_call() {
+        autoreleasepool(|_| {
+            if !bundled() { return; }
+            let ids = NSArray::from_retained_slice(&[NSString::from_str(CALL_ID)]);
+            let center = UNUserNotificationCenter::currentNotificationCenter();
+            center.removePendingNotificationRequestsWithIdentifiers(&ids);
+            center.removeDeliveredNotificationsWithIdentifiers(&ids);
+        });
+    }
+
+    #[test]
+    fn routes_only_explicit_call_actions() {
+        for (group, prefix) in [(false, "call"), (true, "group-call")] {
+            for action in ["accept", "decline"] {
+                assert_eq!(call_action(action, group).unwrap(), format!("{prefix}-{action}"));
+            }
+            assert_eq!(call_action("dismiss", group), None);
+            assert_eq!(call_action("default", group), None);
+        }
+    }
 }
 
 /// Đưa `system-event open-thread` thẳng vào event pump (bỏ qua raise window)
@@ -564,6 +769,7 @@ fn emit_system_event(payload: serde_json::Value) {
 }
 
 /// ID cố định cho thông báo cuộc gọi đến (Urgency::Critical nổi trên mọi cửa sổ Wayland/X11).
+#[cfg(target_os = "linux")]
 const INCOMING_CALL_NOTIF_ID: u32 = 0x5A4C_CA11;
 
 /// Hiện thông báo cuộc gọi đến mức `Critical` có nút **Nghe máy** / **Từ chối** trực tiếp
@@ -628,6 +834,7 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
     }
     #[cfg(not(target_os = "linux"))]
     {
+        #[cfg(not(target_os = "macos"))]
         let _ = call_id;
         std::thread::spawn(move || {
             let lang = crate::i18n::current();
@@ -643,34 +850,46 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
                 crate::i18n::t(lang, "Cuộc gọi thoại đến", "Incoming voice call")
             };
             let title = format!("{prefix} · {caller}");
+            #[cfg(target_os = "macos")]
+            let body = crate::i18n::t(
+                lang,
+                "Bấm Nghe máy hoặc Từ chối trực tiếp tại đây.",
+                "Click Answer or Decline directly here.",
+            );
+            #[cfg(not(target_os = "macos"))]
             let body = crate::i18n::t(
                 lang,
                 "Mở cửa sổ cuộc gọi nổi để nghe máy hoặc từ chối.",
                 "Open the floating call window to answer or decline.",
             );
-            let mut n = notify_rust::Notification::new();
-            #[cfg(target_os = "windows")]
-            n.app_id(WINDOWS_AUMID);
-            n.appname("Zalux")
-                .summary(&title)
-                .body(body);
-            #[cfg(target_os = "windows")]
+            #[cfg(target_os = "macos")]
+            mac::post(&title, body, mac::Payload::Call(&call_id, is_group));
+            #[cfg(not(target_os = "macos"))]
             {
-                if let Ok(handle) = n.show() {
-                    let _ = handle.wait_for_response(|resp: &notify_rust::NotificationResponse| {
-                        if matches!(
-                            resp,
-                            notify_rust::NotificationResponse::Default
-                                | notify_rust::NotificationResponse::Action(_)
-                        ) {
-                            super::tray::request_show_main();
-                        }
-                    });
+                let mut n = notify_rust::Notification::new();
+                #[cfg(target_os = "windows")]
+                n.app_id(WINDOWS_AUMID);
+                n.appname("Zalux")
+                    .summary(&title)
+                    .body(body);
+                #[cfg(target_os = "windows")]
+                {
+                    if let Ok(handle) = n.show() {
+                        let _ = handle.wait_for_response(|resp: &notify_rust::NotificationResponse| {
+                            if matches!(
+                                resp,
+                                notify_rust::NotificationResponse::Default
+                                    | notify_rust::NotificationResponse::Action(_)
+                            ) {
+                                super::tray::request_show_main();
+                            }
+                        });
+                    }
                 }
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = n.show();
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = n.show();
+                }
             }
         });
     }
@@ -678,6 +897,8 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
 
 /// Tự đóng thông báo cuộc gọi đến khi đã nghe máy, từ chối hoặc cuộc gọi kết thúc.
 pub fn close_incoming_call_notification() {
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(mac::close_call);
     #[cfg(target_os = "linux")]
     {
         std::thread::spawn(|| {

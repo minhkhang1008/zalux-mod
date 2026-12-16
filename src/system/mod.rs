@@ -6,6 +6,7 @@ pub mod appicon;
 pub mod auth;
 pub mod dock_badge;
 pub mod notification;
+pub mod ocr;
 pub mod single_instance;
 pub mod sound;
 pub mod voice;
@@ -102,6 +103,7 @@ impl SystemManager {
         ensure_bundled_emoji_assets_in(&window_state::shell_data_dir());
         appicon::ensure_installed();
         tray::install(event_tx);
+        notification::init_desktop_notifications();
     }
 
     /// Tổng unread: cập nhật tray icon badge + DBus Unity LauncherEntry dock badge.
@@ -115,7 +117,13 @@ impl SystemManager {
     }
 
     pub fn update_shell_settings(patch: serde_json::Value) -> window_state::ShellSettings {
-        window_state::update_settings(&patch)
+        let enable = patch.get("notifications").and_then(serde_json::Value::as_bool) == Some(true)
+            && !window_state::settings().notifications;
+        let updated = window_state::update_settings(&patch);
+        if enable && updated.notifications {
+            notification::request_notification_permission_if_needed();
+        }
+        updated
     }
 
     pub fn set_window_focused(focused: bool) {

@@ -58,6 +58,7 @@ pub struct AppStore {
     pub loading_threads: bool,
     pub loading_chat: bool,
     pub chat_seq: u64,
+    pub background_hibernated: bool,
     pub has_older: bool,
     pub has_newer: bool,
     pub load_older_busy: bool,
@@ -165,6 +166,16 @@ pub struct AppStore {
 
     // --- Tương tác tin nhắn, Modal & Đồng bộ ---
     pub react_for: Option<usize>,
+    pub rx_hover_for: Option<usize>,
+    pub rx_hover_gen: u64,
+    pub rx_hover_icon: Option<String>,
+    /// Lịch sử `@AI` riêng tư của **đúng hội thoại đang mở** (giới hạn <= 25 mục trong RAM, tự dọn khi chuyển chat).
+    pub ai_turns: Vec<AiTurn>,
+    pub ai_turns_rev: u64,
+    pub ai_active_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub ai_confirm_del_id: Option<i64>,
+    pub ai_confirm_del_gen: u64,
+    pub open_ai_settings_subview: bool,
     pub hovered_msg_idx: Option<usize>,
     pub hovered_msg_gen: u64,
     pub forward_for: Option<usize>,
@@ -334,6 +345,7 @@ impl AppStore {
             loading_threads: false,
             loading_chat: false,
             chat_seq: 0,
+            background_hibernated: false,
             has_older: true,
             has_newer: false,
             load_older_busy: false,
@@ -435,6 +447,15 @@ impl AppStore {
             pick_pack_view: None,
             pick_pack_from_store: false,
             react_for: None,
+            rx_hover_for: None,
+            rx_hover_gen: 0,
+            rx_hover_icon: None,
+            ai_turns: Vec::new(),
+            ai_turns_rev: 0,
+            ai_active_cancel: None,
+            ai_confirm_del_id: None,
+            ai_confirm_del_gen: 0,
+            open_ai_settings_subview: false,
             hovered_msg_idx: None,
             hovered_msg_gen: 0,
             forward_for: None,
@@ -968,9 +989,67 @@ impl AppStore {
         }
     }
 
+    /// Keep the session, conversation list, composer and calls alive without a chat window.
+    pub fn hibernate_for_background(&mut self) {
+        self.background_hibernated = true;
+        self.chat_seq = self.chat_seq.wrapping_add(1);
+        self.loading_chat = false;
+        self.load_older_busy = false;
+        self.load_older_tid = None;
+        self.load_newer_busy = false;
+        self.load_newer_tid = None;
+
+        self.wallpaper = Default::default();
+        self.lightbox = None;
+        self.media = api::Media::default();
+        self.group_info_cache = Default::default();
+        self.set_group_info(api::GroupInfo::default());
+        self.bump_messages_rev();
+        self.ai_turns_rev = self.ai_turns_rev.wrapping_add(1);
+        // Replacing each collection also releases its backing allocation.
+        self.messages = Default::default();
+        self.poll_cache = Default::default();
+        self.pinned = Default::default();
+        self.reminders = Default::default();
+        self.todos = Default::default();
+        self.sticker_hits = Default::default();
+        self.sticker_packs = Default::default();
+        self.sticker_store_packs = Default::default();
+        self.sticker_pack_hits = Default::default();
+        self.gif_items = Default::default();
+        self.emoji_entries = Default::default();
+        self.chat_search_hits = Default::default();
+        self.global_msg_search_hits = Default::default();
+        self.hidden_msgs_cache = Default::default();
+        self.recalled_msgs = Default::default();
+        self.notifications = Default::default();
+        self.ai_turns = Default::default();
+        self.collapsed_peek_bubbles = Default::default();
+        self.selected_msgs = Default::default();
+        self.sticker_preview_detail = None;
+        self.sticker_preview_pack = None;
+        self.person_card = None;
+        self.msg_detail = None;
+        self.msg_preview_modal = None;
+        self.poll_detail_modal = None;
+        self.reminder_detail = None;
+        self.contact_manager_open = None;
+        self.msg_menu = None;
+        self.thread_menu = None;
+        self.side_ctx = None;
+        self.sticker_open = false;
+        self.settings_open = false;
+        self.sync_open = false;
+        self.storage_modal_open = false;
+        self.profile_modal_open = false;
+        self.chat_menu = false;
+        self.select_mode = false;
+    }
+
     /// Xoá sạch mọi trạng thái & cache theo tài khoản khi đăng xuất hoặc chuyển sang tài khoản QR mới,
     /// đồng thời nâng `session_gen`, `chat_seq` và `pin_check_gen` để vô hiệu hoá toàn bộ tác vụ nền phiên cũ.
     pub fn reset_account_session_state(&mut self) {
+        self.background_hibernated = false;
         self.session_gen = self
             .session_gen
             .wrapping_add(1)
@@ -1047,6 +1126,16 @@ impl AppStore {
         self.unread_below = 0;
         self.uploads.clear();
         self.keyring_warning = None;
+        self.hovered_msg_idx = None;
+        self.clear_quick_react_hover();
+        if let Some(cancel) = self.ai_active_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.ai_turns.clear();
+        self.ai_turns.shrink_to_fit();
+        self.ai_turns_rev = self.ai_turns_rev.wrapping_add(1);
+        self.ai_confirm_del_id = None;
+        self.open_ai_settings_subview = false;
         self.react_for = None;
         self.react_more_open = false;
         self.react_detail = None;
@@ -1221,6 +1310,16 @@ impl AppStore {
             }
         }
 
+        self.clear_quick_react_hover();
+        self.hovered_msg_idx = None;
+        // Giải phóng ngay danh sách `ai_turns` của hội thoại cũ để RAM luôn cố định nhẹ.
+        if let Some(cancel) = self.ai_active_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.ai_turns.clear();
+        self.ai_turns.shrink_to_fit();
+        self.ai_turns_rev = self.ai_turns_rev.wrapping_add(1);
+        self.ai_confirm_del_id = None;
         if let Some(saved) = self.thread_drafts.get(new_tid).filter(|d| !d.is_empty()).cloned() {
             self.draft = saved.text;
             self.pending_attachments = saved.pending_attachments;
@@ -1457,6 +1556,12 @@ impl AppStore {
         None
     }
 
+    pub fn clear_quick_react_hover(&mut self) {
+        self.rx_hover_gen = self.rx_hover_gen.wrapping_add(1);
+        self.rx_hover_for = None;
+        self.rx_hover_icon = None;
+    }
+
     pub fn close_popovers(&mut self) {
         self.msg_menu = None;
         self.menu_more = false;
@@ -1464,6 +1569,7 @@ impl AppStore {
         self.thread_mute_sub = false;
         self.side_ctx = None;
         self.chat_menu = false;
+        self.clear_quick_react_hover();
         self.react_for = None;
         self.react_more_open = false;
         self.side_filter_open = false;
@@ -1800,6 +1906,32 @@ pub fn build_lightbox_gallery(
 #[cfg(test)]
 mod draft_tests {
     use super::*;
+
+    #[test]
+    fn hibernation_preserves_conversation_and_draft() {
+        let mut s = AppStore::new();
+        s.logged_in = true;
+        s.active = Some("chat".into());
+        s.draft = "pending".into();
+        s.threads.push(api::Thread { id: "chat".into(), ..Default::default() });
+        s.set_user_aliases(HashMap::from([("chat".into(), "Friend".into())]));
+        s.messages.push(api::Message::default());
+        s.group_info_cache.insert("chat".into(), Default::default());
+        s.poll_cache.insert(1, Default::default());
+        s.emoji_entries.push(api::EmojiEntry { code: ":)".into(), pos: String::new(), index: 0 });
+        let seq = s.chat_seq;
+        s.hibernate_for_background();
+        assert!(s.background_hibernated && s.logged_in);
+        assert_ne!(s.chat_seq, seq);
+        assert!(s.messages.is_empty() && s.group_info_cache.is_empty());
+        assert!(s.poll_cache.is_empty() && s.emoji_entries.is_empty());
+        assert_eq!(s.active.as_deref(), Some("chat"));
+        assert_eq!(s.draft, "pending");
+        assert_eq!(s.threads[0].id, "chat");
+        assert_eq!(s.user_aliases["chat"], "Friend");
+        s.reset_account_session_state();
+        assert!(!s.background_hibernated);
+    }
 
     #[test]
     fn switching_threads_isolates_text_and_pending_images() {

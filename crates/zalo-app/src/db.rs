@@ -759,7 +759,23 @@ fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
                 tomb_key TEXT PRIMARY KEY,
                 deleted_at INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_deleted_tombstones_at ON deleted_tombstones(deleted_at DESC);",
+            CREATE INDEX IF NOT EXISTS idx_deleted_tombstones_at ON deleted_tombstones(deleted_at DESC);
+            -- Lịch sử hỏi đáp riêng tư với Trợ lý @AI (chỉ mình bạn thấy, tách biệt 100% khỏi bảng đồng bộ Zalo).
+            CREATE TABLE IF NOT EXISTS ai_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                anchor_ts INTEGER NOT NULL,
+                prompt TEXT NOT NULL,
+                reply_preview TEXT NOT NULL DEFAULT '',
+                attachments_summary TEXT NOT NULL DEFAULT '',
+                response_md TEXT NOT NULL DEFAULT '',
+                citations_json TEXT NOT NULL DEFAULT '[]',
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'done',
+                collapsed INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_turns_thread_ts ON ai_turns(thread_id, anchor_ts, id);",
         )
         .map_err(|e| e.to_string())?;
         // Di trú 1 lần mảng `settings['deleted_msg_ids']` cũ sang bảng `deleted_tombstones`.
@@ -892,6 +908,10 @@ fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
         );
         let _ = conn.execute(
             "ALTER TABLE conversations ADD COLUMN member_avatars TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE ai_turns ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0",
             [],
         );
         // Dọn các index thừa/chồng chéo:
@@ -5256,6 +5276,40 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let _ = tx.commit();
     }
 
+    /// Đồng bộ cờ `hidden` trong bảng `conversations` với danh sách hội thoại ẩn chính thức từ server
+    /// (`/api/hiddenconvers/get-all`) để mọi truy vấn cục bộ (kể cả hàng rào bảo mật `@AI`) luôn nhất quán
+    /// với các hội thoại được ẩn trên điện thoại hoặc thiết bị khác.
+    pub fn sync_hidden_flags(&self, hidden_ids: &[String]) {
+        let Ok(mut conn) = self.lock() else { return };
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        let now = now_seconds();
+        let _ = tx.execute("UPDATE conversations SET hidden = 0 WHERE hidden != 0", []);
+        if let Ok(mut stmt) = tx.prepare_cached(
+            "INSERT INTO conversations (id, hidden, updated_at) VALUES (?1, 1, ?2)
+             ON CONFLICT(id) DO UPDATE SET hidden = 1, updated_at = ?2",
+        ) {
+            for raw in hidden_ids {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed == "0" {
+                    continue;
+                }
+                let stripped = trimmed
+                    .strip_prefix('u')
+                    .or_else(|| trimmed.strip_prefix('g'))
+                    .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                    .unwrap_or(trimmed);
+                let _ = stmt.execute(rusqlite::params![stripped, now]);
+                if stripped != trimmed {
+                    let _ = stmt.execute(rusqlite::params![trimmed, now]);
+                }
+            }
+        }
+        let _ = tx.commit();
+    }
+
     /// Xác nhận hội thoại cá nhân thật từ `/api/social/friend/getfriends` (`type == 0`, không phải OA):
     /// tự sửa lại `conv_type = 'user'` nếu trước đó bị gắn nhầm `'oa'` do bạn bè gửi/chuyển tiếp thẻ webcontent/OA.
     pub fn confirm_user_conversation(&self, id: &str, name: &str, avatar: &str) {
@@ -6102,6 +6156,708 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 .unwrap_or_default()
         })
         .unwrap_or_default()
+    }
+
+    // -----------------------------------------------------------------------
+    // Trợ lý riêng tư `@AI` (lưu cục bộ + truy vấn đọc có hàng rào chặn chat ẩn/PIN)
+    // -----------------------------------------------------------------------
+
+    fn is_thread_blocked_for_ai_in_conn(conn: &rusqlite::Connection, tid: &str) -> bool {
+        let tid = tid.trim();
+        if tid.is_empty() {
+            return true;
+        }
+        match conn
+            .prepare_cached(
+                "SELECT (COALESCE(hidden, 0) != 0 OR COALESCE(pin_hash, '') != '')
+                 FROM conversations WHERE id = ?1",
+            )
+            .and_then(|mut s| s.query_row(rusqlite::params![tid], |r| r.get::<_, bool>(0)))
+        {
+            Ok(blocked) => blocked,
+            Err(rusqlite::Error::QueryReturnedNoRows) => false,
+            // Fail-closed khi gặp bất kỳ lỗi SQLite nào khác.
+            Err(_) => true,
+        }
+    }
+
+    pub fn is_thread_blocked_for_ai(&self, tid: &str) -> bool {
+        self.with_read(|conn| Self::is_thread_blocked_for_ai_in_conn(conn, tid))
+            .unwrap_or(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_ai_turn(
+        &self,
+        thread_id: &str,
+        anchor_ts: i64,
+        prompt: &str,
+        reply_preview: &str,
+        attachments_summary: &str,
+        status: &str,
+        created_at: i64,
+    ) -> Result<i64, String> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Err("thread_id trống".to_string());
+        }
+        let conn = self.lock()?;
+        // Giới hạn dung lượng từng cột văn bản để bảo vệ ngân sách RAM & SQLite.
+        let safe_prompt: String = prompt.chars().take(12_000).collect();
+        let safe_reply: String = reply_preview.chars().take(1_200).collect();
+        let safe_att: String = attachments_summary.chars().take(1_200).collect();
+        conn.execute(
+            "INSERT INTO ai_turns (
+                thread_id, anchor_ts, prompt, reply_preview, attachments_summary,
+                response_md, citations_json, steps_json, status, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, '', '[]', '[]', ?6, ?7)",
+            rusqlite::params![
+                tid,
+                anchor_ts,
+                safe_prompt,
+                safe_reply,
+                safe_att,
+                status,
+                created_at
+            ],
+        )
+        .map_err(|e| format!("insert ai_turn: {e}"))?;
+        let id = conn.last_insert_rowid();
+        // Cắt tỉa tự động: chỉ giữ tối đa 50 lượt `@AI` mới nhất cho mỗi hội thoại trên đĩa.
+        let _ = conn.execute(
+            "DELETE FROM ai_turns
+             WHERE thread_id = ?1
+               AND id NOT IN (
+                   SELECT id FROM ai_turns
+                   WHERE thread_id = ?1
+                   ORDER BY anchor_ts DESC, id DESC
+                   LIMIT 50
+               )",
+            rusqlite::params![tid],
+        );
+        Ok(id)
+    }
+
+    pub fn update_ai_turn(
+        &self,
+        turn_id: i64,
+        response_md: &str,
+        citations_json: &str,
+        steps_json: &str,
+        status: &str,
+    ) -> Result<(), String> {
+        let conn = self.lock()?;
+        let safe_md: String = response_md.chars().take(48_000).collect();
+        let safe_cit: String = citations_json.chars().take(16_000).collect();
+        let safe_steps: String = steps_json.chars().take(8_000).collect();
+        conn.execute(
+            "UPDATE ai_turns
+             SET response_md = ?2, citations_json = ?3, steps_json = ?4, status = ?5
+             WHERE id = ?1",
+            rusqlite::params![turn_id, safe_md, safe_cit, safe_steps, status],
+        )
+        .map_err(|e| format!("update ai_turn: {e}"))?;
+        Ok(())
+    }
+
+    /// Tải tối đa `limit` (kẹp `<= 25`) lượt `@AI` gần nhất của `thread_id`, sắp xếp tăng dần theo thời gian.
+    pub fn load_ai_turns(&self, thread_id: &str, limit: usize) -> Result<Vec<Value>, String> {
+        let tid = thread_id.trim();
+        if tid.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let cap = limit.min(25) as i64;
+        self.with_read(|conn| -> Result<Vec<Value>, String> {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, thread_id, anchor_ts, prompt, reply_preview, attachments_summary,
+                            response_md, citations_json, steps_json, status, created_at,
+                            COALESCE(collapsed, 0) != 0
+                     FROM (
+                         SELECT id, thread_id, anchor_ts, prompt, reply_preview, attachments_summary,
+                                response_md, citations_json, steps_json, status, created_at,
+                                COALESCE(collapsed, 0) AS collapsed
+                         FROM ai_turns
+                         WHERE thread_id = ?1
+                         ORDER BY anchor_ts DESC, id DESC
+                         LIMIT ?2
+                     )
+                     ORDER BY anchor_ts ASC, id ASC",
+                )
+                .map_err(|e| format!("prepare load_ai_turns: {e}"))?;
+            let rows = stmt
+                .query_map(rusqlite::params![tid, cap], |r| {
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "thread_id": r.get::<_, String>(1)?,
+                        "anchor_ts": r.get::<_, i64>(2)?,
+                        "prompt": r.get::<_, String>(3)?,
+                        "reply_preview": r.get::<_, String>(4)?,
+                        "attachments_summary": r.get::<_, String>(5)?,
+                        "response_md": r.get::<_, String>(6)?,
+                        "citations_json": r.get::<_, String>(7)?,
+                        "steps_json": r.get::<_, String>(8)?,
+                        "status": r.get::<_, String>(9)?,
+                        "created_at": r.get::<_, i64>(10)?,
+                        "collapsed": r.get::<_, bool>(11)?,
+                    }))
+                })
+                .map_err(|e| format!("query load_ai_turns: {e}"))?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })?
+    }
+
+    pub fn set_ai_turn_collapsed(&self, turn_id: i64, collapsed: bool) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ai_turns SET collapsed = ?2 WHERE id = ?1",
+            rusqlite::params![turn_id, i32::from(collapsed)],
+        )
+        .map_err(|e| format!("set_ai_turn_collapsed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_ai_turn(&self, turn_id: i64) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM ai_turns WHERE id = ?1", rusqlite::params![turn_id])
+            .map_err(|e| format!("delete ai_turn: {e}"))?;
+        Ok(())
+    }
+
+    pub fn clear_ai_turns(&self, thread_id: Option<&str>) -> Result<usize, String> {
+        let conn = self.lock()?;
+        let affected = match thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tid) => conn
+                .execute("DELETE FROM ai_turns WHERE thread_id = ?1", rusqlite::params![tid])
+                .map_err(|e| format!("clear ai_turns thread: {e}"))?,
+            None => conn
+                .execute("DELETE FROM ai_turns", [])
+                .map_err(|e| format!("clear all ai_turns: {e}"))?,
+        };
+        Ok(affected)
+    }
+
+    /// Tìm kiếm tin nhắn cho `@AI` (hỗ trợ lọc từ khoá FTS5/không dấu, tên người gửi, khoảng thời gian `from_ts..=to_ts`),
+    /// CHẶN CỨNG 100% mọi hội thoại ẩn (`hidden != 0`) hoặc có đặt khoá PIN (`pin_hash != ''`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ai_search_messages(
+        &self,
+        active_tid: &str,
+        allow_cross_chat: bool,
+        query: &str,
+        sender_filter: Option<&str>,
+        from_ts: Option<i64>,
+        to_ts: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let active = active_tid.trim();
+        let cap = limit.clamp(1, 35);
+        let q_trim = query.trim();
+        let sender_q = sender_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| fold_vi_diacritics(&s.to_lowercase()));
+
+        if !allow_cross_chat && (active.is_empty() || self.is_thread_blocked_for_ai(active)) {
+            return Ok(Vec::new());
+        }
+
+        // Nếu có từ khoá văn bản: tận dụng FTS5 v2 `< 5ms` qua `search_messages`, sau đó áp lớp lọc PIN/sender/time.
+        if !q_trim.is_empty() {
+            let scope = if allow_cross_chat { None } else { Some(active) };
+            let raw_hits = self.search_messages(scope, q_trim, (cap * 4).min(160))?;
+            return self.with_read(|conn| -> Result<Vec<Value>, String> {
+                let mut conv_cache: std::collections::HashMap<String, (bool, String)> =
+                    std::collections::HashMap::new();
+                let mut out = Vec::with_capacity(cap);
+                for mut item in raw_hits {
+                    let tid = item
+                        .get("thread_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if tid.is_empty() {
+                        continue;
+                    }
+                    if !allow_cross_chat && tid != active {
+                        continue;
+                    }
+                    let (blocked, tname) = conv_cache
+                        .entry(tid.clone())
+                        .or_insert_with(|| {
+                            let b = Self::is_thread_blocked_for_ai_in_conn(conn, &tid);
+                            let name = conn
+                                .prepare_cached("SELECT name FROM conversations WHERE id = ?1")
+                                .and_then(|mut s| s.query_row(rusqlite::params![&tid], |r| r.get::<_, String>(0)))
+                                .unwrap_or_default();
+                            (b, name)
+                        })
+                        .clone();
+                    if blocked {
+                        continue;
+                    }
+                    let ts = item.get("ts").and_then(Value::as_i64).unwrap_or(0);
+                    if let Some(lo) = from_ts {
+                        if ts < lo {
+                            continue;
+                        }
+                    }
+                    if let Some(hi) = to_ts {
+                        if ts > hi {
+                            continue;
+                        }
+                    }
+                    if let Some(ref sq) = sender_q {
+                        let sname = item.get("sender").and_then(Value::as_str).unwrap_or("");
+                        let from_dir = item.get("from").and_then(Value::as_str).unwrap_or("");
+                        let folded = fold_vi_diacritics(&sname.to_lowercase());
+                        let is_me_match = (sq == "toi" || sq == "me" || sq == "ban") && from_dir == "me";
+                        if !is_me_match && !folded.contains(sq) {
+                            continue;
+                        }
+                    }
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("thread_name".to_string(), Value::String(tname));
+                        // Cắt gọn text quá dài mỗi dòng kết quả tìm kiếm để giữ RAM nhỏ.
+                        if let Some(txt) = obj.get("text").and_then(Value::as_str) {
+                            if txt.chars().count() > 700 {
+                                let short: String = txt.chars().take(700).collect();
+                                obj.insert("text".to_string(), Value::String(format!("{short}…")));
+                            }
+                        }
+                    }
+                    out.push(item);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+                Ok(out)
+            })?;
+        }
+
+        // Không có từ khoá nhưng lọc theo người gửi hoặc mốc thời gian trên `read_conn`.
+        self.with_read(|conn| -> Result<Vec<Value>, String> {
+            let names = user_names_from_conn(conn);
+            let lo = from_ts.unwrap_or(0);
+            let hi = to_ts.unwrap_or(i64::MAX);
+            let scan_limit = (cap * 6).min(240) as i64;
+            let mut out = Vec::with_capacity(cap);
+            let sql = if allow_cross_chat {
+                "SELECT m.thread_id, m.direction, COALESCE(m.sender, ''), m.text, m.ts,
+                        COALESCE(m.msg_type, ''), COALESCE(m.msg_id, ''), COALESCE(m.cli_msg_id, ''),
+                        COALESCE(c.name, '')
+                 FROM messages m
+                 LEFT JOIN conversations c ON c.id = m.thread_id
+                 WHERE m.ts >= ?1 AND m.ts <= ?2
+                   AND COALESCE(m.msg_type, '') != 'chat.delete'
+                   AND COALESCE(m.hidden, 0) = 0
+                   AND COALESCE(m.trashed, 0) = 0
+                   AND COALESCE(c.hidden, 0) = 0
+                   AND COALESCE(c.pin_hash, '') = ''
+                 ORDER BY m.ts DESC, m.id DESC
+                 LIMIT ?3"
+            } else {
+                "SELECT m.thread_id, m.direction, COALESCE(m.sender, ''), m.text, m.ts,
+                        COALESCE(m.msg_type, ''), COALESCE(m.msg_id, ''), COALESCE(m.cli_msg_id, ''),
+                        COALESCE(c.name, '')
+                 FROM messages m
+                 LEFT JOIN conversations c ON c.id = m.thread_id
+                 WHERE m.thread_id = ?4
+                   AND m.ts >= ?1 AND m.ts <= ?2
+                   AND COALESCE(m.msg_type, '') != 'chat.delete'
+                   AND COALESCE(m.hidden, 0) = 0
+                   AND COALESCE(m.trashed, 0) = 0
+                   AND COALESCE(c.hidden, 0) = 0
+                   AND COALESCE(c.pin_hash, '') = ''
+                 ORDER BY m.ts DESC, m.id DESC
+                 LIMIT ?3"
+            };
+            let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+            let mut deleted_cache: std::collections::HashMap<
+                String,
+                std::collections::HashSet<String>,
+            > = std::collections::HashMap::new();
+            let mapper = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            };
+            let rows: Vec<_> = if allow_cross_chat {
+                stmt.query_map(rusqlite::params![lo, hi, scan_limit], mapper)
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .collect()
+            } else {
+                stmt.query_map(rusqlite::params![lo, hi, scan_limit, active], mapper)
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .collect()
+            };
+            for (rtid, dir, sender_raw, text, ts, mtype, mid, cid, tname) in rows {
+                let del = deleted_cache
+                    .entry(rtid.clone())
+                    .or_insert_with(|| deleted_msg_ids_from_conn(conn, &rtid));
+                if is_deleted(del, &mid, &cid) {
+                    continue;
+                }
+                let sender = if sender_raw.is_empty() {
+                    String::new()
+                } else {
+                    names.get(&sender_raw).cloned().unwrap_or(sender_raw)
+                };
+                if let Some(ref sq) = sender_q {
+                    let folded = fold_vi_diacritics(&sender.to_lowercase());
+                    let is_me_match = (sq == "toi" || sq == "me" || sq == "ban") && dir == "me";
+                    if !is_me_match && !folded.contains(sq) {
+                        continue;
+                    }
+                }
+                let clipped = if text.chars().count() > 700 {
+                    format!("{}…", text.chars().take(700).collect::<String>())
+                } else {
+                    text
+                };
+                out.push(serde_json::json!({
+                    "thread_id": rtid,
+                    "thread_name": tname,
+                    "from": dir,
+                    "sender": sender,
+                    "text": clipped,
+                    "ts": ts,
+                    "msg_type": mtype,
+                    "msgId": mid,
+                    "cliMsgId": cid,
+                }));
+                if out.len() >= cap {
+                    break;
+                }
+            }
+            Ok(out)
+        })?
+    }
+
+    /// Đọc các tin nhắn liền trước và liền sau một mốc `anchor_ts` để `@AI` hiểu trọn mạch hội thoại.
+    pub fn ai_get_messages_around(
+        &self,
+        active_tid: &str,
+        allow_cross_chat: bool,
+        target_tid: &str,
+        anchor_ts: i64,
+        window: usize,
+    ) -> Result<Vec<Value>, String> {
+        let active = active_tid.trim();
+        let target = {
+            let t = target_tid.trim();
+            if t.is_empty() { active } else { t }
+        };
+        if target.is_empty() || (!allow_cross_chat && target != active) {
+            return Ok(Vec::new());
+        }
+        let half = window.clamp(1, 15) as i64;
+        self.with_read(|conn| -> Result<Vec<Value>, String> {
+            if Self::is_thread_blocked_for_ai_in_conn(conn, target) {
+                return Ok(Vec::new());
+            }
+            let names = user_names_from_conn(conn);
+            let del = deleted_msg_ids_from_conn(conn, target);
+            let mut items = Vec::with_capacity((half * 2 + 2) as usize);
+
+            let collect_sql = |sql: &str, lim: i64| -> Result<Vec<(String, String, String, i64, String, String, String)>, String> {
+                let mut st = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+                let rows = st
+                    .query_map(rusqlite::params![target, anchor_ts, lim], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(rows.filter_map(Result::ok).collect())
+            };
+
+            let mut before = collect_sql(
+                "SELECT direction, sender, text, ts, msg_type, msg_id, cli_msg_id
+                 FROM messages
+                 WHERE thread_id = ?1 AND ts < ?2
+                   AND COALESCE(msg_type, '') != 'chat.delete'
+                   AND COALESCE(hidden, 0) = 0 AND COALESCE(trashed, 0) = 0
+                 ORDER BY ts DESC, id DESC LIMIT ?3",
+                half,
+            )?;
+            before.reverse();
+            let after = collect_sql(
+                "SELECT direction, sender, text, ts, msg_type, msg_id, cli_msg_id
+                 FROM messages
+                 WHERE thread_id = ?1 AND ts >= ?2
+                   AND COALESCE(msg_type, '') != 'chat.delete'
+                   AND COALESCE(hidden, 0) = 0 AND COALESCE(trashed, 0) = 0
+                 ORDER BY ts ASC, id ASC LIMIT ?3",
+                half + 1,
+            )?;
+
+            for (dir, sraw, text, ts, mtype, mid, cid) in before.into_iter().chain(after) {
+                if is_deleted(&del, &mid, &cid) {
+                    continue;
+                }
+                let sender = if sraw.is_empty() {
+                    String::new()
+                } else {
+                    names.get(&sraw).cloned().unwrap_or(sraw)
+                };
+                let clipped = if text.chars().count() > 900 {
+                    format!("{}…", text.chars().take(900).collect::<String>())
+                } else {
+                    text
+                };
+                items.push(serde_json::json!({
+                    "thread_id": target,
+                    "from": dir,
+                    "sender": sender,
+                    "text": clipped,
+                    "ts": ts,
+                    "msg_type": mtype,
+                    "msgId": mid,
+                    "cliMsgId": cid,
+                }));
+            }
+            Ok(items)
+        })?
+    }
+
+    /// Lấy danh sách tin nhắn gần nhất trong hội thoại đang mở cho `@AI` (chặn hội thoại ẩn/PIN).
+    pub fn ai_list_recent_messages(
+        &self,
+        active_tid: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let tid = active_tid.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cap = limit.clamp(1, 40) as i64;
+        self.with_read(|conn| -> Result<Vec<Value>, String> {
+            if Self::is_thread_blocked_for_ai_in_conn(conn, tid) {
+                return Ok(Vec::new());
+            }
+            let names = user_names_from_conn(conn);
+            let del = deleted_msg_ids_from_conn(conn, tid);
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT direction, COALESCE(sender, ''), text, ts,
+                            COALESCE(msg_type, ''), COALESCE(msg_id, ''), COALESCE(cli_msg_id, '')
+                     FROM messages
+                     WHERE thread_id = ?1
+                       AND COALESCE(msg_type, '') != 'chat.delete'
+                       AND COALESCE(hidden, 0) = 0 AND COALESCE(trashed, 0) = 0
+                     ORDER BY ts DESC, id DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut rows: Vec<_> = stmt
+                .query_map(rusqlite::params![tid, cap], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            rows.reverse();
+            let mut out = Vec::with_capacity(rows.len());
+            for (dir, sraw, text, ts, mtype, mid, cid) in rows {
+                if is_deleted(&del, &mid, &cid) {
+                    continue;
+                }
+                let sender = if sraw.is_empty() {
+                    String::new()
+                } else {
+                    names.get(&sraw).cloned().unwrap_or(sraw)
+                };
+                let clipped = if text.chars().count() > 700 {
+                    format!("{}…", text.chars().take(700).collect::<String>())
+                } else {
+                    text
+                };
+                out.push(serde_json::json!({
+                    "thread_id": tid,
+                    "from": dir,
+                    "sender": sender,
+                    "text": clipped,
+                    "ts": ts,
+                    "msg_type": mtype,
+                    "msgId": mid,
+                    "cliMsgId": cid,
+                }));
+            }
+            Ok(out)
+        })?
+    }
+
+    /// Liệt kê các tệp đính kèm / ảnh / tài liệu đã gửi trong hội thoại `active_tid`
+    /// (kết hợp chỉ mục `local_files` đã tải về đĩa và các tin `share.file` / `chat.photo` trong `messages`).
+    pub fn ai_list_thread_attachments(
+        &self,
+        active_tid: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let tid = active_tid.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cap = limit.clamp(1, 30);
+        self.with_read(|conn| -> Result<Vec<Value>, String> {
+            if Self::is_thread_blocked_for_ai_in_conn(conn, tid) {
+                return Ok(Vec::new());
+            }
+            let names = user_names_from_conn(conn);
+            let mut by_msg_local: std::collections::HashMap<String, (String, String, i64)> =
+                std::collections::HashMap::new();
+            let mut standalone_locals: Vec<Value> = Vec::new();
+            if let Ok(mut lf_stmt) = conn.prepare_cached(
+                "SELECT msg_id, kind, file_name, local_path, size_bytes, downloaded_at
+                 FROM local_files
+                 WHERE thread_id = ?1
+                 ORDER BY downloaded_at DESC
+                 LIMIT 60",
+            ) {
+                if let Ok(rows) = lf_stmt.query_map(rusqlite::params![tid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                }) {
+                    for (mid, kind, fname, lpath, sz, dl_at) in rows.flatten() {
+                        if !std::path::Path::new(&lpath).is_file() {
+                            continue;
+                        }
+                        if !mid.trim().is_empty() {
+                            by_msg_local.insert(mid, (fname, lpath, sz));
+                        } else if standalone_locals.len() < cap {
+                            standalone_locals.push(serde_json::json!({
+                                "msgId": "",
+                                "ts": dl_at * 1000,
+                                "sender": "",
+                                "kind": kind,
+                                "file_name": fname,
+                                "local_path": lpath,
+                                "size_bytes": sz,
+                                "url": "",
+                            }));
+                        }
+                    }
+                }
+            }
+
+            let mut out = Vec::with_capacity(cap);
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT direction, COALESCE(sender, ''), text, ts,
+                            COALESCE(msg_type, ''), COALESCE(msg_id, ''), COALESCE(content, '')
+                     FROM messages
+                     WHERE thread_id = ?1
+                       AND COALESCE(hidden, 0) = 0 AND COALESCE(trashed, 0) = 0
+                       AND (msg_type IN ('share.file', 'chat.photo', 'photo')
+                            OR content LIKE '%\"href\"%')
+                     ORDER BY ts DESC, id DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params![tid, (cap * 2) as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+
+            for (dir, sraw, text, ts, mtype, mid, content_raw) in rows.flatten() {
+                let parsed: Value = serde_json::from_str(&content_raw).unwrap_or(Value::Null);
+                let url = parsed
+                    .get("href")
+                    .or_else(|| parsed.get("hdUrl"))
+                    .or_else(|| parsed.get("normalUrl"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut fname = parsed
+                    .get("title")
+                    .or_else(|| parsed.get("fileName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let (local_path, size_bytes) = if let Some((lf_name, lpath, sz)) = by_msg_local.remove(&mid) {
+                    if fname.is_empty() {
+                        fname = lf_name;
+                    }
+                    (lpath, sz)
+                } else {
+                    (String::new(), 0)
+                };
+                if fname.is_empty() {
+                    fname = text.trim().chars().take(120).collect();
+                }
+                if local_path.is_empty() && url.is_empty() {
+                    continue;
+                }
+                let sender = if dir == "me" {
+                    "Bạn".to_string()
+                } else if sraw.is_empty() {
+                    String::new()
+                } else {
+                    names.get(&sraw).cloned().unwrap_or(sraw)
+                };
+                out.push(serde_json::json!({
+                    "msgId": mid,
+                    "ts": ts,
+                    "sender": sender,
+                    "kind": mtype,
+                    "file_name": fname,
+                    "local_path": local_path,
+                    "size_bytes": size_bytes,
+                    "url": url,
+                }));
+                if out.len() >= cap {
+                    break;
+                }
+            }
+            for extra in standalone_locals {
+                if out.len() >= cap {
+                    break;
+                }
+                out.push(extra);
+            }
+            Ok(out)
+        })?
     }
 
     /// Mở hội thoại = người dùng đã xem mọi tin hiện có ở máy này: đặt
@@ -12297,5 +13053,124 @@ mod tests {
         let remaining = db.list_hidden_or_trashed_messages(50);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["msg_id"], "m_ht");
+    }
+
+    #[test]
+    fn ai_turns_crud_and_hidden_pin_isolation_fence() {
+        let dir = TempDir::new("ai-turns-and-privacy-fence");
+        let db = Db::open_for_account(&dir.0, "u_ai_owner").expect("open db");
+
+        db.remember_conversation("t_open", "Dự Án Zalux", "", "group");
+        db.remember_conversation("t_hidden", "Chat Ẩn", "", "user");
+        db.set_conversation_flags("t_hidden", Some(true), None, None, None);
+        db.remember_conversation("t_pin_only", "Chat Khoá PIN", "", "user");
+        db.set_conversation_pin("t_pin_only", Some("1357"));
+
+        db.cache_message(
+            "t_open",
+            "them",
+            "Nam",
+            "Số tài khoản Vietcombank là 012345678999 nhé",
+            10_000,
+            Some("m_open_1"),
+            None,
+            "webchat",
+            "",
+        );
+        db.cache_message(
+            "t_open",
+            "me",
+            "Tôi",
+            "Đã chuyển khoản 15 triệu xong",
+            10_500,
+            Some("m_open_2"),
+            None,
+            "webchat",
+            "",
+        );
+        db.cache_message(
+            "t_hidden",
+            "them",
+            "Bí Mật",
+            "Số tài khoản Vietcombank mật 999999999",
+            11_000,
+            Some("m_hid_1"),
+            None,
+            "webchat",
+            "",
+        );
+        db.cache_message(
+            "t_pin_only",
+            "them",
+            "Sếp",
+            "Số tài khoản Vietcombank PIN 888888888",
+            12_000,
+            Some("m_pin_1"),
+            None,
+            "webchat",
+            "",
+        );
+
+        // 1) Tìm kiếm FTS5/từ khoá xuyên chat (`allow_cross_chat = true`) CHỈ thấy `t_open`,
+        //    tuyệt đối không rò `t_hidden` hay `t_pin_only`.
+        let hits = db
+            .ai_search_messages("t_open", true, "Vietcombank", None, None, None, 20)
+            .expect("ai_search_messages");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["msgId"], "m_open_1");
+
+        // 2) Kể cả truyền thẳng `active_tid = "t_hidden"` hoặc `"t_pin_only"`, mọi API đọc của AI đều trả rỗng!
+        assert!(db
+            .ai_search_messages("t_hidden", false, "Vietcombank", None, None, None, 20)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .ai_list_recent_messages("t_pin_only", 20)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .ai_get_messages_around("t_open", true, "t_pin_only", 12_000, 5)
+            .unwrap()
+            .is_empty());
+
+        // 3) `ai_get_messages_around` đọc trọn ngữ cảnh quanh `10_000` của `t_open`.
+        let ctx_msgs = db
+            .ai_get_messages_around("t_open", false, "t_open", 10_000, 5)
+            .expect("around");
+        assert_eq!(ctx_msgs.len(), 2);
+
+        // 4) CRUD bảng riêng `ai_turns` không đụng bảng `messages`.
+        let tid = db
+            .insert_ai_turn(
+                "t_open",
+                10_600,
+                "Tìm giúp số tài khoản anh Nam gửi",
+                "",
+                "",
+                "streaming",
+                10_600,
+            )
+            .expect("insert turn");
+        db.update_ai_turn(
+            tid,
+            "Số tài khoản của Nam là **012345678999**.",
+            r#"[{"msg_id":"m_open_1","ts":10000,"sender":"Nam"}]"#,
+            r#"["search_messages"]"#,
+            "done",
+        )
+        .expect("update turn");
+        let turns = db.load_ai_turns("t_open", 10).expect("load turns");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["status"], "done");
+        assert_eq!(turns[0]["collapsed"], false);
+        assert!(turns[0]["response_md"]
+            .as_str()
+            .unwrap()
+            .contains("012345678999"));
+        db.set_ai_turn_collapsed(tid, true).expect("collapse turn");
+        let turns_after = db.load_ai_turns("t_open", 10).expect("load collapsed");
+        assert_eq!(turns_after[0]["collapsed"], true);
+        db.delete_ai_turn(tid).expect("delete turn");
+        assert!(db.load_ai_turns("t_open", 10).unwrap().is_empty());
     }
 }

@@ -36,6 +36,92 @@ pub const PILL_POP_MS: u64 = 220;
 pub const LIKE_PULSE_MS: u64 = 220;
 #[allow(dead_code)]
 pub const PICKER_ANIM_MS: u64 = 140;
+pub const HOVER_STRIP_ANIM_MS: u64 = 185;
+pub const HOVER_ICON_ZOOM_MS: u64 = 140;
+pub const HOVER_STRIP_GRACE_MS: u64 = 165;
+
+fn ease_out_back(delta: f32) -> f32 {
+    let c1 = 1.70158_f32;
+    let c3 = c1 + 1.0;
+    let t = delta - 1.0;
+    1.0 + c3 * t * t * t + c1 * t * t
+}
+
+/// Neo ngang cho thanh emote nổi phía trên nút Tim:
+/// - Tin gửi đi (`mine == true`, sát lề phải khung chat): neo theo `right` để mở sang trái, không tràn mép phải.
+/// - Tin nhận đến (`mine == false`, sát lề trái/avatar): neo theo `left` để mở sang phải vào lòng khung chat,
+///   không đè lên avatar hay bị cắt bởi vách sidebar kể cả với bong bóng ngắn 1–2 chữ.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StripHorizontalAnchor {
+    Left(f32),
+    Right(f32),
+}
+
+pub fn hover_strip_anchor(mine: bool) -> StripHorizontalAnchor {
+    if mine {
+        StripHorizontalAnchor::Right(-4.0)
+    } else {
+        StripHorizontalAnchor::Left(-12.0)
+    }
+}
+
+/// Quản lý trạng thái mở thanh emote nổi khi rê chuột lên nút Tim góc bong bóng,
+/// có độ trễ thoát `HOVER_STRIP_GRACE_MS` và đồng bộ giữ `hovered_msg_idx` để nút Tim không biến mất.
+pub fn set_quick_react_hover(
+    store: &Entity<AppStore>,
+    msg_idx: usize,
+    hovered: bool,
+    cx: &mut App,
+) {
+    if hovered {
+        store.update(cx, |s, cx| {
+            if s.lightbox.is_some() || s.react_for.is_some() {
+                if s.rx_hover_for.is_some() {
+                    s.clear_quick_react_hover();
+                    cx.notify();
+                }
+                return;
+            }
+            s.rx_hover_gen = s.rx_hover_gen.wrapping_add(1);
+            s.hovered_msg_gen = s.hovered_msg_gen.wrapping_add(1);
+            let mut changed = false;
+            if s.hovered_msg_idx != Some(msg_idx) {
+                s.hovered_msg_idx = Some(msg_idx);
+                changed = true;
+            }
+            if s.rx_hover_for != Some(msg_idx) {
+                s.rx_hover_for = Some(msg_idx);
+                s.rx_hover_icon = None;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+    } else {
+        let gen = store.update(cx, |s, _| {
+            s.rx_hover_gen = s.rx_hover_gen.wrapping_add(1);
+            s.rx_hover_gen
+        });
+        let st = store.clone();
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_millis(HOVER_STRIP_GRACE_MS))
+                .await;
+            let _ = st.update(cx, |s, cx| {
+                if s.rx_hover_gen == gen && s.rx_hover_for == Some(msg_idx) {
+                    s.rx_hover_for = None;
+                    s.rx_hover_icon = None;
+                    cx.notify();
+                }
+            });
+            let _ = cx.update(|cx| {
+                crate::ui::bubbles::set_msg_hover(&st, msg_idx, false, cx);
+            });
+        })
+        .detach();
+    }
+}
 
 pub const PICKER_W: f64 = 250.0;
 pub const PICKER_H: f64 = 46.0;
@@ -268,7 +354,7 @@ pub fn render_reaction_pills(
         return None;
     }
 
-    let (quick_code, has_my_react) = {
+    let (quick_code, has_my_react, strip_open, hovered_icon, personal_bar, lang) = {
         let s = store.read(cx);
         let qc = if s.quick_react_code.trim().is_empty() {
             "/-heart".to_string()
@@ -276,7 +362,24 @@ pub fn render_reaction_pills(
             s.quick_react_code.clone()
         };
         let mine_rx = my_reaction(&s.messages, msg_idx, &s.my_uid).is_some();
-        (qc, mine_rx)
+        let open = s.lightbox.is_none() && s.react_for.is_none() && s.rx_hover_for == Some(msg_idx);
+        let bar = if open {
+            if s.shell_settings.quick_react_bar.is_empty() {
+                crate::system::window_state::default_quick_react_bar()
+            } else {
+                s.shell_settings.quick_react_bar.clone()
+            }
+        } else {
+            Vec::new()
+        };
+        (
+            qc,
+            mine_rx,
+            open,
+            if open { s.rx_hover_icon.clone() } else { None },
+            bar,
+            s.lang(),
+        )
     };
 
     let previews = reaction_preview(msg, 3);
@@ -423,8 +526,9 @@ pub fn render_reaction_pills(
     if can_react {
         let st_quick = store.clone();
         let st_ctx = store.clone();
+        let st_hov_btn = store.clone();
         let btn_id = ElementId::Name(SharedString::from(format!("rx-quick-{msg_idx}")));
-        let btn_bg = if has_my_react {
+        let btn_bg = if has_my_react || strip_open {
             pal.accent_soft
         } else if pal.is_dark {
             pal.surface2
@@ -432,7 +536,7 @@ pub fn render_reaction_pills(
             hex(0xffffff)
         };
         let btn_hover = pal.surface3;
-        let btn_border = if has_my_react {
+        let btn_border = if has_my_react || strip_open {
             pal.accent2
         } else {
             pal.border_strong
@@ -451,6 +555,9 @@ pub fn render_reaction_pills(
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(btn_hover))
+            .on_hover(move |hovered, _, cx| {
+                set_quick_react_hover(&st_hov_btn, msg_idx, *hovered, cx);
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -472,10 +579,301 @@ pub fn render_reaction_pills(
             })
             .child(render_reaction_glyph_for_store(store, &quick_code, 13.5, cx));
 
-        row = row.child(quick_btn);
+        let mut quick_anchor = div()
+            .relative()
+            .size(px(23.0))
+            .flex_shrink_0()
+            .child(quick_btn);
+
+        if strip_open && !personal_bar.is_empty() {
+            let strip = render_floating_emote_strip(
+                store,
+                msg_idx,
+                msg.mine,
+                &quick_code,
+                &personal_bar,
+                hovered_icon.as_deref(),
+                lang,
+                pal,
+                cx,
+            );
+            quick_anchor = quick_anchor.child(gpui::deferred(strip).with_priority(14));
+        }
+
+        row = row.child(quick_anchor);
     }
 
     Some((row.into_any_element(), total > 0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_floating_emote_strip(
+    store: &Entity<AppStore>,
+    msg_idx: usize,
+    mine: bool,
+    active_default: &str,
+    personal_bar: &[String],
+    hovered_icon: Option<&str>,
+    lang: Lang,
+    pal: Palette,
+    cx: &mut App,
+) -> AnyElement {
+    let st_bridge = store.clone();
+    let st_more = store.clone();
+    let pill_bg = if pal.is_dark { pal.surface2 } else { hex(0xffffff) };
+    let pill_border = pal.border_strong;
+    let tip_bg = if pal.is_dark { pal.surface3 } else { hex(0x0f172a) };
+    let tip_fg = if pal.is_dark { pal.text } else { hex(0xf8fafc) };
+    let tip_border = if pal.is_dark {
+        pal.border_strong
+    } else {
+        hexa(0xffffff, 0.16)
+    };
+
+    let mut pill = div()
+        .flex()
+        .items_center()
+        .gap(px(3.0))
+        .px(px(7.0))
+        .py(px(4.5))
+        .rounded_full()
+        .bg(pill_bg)
+        .border_1()
+        .border_color(pill_border)
+        .shadow(vec![BoxShadow {
+            color: hexa(0x000000, if pal.is_dark { 0.36 } else { 0.16 }),
+            offset: point(px(0.0), px(6.0)),
+            blur_radius: px(16.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }]);
+
+    let bar_len = personal_bar.len().max(1);
+    for (i, code) in personal_bar.iter().enumerate() {
+        let norm = norm_icon(code).to_string();
+        let is_default = norm == norm_icon(active_default);
+        let is_hov = hovered_icon.is_some_and(|h| norm_icon(h) == norm);
+        let code_click = code.clone();
+        let code_def = code.clone();
+        let norm_enter = norm.clone();
+        let norm_leave = norm.clone();
+        let st_hov_item = store.clone();
+        let st_pick = store.clone();
+        let st_def = store.clone();
+
+        let glyph_sz = if is_hov { 27.5 } else { 21.5 };
+        let glyph = render_reaction_glyph_for_store(store, code, glyph_sz, cx);
+
+        // Chuyển động nhô lên & nảy nhẹ cho từng biểu tượng khi lướt chuột qua (120Hz).
+        // Đồng thời lúc thanh mới bung ra, các icon gợn sóng nhẹ từ phía nút Tim sang đầu kia.
+        let dist_from_anchor = if mine {
+            (bar_len.saturating_sub(1).saturating_sub(i)) as f32
+        } else {
+            i as f32
+        };
+        let stagger = (dist_from_anchor * 0.06).min(0.32);
+
+        let glyph_el: AnyElement = if is_hov {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(glyph)
+                .with_animation(
+                    ElementId::Name(SharedString::from(format!(
+                        "rx-strip-zoom-{msg_idx}-{i}"
+                    ))),
+                    Animation::new(Duration::from_millis(HOVER_ICON_ZOOM_MS))
+                        .with_easing(ease_out_back),
+                    |el, delta| {
+                        let lift = (delta * 5.0).clamp(0.0, 6.5);
+                        el.pb(px(lift))
+                    },
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(glyph)
+                .with_animation(
+                    ElementId::Name(SharedString::from(format!(
+                        "rx-strip-item-in-{msg_idx}-{i}"
+                    ))),
+                    Animation::new(Duration::from_millis(HOVER_STRIP_ANIM_MS))
+                        .with_easing(ease_out_back),
+                    move |el, delta| {
+                        let local = ((delta - stagger) / (1.0 - stagger).max(0.2)).clamp(0.0, 1.08);
+                        let drop_offset = ((1.0 - local) * 4.5).max(-1.0);
+                        if drop_offset > 0.05 {
+                            el.pt(px(drop_offset)).opacity(local.clamp(0.0, 1.0))
+                        } else {
+                            el.opacity(local.clamp(0.0, 1.0))
+                        }
+                    },
+                )
+                .into_any_element()
+        };
+
+        let mut slot = div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "rx-strip-btn-{msg_idx}-{i}"
+            ))))
+            .relative()
+            .size(px(32.0))
+            .rounded_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .bg(if is_hov {
+                pal.surface3
+            } else if is_default {
+                pal.accent_soft
+            } else {
+                gpui::transparent_black()
+            })
+            .when(is_default, |d| {
+                d.border_1().border_color(hexa(pal.accent_rgb, 0.38))
+            })
+            .on_hover(move |hovered, _, cx| {
+                if *hovered {
+                    set_quick_react_hover(&st_hov_item, msg_idx, true, cx);
+                    st_hov_item.update(cx, |s, cx| {
+                        if s.rx_hover_icon.as_deref() != Some(norm_enter.as_str()) {
+                            s.rx_hover_icon = Some(norm_enter.clone());
+                            cx.notify();
+                        }
+                    });
+                } else {
+                    st_hov_item.update(cx, |s, cx| {
+                        if s.rx_hover_icon.as_deref() == Some(norm_leave.as_str()) {
+                            s.rx_hover_icon = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                cx.stop_propagation();
+                chat_actions::set_quick_react_default_only(st_def.clone(), &code_def, cx);
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                st_pick.update(cx, |s, cx| {
+                    s.clear_quick_react_hover();
+                    cx.notify();
+                });
+                chat_actions::pick_reaction(st_pick.clone(), msg_idx, &code_click, cx);
+            })
+            .child(glyph_el);
+
+        if is_hov {
+            if let Some(lbl) = crate::ui::menu::reaction_label_for(code, lang) {
+                slot = slot.child(
+                    div()
+                        .absolute()
+                        .bottom(px(36.0))
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded_full()
+                        .bg(tip_bg)
+                        .border_1()
+                        .border_color(tip_border)
+                        .shadow_sm()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tip_fg)
+                        .whitespace_nowrap()
+                        .child(lbl),
+                );
+            }
+        }
+
+        pill = pill.child(slot);
+    }
+
+    // Nút `+` cuối dải để bung trọn bảng 36+ cảm xúc và chỉnh thanh cá nhân.
+    let more_hover_bg = pal.surface3;
+    let more_fg = pal.muted;
+    let more_hover_fg = pal.text;
+    let more_btn = div()
+        .id(ElementId::Name(SharedString::from(format!(
+            "rx-strip-more-{msg_idx}"
+        ))))
+        .size(px(27.0))
+        .rounded_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if pal.is_dark {
+            hexa(0xffffff, 0.05)
+        } else {
+            hexa(0x0f172a, 0.04)
+        })
+        .text_size(px(15.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(more_fg)
+        .hover(move |s| s.bg(more_hover_bg).text_color(more_hover_fg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |ev, _, cx| {
+            cx.stop_propagation();
+            let pos = ev.position();
+            let x = f32::from(pos.x) as f64;
+            let y = f32::from(pos.y) as f64;
+            st_more.update(cx, |s, cx| {
+                s.close_popovers();
+                s.react_at = (x, y);
+                s.react_for = Some(msg_idx);
+                s.react_more_open = true;
+                cx.notify();
+            });
+        })
+        .child("+");
+
+    pill = pill.child(more_btn);
+
+    let mut wrapper = div()
+        .id(ElementId::Name(SharedString::from(format!(
+            "rx-strip-wrap-{msg_idx}"
+        ))))
+        .absolute()
+        // Cầu nối chuột vô hình `pb(11px)` chồng khít lên mép trên của nút Tim 23×23
+        // để rê chéo chuột lên thanh emote không bao giờ rơi vào khoảng hở.
+        .pb(px(11.0))
+        .on_hover(move |hovered, _, cx| {
+            set_quick_react_hover(&st_bridge, msg_idx, *hovered, cx);
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(pill);
+
+    wrapper = match hover_strip_anchor(mine) {
+        StripHorizontalAnchor::Right(r) => wrapper.right(px(r)),
+        StripHorizontalAnchor::Left(l) => wrapper.left(px(l)),
+    };
+
+    wrapper
+        .with_animation(
+            ElementId::Name(SharedString::from(format!("rx-strip-open-{msg_idx}"))),
+            Animation::new(Duration::from_millis(HOVER_STRIP_ANIM_MS))
+                .with_easing(ease_out_back),
+            |el, delta| {
+                let y = 19.0 - (1.0 - delta) * 7.0;
+                el.bottom(px(y)).opacity(delta.clamp(0.0, 1.0))
+            },
+        )
+        .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -754,5 +1152,11 @@ mod tests {
         );
         let lines_en_plural = format_reaction_hover_lines(&others, false, Lang::En);
         assert_eq!(lines_en_plural.last().map(String::as_str), Some("and 2 others"));
+    }
+
+    #[test]
+    fn hover_strip_anchors_inward_for_both_directions() {
+        assert_eq!(hover_strip_anchor(true), StripHorizontalAnchor::Right(-4.0));
+        assert_eq!(hover_strip_anchor(false), StripHorizontalAnchor::Left(-12.0));
     }
 }

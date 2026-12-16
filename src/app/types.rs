@@ -31,6 +31,99 @@ pub struct PendingAttachment {
     pub is_image: bool,
 }
 
+/// Trích dẫn một tin nhắn gốc trong lịch sử mà `@AI` đã tìm thấy (bấm vào nhảy thẳng tới tin gốc).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AiCitation {
+    pub thread_id: String,
+    #[serde(default)]
+    pub thread_name: String,
+    pub msg_id: String,
+    #[serde(default)]
+    pub cli_id: String,
+    pub ts: i64,
+    #[serde(default)]
+    pub sender: String,
+    #[serde(default)]
+    pub snippet: String,
+}
+
+/// Một lượt hỏi đáp riêng tư với `@AI` ("Chỉ mình bạn thấy"), chỉ nạp vào RAM cho hội thoại đang mở.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiTurn {
+    pub id: i64,
+    pub thread_id: String,
+    pub anchor_ts: i64,
+    pub prompt: String,
+    pub reply_preview: String,
+    pub attachments_summary: String,
+    pub response_md: String,
+    pub citations: Vec<AiCitation>,
+    pub steps: Vec<String>,
+    /// `"streaming"` | `"done"` | `"error"` | `"unconfigured"`
+    pub status: String,
+    pub collapsed: bool,
+    pub created_at: i64,
+}
+
+impl AiTurn {
+    pub fn from_db_value(v: &Value) -> Option<Self> {
+        let id = v.get("id")?.as_i64()?;
+        let thread_id = v.get("thread_id")?.as_str()?.to_string();
+        let anchor_ts = v.get("anchor_ts").and_then(Value::as_i64).unwrap_or(0);
+        let prompt = v
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let reply_preview = v
+            .get("reply_preview")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let attachments_summary = v
+            .get("attachments_summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let response_md = v
+            .get("response_md")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let citations_raw = v
+            .get("citations_json")
+            .and_then(Value::as_str)
+            .unwrap_or("[]");
+        let citations: Vec<AiCitation> = serde_json::from_str(citations_raw).unwrap_or_default();
+        let steps_raw = v.get("steps_json").and_then(Value::as_str).unwrap_or("[]");
+        let steps: Vec<String> = serde_json::from_str(steps_raw).unwrap_or_default();
+        let status = v
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("done")
+            .to_string();
+        let collapsed = v.get("collapsed").and_then(Value::as_bool).unwrap_or(false);
+        let created_at = v
+            .get("created_at")
+            .and_then(Value::as_i64)
+            .unwrap_or(anchor_ts);
+        Some(Self {
+            id,
+            thread_id,
+            anchor_ts,
+            prompt,
+            reply_preview,
+            attachments_summary,
+            response_md,
+            citations,
+            steps,
+            status,
+            collapsed,
+            created_at,
+        })
+    }
+}
+
 /// Mục ảnh/video/tệp/link được mở hộp thoại Chuyển tiếp trực tiếp từ Info Panel hoặc Lightbox
 /// (kể cả khi tin nhắn gốc đã cuộn ra ngoài cửa sổ `s.messages` trong RAM).
 #[derive(Clone, Debug, PartialEq)]

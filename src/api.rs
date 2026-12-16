@@ -28,6 +28,13 @@ static SHARED: OnceLock<Shared> = OnceLock::new();
 
 fn shared() -> &'static Shared {
     SHARED.get_or_init(|| {
+        #[cfg(test)]
+        let dir = {
+            zalo_app::vault::set_disable_os_keyring(true);
+            zalo_app::vault::set_allow_unencrypted_storage(true);
+            std::env::temp_dir().join(format!("zalux-r-unit-test-{}", std::process::id()))
+        };
+        #[cfg(not(test))]
         let dir =
             zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("zalux-r"));
         let (tx, rx) = unbounded_channel();
@@ -993,6 +1000,7 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
         }
         out
     });
+    let hidden_ok = hidden_res.is_ok();
     let parsed_hidden: Option<Vec<String>> = hidden_res
         .ok()
         .map(|v| extract_id_list(&v, &["threads", "hidden_convers", "conversations", "data"]));
@@ -1025,6 +1033,9 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
     };
     if pins_ok {
         core().sync_pinned_flags(&pin_ids);
+    }
+    if hidden_ok {
+        core().sync_hidden_flags(&hidden_ids);
     }
     // Trạng thái tắt thông báo đã được `core().threads()` đồng bộ chuẩn (lọc hết hạn +
     // chuẩn hoá id) vào `v["muted"]` và `db.server_muted_ids()`.
@@ -2689,12 +2700,12 @@ pub fn prewarm_top_threads(tids: Vec<String>) {
     });
 }
 
-/// Xoá toàn bộ cache trong RAM của tầng UI/API khi đăng xuất hoặc đổi tài khoản.
+/// Release SQLite page caches on a worker thread.
 pub fn shrink_db_memory() {
     core().db.shrink_memory();
 }
 
-pub fn clear_all_caches() {
+pub fn trim_caches_for_background() {
     if let Ok(mut map) = thread_msg_cache().lock() {
         map.clear();
     }
@@ -2702,9 +2713,6 @@ pub fn clear_all_caches() {
         map.clear();
     }
     if let Ok(mut map) = thread_media_cache().lock() {
-        map.clear();
-    }
-    if let Ok(mut map) = user_mini_cache().lock() {
         map.clear();
     }
     if let Ok(mut map) = image_cache().lock() {
@@ -2726,17 +2734,25 @@ pub fn clear_all_caches() {
     if let Ok(mut map) = img_locks_map().lock() {
         map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
     }
-    if let Ok(mut g) = labels_cache().lock() {
-        *g = LabelState {
-            version: 0,
-            labels: default_label_palette(),
-        };
-    }
     if let Ok(mut g) = last_online_cache().lock() {
         g.clear();
     }
     if let Ok(mut g) = aux_thread_cache().lock() {
         *g = (String::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+}
+
+/// Also discard account-specific metadata on logout.
+pub fn clear_all_caches() {
+    trim_caches_for_background();
+    if let Ok(mut map) = user_mini_cache().lock() {
+        map.clear();
+    }
+    if let Ok(mut g) = labels_cache().lock() {
+        *g = LabelState {
+            version: 0,
+            labels: default_label_palette(),
+        };
     }
     if let Ok(mut g) = send2me_id_cache().lock() {
         *g = None;
@@ -4558,6 +4574,115 @@ pub fn filter_messages_global(
 
 pub async fn set_alias(uid: &str, alias: &str) -> Result<(), String> {
     core().set_alias(uid, alias).await.map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
+// Trợ lý riêng tư `@AI` — Vault API Key + Bảng cục bộ `ai_turns` + Truy vấn đọc an toàn
+// ---------------------------------------------------------------------------
+
+pub fn encrypt_ai_api_key(api_key: &str) -> Result<String, String> {
+    zalo_app::vault::encrypt_ai_api_key(api_key)
+}
+
+pub fn decrypt_ai_api_key(encoded: &str) -> Result<String, String> {
+    zalo_app::vault::decrypt_ai_api_key(encoded)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_ai_turn(
+    thread_id: &str,
+    anchor_ts: i64,
+    prompt: &str,
+    reply_preview: &str,
+    attachments_summary: &str,
+    status: &str,
+    created_at: i64,
+) -> Result<i64, String> {
+    core().db.insert_ai_turn(
+        thread_id,
+        anchor_ts,
+        prompt,
+        reply_preview,
+        attachments_summary,
+        status,
+        created_at,
+    )
+}
+
+pub fn update_ai_turn(
+    turn_id: i64,
+    response_md: &str,
+    citations_json: &str,
+    steps_json: &str,
+    status: &str,
+) -> Result<(), String> {
+    core()
+        .db
+        .update_ai_turn(turn_id, response_md, citations_json, steps_json, status)
+}
+
+pub fn load_ai_turns(thread_id: &str, limit: usize) -> Vec<Value> {
+    core().db.load_ai_turns(thread_id, limit).unwrap_or_default()
+}
+
+pub fn set_ai_turn_collapsed(turn_id: i64, collapsed: bool) -> Result<(), String> {
+    core().db.set_ai_turn_collapsed(turn_id, collapsed)
+}
+
+pub fn delete_ai_turn(turn_id: i64) -> Result<(), String> {
+    core().db.delete_ai_turn(turn_id)
+}
+
+pub fn clear_ai_turns(thread_id: Option<&str>) -> Result<usize, String> {
+    core().db.clear_ai_turns(thread_id)
+}
+
+pub fn ai_search_messages(
+    active_tid: &str,
+    allow_cross_chat: bool,
+    query: &str,
+    sender_filter: Option<&str>,
+    from_ts: Option<i64>,
+    to_ts: Option<i64>,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    core().db.ai_search_messages(
+        active_tid,
+        allow_cross_chat,
+        query,
+        sender_filter,
+        from_ts,
+        to_ts,
+        limit,
+    )
+}
+
+pub fn ai_get_messages_around(
+    active_tid: &str,
+    allow_cross_chat: bool,
+    target_tid: &str,
+    anchor_ts: i64,
+    window: usize,
+) -> Result<Vec<Value>, String> {
+    core().db.ai_get_messages_around(
+        active_tid,
+        allow_cross_chat,
+        target_tid,
+        anchor_ts,
+        window,
+    )
+}
+
+pub fn ai_list_recent_messages(active_tid: &str, limit: usize) -> Result<Vec<Value>, String> {
+    core().db.ai_list_recent_messages(active_tid, limit)
+}
+
+pub fn ai_list_thread_attachments(active_tid: &str, limit: usize) -> Result<Vec<Value>, String> {
+    core().db.ai_list_thread_attachments(active_tid, limit)
+}
+
+pub fn is_thread_blocked_for_ai(tid: &str) -> bool {
+    core().db.is_thread_blocked_for_ai(tid)
 }
 
 pub use zalo_app::media::{FolderSendMeta, PhotoGroupMeta};

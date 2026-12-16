@@ -47,6 +47,33 @@ fn detect_display_hz(cx: &App) -> u32 {
         .unwrap_or(120)
 }
 
+fn enter_background_mode(store: &Entity<app::AppStore>, cx: &mut App) {
+    store.update(cx, |s, _| s.hibernate_for_background());
+    app::media_cache::purge_for_background();
+    let dropped = app::media_cache::flush_dropped_images(cx);
+    ui::rich::clear_link_cache();
+    ui::info::clear_person_cache();
+    ui::bubbles::clear_bubble_static_caches();
+
+    #[cfg(target_os = "macos")]
+    if cx.windows().is_empty() && !selftest::is_headless_self_test() {
+        cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
+        system::tray::deactivate_macos_app();
+    }
+
+    drop(app::spawn_bg(async move {
+        let _ = tokio::task::spawn_blocking(|| {
+            api::trim_caches_for_background();
+            api::shrink_db_memory();
+            app::media_cache::purge_allocator_memory();
+        })
+        .await;
+    }));
+    tracing::info!(
+        "[ram] đã chuyển sang chế độ chạy nền tiết kiệm RAM (drop_image={dropped}, db_shrink=true)"
+    );
+}
+
 fn open_main_window(
     store: Entity<app::AppStore>,
     boot_win: &system::StartupWindowPlan,
@@ -56,6 +83,12 @@ fn open_main_window(
     cx: &mut App,
 ) {
     *reopening_main.borrow_mut() = true;
+    #[cfg(target_os = "macos")]
+    if !selftest::is_headless_self_test() {
+        cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+        system::dock_badge::refresh_now();
+    }
+    app::events::resume_from_background(store.clone(), true, cx);
     let (logged_in, me_name) = {
         let s = store.read(cx);
         let name = if s.app_lock.locked() { "" } else { s.me.name.trim() };
@@ -422,9 +455,6 @@ fn main() {
     // Khởi tạo Tokio runtime nền & giữ EnterGuard sống xuyên suốt event loop GPUI
     // để bất kỳ mã async/Tokio nào chạm luồng chính cũng không bao giờ panic.
     let _tokio_guard = app::tokio_rt().enter();
-    // Tránh thư viện notification hỏi macOS tìm ứng dụng không tồn tại "use_default".
-    #[cfg(target_os = "macos")]
-    let _ = notify_rust::set_application("io.zalux.ZaluxR");
     system::SystemManager::install(api::events_tx());
 
     let boot_win = system::startup_window_plan();
@@ -432,13 +462,17 @@ fn main() {
         .ok()
         .map(|im| Arc::new(im.to_rgba8()));
 
-    // `QuitMode::Explicit`: bắt buộc trên Linux để GPUI KHÔNG tự gọi `cx.quit()` khi bấm X đóng
-    // cửa sổ cuối cùng — Zalux mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.
-    gpui_platform::application()
+    // `QuitMode::Explicit`: bắt buộc để GPUI KHÔNG tự gọi `cx.quit()` khi bấm X đóng cửa sổ cuối cùng —
+    // Zalux mặc định thu gọn xuống khay hệ thống / Menu Bar và chỉ thoát hẳn khi chọn "Thoát" hoặc Cmd+Q.
+    let app = gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
-        .with_assets(ui::icons::ZaluxAssets)
-        .run(move |cx: &mut App| {
+        .with_assets(ui::icons::ZaluxAssets);
+    app.on_reopen(|_cx| {
+        system::tray::request_show_main();
+    });
+    app.run(move |cx: &mut App| {
         gpui_component::init(cx);
+        system::tray::on_app_launched();
 
         // Nạp sẵn bộ font OFL (Inter + Be Vietnam Pro) cho tuỳ chọn đổi font tức thì trong Cài đặt.
         if let Err(err) = cx.text_system().add_fonts(ui::theme::bundled_ui_fonts()) {
@@ -531,11 +565,6 @@ fn main() {
                     }
                 });
             });
-            cx.on_action(move |_: &CloseActiveWindow, cx| {
-                if let Some(win) = cx.active_window() {
-                    let _ = win.update(cx, |_, window, _| window.remove_window());
-                }
-            });
         }
 
         let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
@@ -544,6 +573,32 @@ fn main() {
         let incoming_win: Rc<RefCell<Option<WindowHandle<ui::call_window::IncomingCallWindowView>>>> =
             Rc::new(RefCell::new(None));
         let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
+
+        #[cfg(target_os = "macos")]
+        {
+            let main_win_cmd_w = main_win.clone();
+            let store_cmd_w = store.clone();
+            cx.on_action(move |_: &CloseActiveWindow, cx| {
+                if let Some(win) = cx.active_window() {
+                    let is_main = main_win_cmd_w
+                        .borrow()
+                        .map(|h| h.window_id() == win.window_id())
+                        .unwrap_or(false);
+                    let logged_in = store_cmd_w.read(cx).logged_in;
+                    let _ = win.update(cx, |_, window, _| {
+                        if is_main && logged_in {
+                            let vp = window.viewport_size();
+                            system::SystemManager::save_window_geometry(
+                                f32::from(vp.width) as f64,
+                                f32::from(vp.height) as f64,
+                                window.is_maximized(),
+                            );
+                        }
+                        window.remove_window();
+                    });
+                }
+            });
+        }
 
         // Đăng ký bộ lắng nghe mức ứng dụng (sống ngay cả khi cửa sổ chính đang thu gọn xuống khay hệ thống).
         {
@@ -605,6 +660,11 @@ fn main() {
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
+                            #[cfg(target_os = "macos")]
+                            if !selftest::is_headless_self_test() {
+                                cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+                                system::dock_badge::refresh_now();
+                            }
                             if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
                                 cx.activate(true);
                             } else {
@@ -666,6 +726,10 @@ fn main() {
                     });
                 }
                 app::AppEvent::SyncIncomingCallWindow(popup) => {
+                    #[cfg(target_os = "macos")]
+                    if popup.is_some() && !selftest::is_headless_self_test() {
+                        system::tray::unhide_macos_without_activation();
+                    }
                     ui::call_window::sync_incoming_window(
                         &mut incoming_win_sub.borrow_mut(),
                         store.clone(),
@@ -674,6 +738,10 @@ fn main() {
                     );
                 }
                 app::AppEvent::SyncActiveCallWindow(snap) => {
+                    #[cfg(target_os = "macos")]
+                    if snap.is_active() && !selftest::is_headless_self_test() {
+                        cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+                    }
                     ui::active_call_window::sync_active_call_window(
                         &mut active_win_sub.borrow_mut(),
                         store.clone(),
@@ -701,7 +769,8 @@ fn main() {
             let store_closed = store.clone();
             cx.on_window_closed(move |cx, win_id| {
                 let mut guard = main_win_closed.borrow_mut();
-                if guard.map(|h| h.window_id() == win_id).unwrap_or(false) {
+                let was_main = guard.map(|h| h.window_id() == win_id).unwrap_or(false);
+                if was_main {
                     *guard = None;
                     system::SystemManager::set_window_focused(false);
                     if !*reopening_closed.borrow() {
@@ -731,38 +800,15 @@ fn main() {
                     } else {
                         cx.quit();
                     }
-                } else if cx.windows().is_empty() {
-                    // Đang thu gọn xuống khay hệ thống: đợi 45s nếu người dùng chưa mở lại thì mới
-                    // thu gọn RAM có chọn lọc (giữ avatar + emoji + ảnh màn hình gần nhất để mở lại 0ms).
-                    cx.spawn(async move |cx: &mut AsyncApp| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_secs(45))
-                            .await;
-                        let should_shrink = cx
-                            .update(|cx| {
-                                if cx.windows().is_empty() && !system::is_quitting() {
-                                    app::media_cache::trim_for_tray();
-                                    let dropped = app::media_cache::flush_dropped_images(cx);
-                                    Some(dropped)
-                                } else {
-                                    None
-                                }
-                            });
-                        if let Some(dropped) = should_shrink {
-                            let _ = app::spawn_bg(async move {
-                                let _ = tokio::task::spawn_blocking(|| {
-                                    api::shrink_db_memory();
-                                    app::media_cache::purge_allocator_memory();
-                                })
-                                .await;
-                            })
-                            .await;
-                            tracing::info!(
-                                "[ram] đã thu gọn RAM ở chế độ khay hệ thống (drop_image={dropped}, db_shrink=true)"
-                            );
-                        }
-                    })
-                    .detach();
+                } else if !system::is_quitting() && keep_in_tray {
+                    if cx.windows().is_empty() {
+                        enter_background_mode(&store_closed, cx);
+                    } else if was_main {
+                        // Cửa sổ chính đã đóng trong khi vẫn còn cửa sổ cuộc gọi: giải phóng ngay state chat nặng;
+                        // khi cuộc gọi kết thúc (`cx.windows().is_empty()`), app tự chuyển sang Accessory & xả sạch cache.
+                        store_closed.update(cx, |s, _| s.hibernate_for_background());
+                        let _ = app::media_cache::flush_dropped_images(cx);
+                    }
                 }
             })
             .detach();
@@ -773,6 +819,7 @@ fn main() {
         if start_minimized && boot_win.has_saved_session {
             system::SystemManager::set_window_focused(false);
             hidden_by_tray.set(true);
+            store.update(cx, |s, _| s.hibernate_for_background());
             // DBus và Shell_NotifyIcon đăng ký bất đồng bộ. Không chặn luồng giao diện.
             cx.spawn(async move |cx: &mut AsyncApp| {
                 for _ in 0..20 {
@@ -790,6 +837,12 @@ fn main() {
                 );
                 if hidden_by_tray.get() && !stay_hidden {
                     store.update(cx, |_, cx| cx.emit(app::AppEvent::FocusMainWindow));
+                } else if stay_hidden {
+                    #[cfg(target_os = "macos")]
+                    cx.update(|cx| {
+                        cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
+                        system::tray::deactivate_macos_app();
+                    });
                 }
             })
             .detach();

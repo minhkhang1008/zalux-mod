@@ -17,7 +17,9 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
 use serde_json::json;
 
-use crate::app::{AppStore, call_actions, media_cache, open_external, social_actions, updater_actions};
+use crate::app::{
+    AppStore, ai_agent, call_actions, media_cache, open_external, social_actions, updater_actions,
+};
 use crate::i18n::{Lang, t};
 use crate::system::updater::{self, UpdatePhase, UpdateState};
 use crate::system::{SystemManager, sound, window_state};
@@ -659,6 +661,61 @@ fn section_title(label: impl Into<SharedString>, pal: Palette) -> AnyElement {
         .into_any_element()
 }
 
+const AI_PRESETS: &[(&str, &str, &str)] = &[
+    ("ollama", "Ollama Local", "Ollama Local"),
+    ("lmstudio", "LM Studio", "LM Studio"),
+    ("openai", "OpenAI", "OpenAI"),
+    ("openrouter", "OpenRouter", "OpenRouter"),
+    ("deepseek", "DeepSeek", "DeepSeek"),
+    ("gemini", "Gemini", "Gemini"),
+    ("custom", "Tự điền", "Custom"),
+];
+
+fn ai_key_placeholder(lang: Lang, has_saved_key: bool) -> &'static str {
+    if has_saved_key {
+        t(
+            lang,
+            "Đã lưu mã hoá trong Keychain — nhập mới để thay đổi",
+            "Encrypted in Keychain — enter a new key to replace",
+        )
+    } else {
+        t(
+            lang,
+            "Để trống nếu dùng Ollama / LM Studio local",
+            "Leave empty for local Ollama / LM Studio",
+        )
+    }
+}
+
+fn resolve_ai_preset_for_url(current_preset: &str, url: &str) -> &'static str {
+    let cur = current_preset.trim();
+    if cur == "custom" {
+        return "custom";
+    }
+    let clean_url = url.trim().trim_end_matches('/');
+    if let Some(expected) = window_state::ai_preset_base_url(cur) {
+        if expected.trim_end_matches('/').eq_ignore_ascii_case(clean_url) {
+            return match cur {
+                "ollama" => "ollama",
+                "lmstudio" => "lmstudio",
+                "openai" => "openai",
+                "openrouter" => "openrouter",
+                "deepseek" => "deepseek",
+                "gemini" => "gemini",
+                _ => "custom",
+            };
+        }
+    }
+    for p in ["ollama", "lmstudio", "openai", "openrouter", "deepseek", "gemini"] {
+        if let Some(expected) = window_state::ai_preset_base_url(p) {
+            if expected.trim_end_matches('/').eq_ignore_ascii_case(clean_url) {
+                return p;
+            }
+        }
+    }
+    "custom"
+}
+
 // ---------------------------------------------------------------------------
 // SettingsModalView (GPUI Entity)
 // ---------------------------------------------------------------------------
@@ -695,6 +752,18 @@ pub struct SettingsModalView {
     account_seen_loading: bool,
     account_seen_saving: bool,
     account_seen_loaded_gen: u64,
+    ai_subview_open: bool,
+    ai_scroll: ScrollHandle,
+    ai_url_input: Entity<InputState>,
+    ai_key_input: Entity<InputState>,
+    ai_model_input: Entity<InputState>,
+    ai_discovered_models: Vec<String>,
+    ai_fetching_models: bool,
+    ai_testing_conn: bool,
+    ai_saving_cfg: bool,
+    ai_status_msg: Option<(String, bool)>,
+    last_ai_has_key: bool,
+    pending_ai_model_sync: Option<String>,
     last_lang: Lang,
     body_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
@@ -704,7 +773,13 @@ impl SettingsModalView {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         sound::prepare(&sound::sounds_dir());
 
-        let lang = store.read(cx).lang();
+        let (lang, has_ai_key) = {
+            let s = store.read(cx);
+            (
+                s.lang(),
+                !s.shell_settings.ai_encrypted_api_key.trim().is_empty(),
+            )
+        };
         let pin_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(lang, "Nhập 4 chữ số (vd 1234)", "Enter 4 digits (e.g. 1234)"))
@@ -725,14 +800,27 @@ impl SettingsModalView {
             ))
         });
         let primary_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#0b7cff"));
+        let ai_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("http://localhost:11434/v1")
+        });
+        let ai_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(ai_key_placeholder(lang, has_ai_key))
+                .masked(true)
+        });
+        let ai_model_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                lang,
+                "vd: qwen2.5:7b, gpt-4o-mini, deepseek-chat",
+                "e.g. qwen2.5:7b, gpt-4o-mini, deepseek-chat",
+            ))
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
             if !store.read(cx).settings_open {
-                if this.playing_file.is_some() {
-                    sound::stop_preview();
-                    this.playing_file = None;
-                }
+                sound::stop_preview();
+                this.playing_file = None;
                 let was_drag = this.picker_drag_sv || this.picker_drag_hue;
                 this.picker_drag_sv = false;
                 this.picker_drag_hue = false;
@@ -747,6 +835,8 @@ impl SettingsModalView {
                 }
                 this.editing_qr_idx = None;
                 this.release_preview_open = false;
+                this.ai_subview_open = false;
+                this.ai_status_msg = None;
                 this.font_dropdown_open = false;
                 this.sidebar_config_open = false;
                 this.primary_hex_open = false;
@@ -789,6 +879,33 @@ impl SettingsModalView {
                 }
             },
         ));
+        subs.push(cx.subscribe_in(
+            &ai_url_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_ai_config(window, cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &ai_key_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_ai_config(window, cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &ai_model_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_ai_config(window, cx);
+                }
+            },
+        ));
 
         Self {
             store,
@@ -822,6 +939,18 @@ impl SettingsModalView {
             account_seen_loading: false,
             account_seen_saving: false,
             account_seen_loaded_gen: 0,
+            ai_subview_open: false,
+            ai_scroll: ScrollHandle::new(),
+            ai_url_input,
+            ai_key_input,
+            ai_model_input,
+            ai_discovered_models: Vec::new(),
+            ai_fetching_models: false,
+            ai_testing_conn: false,
+            ai_saving_cfg: false,
+            ai_status_msg: None,
+            last_ai_has_key: has_ai_key,
+            pending_ai_model_sync: None,
             last_lang: lang,
             body_scroll: ScrollHandle::new(),
             _subs: subs,
@@ -979,6 +1108,11 @@ impl SettingsModalView {
             cx.notify();
             return true;
         }
+        if self.ai_subview_open {
+            self.ai_subview_open = false;
+            cx.notify();
+            return true;
+        }
         false
     }
 
@@ -987,6 +1121,8 @@ impl SettingsModalView {
         self.playing_file = None;
         self.editing_qr_idx = None;
         self.release_preview_open = false;
+        self.ai_subview_open = false;
+        self.ai_status_msg = None;
         self.font_dropdown_open = false;
         self.sidebar_config_open = false;
         self.primary_hex_open = false;
@@ -1032,6 +1168,478 @@ impl SettingsModalView {
         cx.notify();
     }
 
+    fn sync_ai_inputs_from_cfg(
+        &mut self,
+        cfg: &window_state::ShellSettings,
+        lang: Lang,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url_val = cfg.ai_base_url.clone();
+        let model_val = cfg.ai_model.clone();
+        let has_key = !cfg.ai_encrypted_api_key.trim().is_empty();
+        self.last_ai_has_key = has_key;
+        self.ai_url_input.update(cx, |inp, cx| {
+            inp.set_value(url_val, window, cx);
+        });
+        self.ai_key_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.set_placeholder(ai_key_placeholder(lang, has_key), window, cx);
+        });
+        self.ai_model_input.update(cx, |inp, cx| {
+            inp.set_value(model_val, window, cx);
+            inp.set_placeholder(
+                t(
+                    lang,
+                    "vd: qwen2.5:7b, gpt-4o-mini, deepseek-chat",
+                    "e.g. qwen2.5:7b, gpt-4o-mini, deepseek-chat",
+                ),
+                window,
+                cx,
+            );
+        });
+    }
+
+    fn open_ai_subview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (cfg, lang) = {
+            let s = self.store.read(cx);
+            (s.shell_settings.clone(), s.lang())
+        };
+        self.sync_ai_inputs_from_cfg(&cfg, lang, window, cx);
+        self.release_preview_open = false;
+        self.ai_status_msg = None;
+        self.ai_subview_open = true;
+        cx.notify();
+    }
+
+    fn select_ai_preset(
+        &mut self,
+        preset_id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_status_msg = None;
+        self.ai_discovered_models.clear();
+        if let Some(default_url) = window_state::ai_preset_base_url(preset_id) {
+            self.ai_url_input.update(cx, |inp, cx| {
+                inp.set_value(default_url, window, cx);
+            });
+            apply_shell_patch(
+                &self.store,
+                json!({
+                    "ai_preset": preset_id,
+                    "ai_base_url": default_url,
+                }),
+                Some(window),
+                cx,
+            );
+        } else {
+            apply_shell_patch(
+                &self.store,
+                json!({ "ai_preset": preset_id }),
+                Some(window),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn clear_ai_api_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.store.read(cx).lang();
+        self.last_ai_has_key = false;
+        self.ai_key_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.set_placeholder(ai_key_placeholder(lang, false), window, cx);
+        });
+        apply_shell_patch(
+            &self.store,
+            json!({ "ai_encrypted_api_key": "" }),
+            Some(window),
+            cx,
+        );
+        let msg = t(
+            lang,
+            "Đã xoá API Key đã lưu khỏi thiết bị.",
+            "Cleared saved API key from this device.",
+        )
+        .to_string();
+        self.ai_status_msg = Some((msg.clone(), false));
+        self.store.update(cx, |s, cx| {
+            s.show_toast(msg, false, cx);
+        });
+        cx.notify();
+    }
+
+    fn save_ai_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_saving_cfg {
+            return;
+        }
+        let raw_url = self
+            .ai_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let raw_model = self.ai_model_input.read(cx).value().trim().to_string();
+        let raw_key = self.ai_key_input.read(cx).value().trim().to_string();
+        let (cur_preset, lang) = {
+            let s = self.store.read(cx);
+            (s.shell_settings.ai_preset.clone(), s.lang())
+        };
+
+        if !raw_url.is_empty()
+            && !raw_url.starts_with("http://")
+            && !raw_url.starts_with("https://")
+        {
+            let err = t(
+                lang,
+                "Base URL cần bắt đầu bằng http:// hoặc https://",
+                "Base URL must start with http:// or https://",
+            )
+            .to_string();
+            self.ai_status_msg = Some((err.clone(), true));
+            self.store.update(cx, |s, cx| {
+                s.show_toast(err, true, cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        let next_preset = resolve_ai_preset_for_url(&cur_preset, &raw_url);
+        apply_shell_patch(
+            &self.store,
+            json!({
+                "ai_base_url": raw_url,
+                "ai_model": raw_model,
+                "ai_preset": next_preset,
+            }),
+            Some(window),
+            cx,
+        );
+
+        if raw_key.is_empty() {
+            let ok_msg = t(
+                lang,
+                "Đã lưu cấu hình @AI.",
+                "Saved @AI configuration.",
+            )
+            .to_string();
+            self.ai_status_msg = Some((ok_msg.clone(), false));
+            self.store.update(cx, |s, cx| {
+                s.show_toast(ok_msg, false, cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        // Xoá ngay bản rõ khỏi ô nhập trước khi mã hoá nền vào Keychain.
+        self.ai_key_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.ai_saving_cfg = true;
+        cx.notify();
+
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            let enc_res = crate::app::spawn_bg(async move {
+                tokio::task::spawn_blocking(move || crate::api::encrypt_ai_api_key(&raw_key))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update(cx, |view, cx| {
+                view.ai_saving_cfg = false;
+                let lang = store.read(cx).lang();
+                match enc_res {
+                    Ok(ciphertext) => {
+                        apply_shell_patch(
+                            &store,
+                            json!({ "ai_encrypted_api_key": ciphertext }),
+                            None,
+                            cx,
+                        );
+                        let ok_msg = t(
+                            lang,
+                            "Đã lưu cấu hình và mã hoá API Key vào Keychain.",
+                            "Saved configuration and encrypted API key in Keychain.",
+                        )
+                        .to_string();
+                        view.ai_status_msg = Some((ok_msg.clone(), false));
+                        store.update(cx, |s, cx| {
+                            s.show_toast(ok_msg, false, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let err_msg = if lang.is_en() {
+                            format!("Could not encrypt API key in Keychain: {err}")
+                        } else {
+                            format!("Không mã hoá được API Key vào Keychain: {err}")
+                        };
+                        view.ai_status_msg = Some((err_msg.clone(), true));
+                        store.update(cx, |s, cx| {
+                            s.show_toast(err_msg, true, cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn fetch_ai_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_fetching_models {
+            return;
+        }
+        let raw_url = self
+            .ai_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let typed_key = self.ai_key_input.read(cx).value().trim().to_string();
+        let (cur_preset, saved_enc_key, lang) = {
+            let s = self.store.read(cx);
+            (
+                s.shell_settings.ai_preset.clone(),
+                s.shell_settings.ai_encrypted_api_key.clone(),
+                s.lang(),
+            )
+        };
+
+        if raw_url.is_empty()
+            || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://"))
+        {
+            let err = t(
+                lang,
+                "Vui lòng nhập Base URL hợp lệ (http:// hoặc https://) trước khi lấy danh sách Model.",
+                "Please enter a valid Base URL (http:// or https://) before fetching models.",
+            )
+            .to_string();
+            self.ai_status_msg = Some((err, true));
+            cx.notify();
+            return;
+        }
+
+        let next_preset = resolve_ai_preset_for_url(&cur_preset, &raw_url);
+        apply_shell_patch(
+            &self.store,
+            json!({
+                "ai_base_url": raw_url,
+                "ai_preset": next_preset,
+            }),
+            Some(window),
+            cx,
+        );
+
+        self.ai_fetching_models = true;
+        self.ai_status_msg = None;
+        cx.notify();
+
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            let res: Result<Vec<String>, String> = crate::app::spawn_bg(async move {
+                let api_key = if !typed_key.is_empty() {
+                    typed_key
+                } else if !saved_enc_key.trim().is_empty() {
+                    tokio::task::spawn_blocking(move || {
+                        crate::api::decrypt_ai_api_key(&saved_enc_key)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??
+                } else {
+                    String::new()
+                };
+                ai_agent::fetch_available_models(&raw_url, &api_key).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update(cx, |view, cx| {
+                view.ai_fetching_models = false;
+                let lang = store.read(cx).lang();
+                match res {
+                    Ok(models) => {
+                        let count = models.len();
+                        view.ai_discovered_models = models;
+                        let msg = if count == 0 {
+                            t(
+                                lang,
+                                "Endpoint không trả về danh sách model tự động — bạn vẫn có thể tự nhập tên Model.",
+                                "Endpoint returned an empty model list — you can still enter a Model ID manually.",
+                            )
+                            .to_string()
+                        } else if lang.is_en() {
+                            format!("Found {count} model(s) — click a chip below to select.")
+                        } else {
+                            format!("Tìm thấy {count} model — bấm chọn nhanh ở bên dưới.")
+                        };
+                        view.ai_status_msg = Some((msg, false));
+                    }
+                    Err(err) => {
+                        view.ai_status_msg = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn test_ai_connection_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_testing_conn {
+            return;
+        }
+        let raw_url = self
+            .ai_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let raw_model = self.ai_model_input.read(cx).value().trim().to_string();
+        let typed_key = self.ai_key_input.read(cx).value().trim().to_string();
+        let (cur_preset, saved_enc_key, lang) = {
+            let s = self.store.read(cx);
+            (
+                s.shell_settings.ai_preset.clone(),
+                s.shell_settings.ai_encrypted_api_key.clone(),
+                s.lang(),
+            )
+        };
+
+        if raw_url.is_empty()
+            || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://"))
+        {
+            let err = t(
+                lang,
+                "Vui lòng nhập Base URL hợp lệ (http:// hoặc https://) trước khi kiểm tra kết nối.",
+                "Please enter a valid Base URL (http:// or https://) before testing connection.",
+            )
+            .to_string();
+            self.ai_status_msg = Some((err, true));
+            cx.notify();
+            return;
+        }
+
+        // Tự động lưu Base URL, Model và Preset để người dùng không quên bấm Lưu trước khi đóng.
+        let next_preset = resolve_ai_preset_for_url(&cur_preset, &raw_url);
+        apply_shell_patch(
+            &self.store,
+            json!({
+                "ai_base_url": raw_url,
+                "ai_model": raw_model,
+                "ai_preset": next_preset,
+            }),
+            Some(window),
+            cx,
+        );
+
+        if !typed_key.is_empty() {
+            self.ai_key_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
+
+        self.ai_testing_conn = true;
+        self.ai_status_msg = None;
+        cx.notify();
+
+        let store = self.store.clone();
+        let raw_model_was_empty = raw_model.is_empty();
+        cx.spawn(async move |this, cx| {
+            let outcome: (
+                Option<Result<String, String>>,
+                Result<(String, Vec<String>), String>,
+            ) = crate::app::spawn_bg(async move {
+                if !typed_key.is_empty() {
+                    let key_for_enc = typed_key.clone();
+                    let enc_res = tokio::task::spawn_blocking(move || {
+                        crate::api::encrypt_ai_api_key(&key_for_enc)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    let test_res =
+                        ai_agent::test_ai_connection(&raw_url, &typed_key, &raw_model, lang).await;
+                    (Some(enc_res), test_res)
+                } else if !saved_enc_key.trim().is_empty() {
+                    match tokio::task::spawn_blocking(move || {
+                        crate::api::decrypt_ai_api_key(&saved_enc_key)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                    {
+                        Ok(dec_key) => {
+                            let test_res =
+                                ai_agent::test_ai_connection(&raw_url, &dec_key, &raw_model, lang)
+                                    .await;
+                            (None, test_res)
+                        }
+                        Err(e) => (None, Err(e)),
+                    }
+                } else {
+                    let test_res =
+                        ai_agent::test_ai_connection(&raw_url, "", &raw_model, lang).await;
+                    (None, test_res)
+                }
+            })
+            .await
+            .unwrap_or_else(|e| (None, Err(e.to_string())));
+
+            let _ = this.update(cx, |view, cx| {
+                view.ai_testing_conn = false;
+                let (enc_opt, test_res) = outcome;
+                if let Some(Ok(ciphertext)) = enc_opt {
+                    apply_shell_patch(
+                        &store,
+                        json!({ "ai_encrypted_api_key": ciphertext }),
+                        None,
+                        cx,
+                    );
+                } else if let Some(Err(enc_err)) = enc_opt {
+                    let lang = store.read(cx).lang();
+                    let msg = if lang.is_en() {
+                        format!("Could not encrypt API key in Keychain: {enc_err}")
+                    } else {
+                        format!("Không mã hoá được API Key vào Keychain: {enc_err}")
+                    };
+                    view.ai_status_msg = Some((msg, true));
+                    cx.notify();
+                    return;
+                }
+
+                match test_res {
+                    Ok((summary, models)) => {
+                        if !models.is_empty() {
+                            if raw_model_was_empty {
+                                if let Some(first) = models.first() {
+                                    apply_shell_patch(
+                                        &store,
+                                        json!({ "ai_model": first }),
+                                        None,
+                                        cx,
+                                    );
+                                    view.pending_ai_model_sync = Some(first.clone());
+                                }
+                            }
+                            view.ai_discovered_models = models;
+                        }
+                        view.ai_status_msg = Some((summary, false));
+                    }
+                    Err(err) => {
+                        view.ai_status_msg = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn toggle_sound_preview(&mut self, key: String, path: PathBuf, cx: &mut Context<Self>) {
         if self.playing_file.as_deref() == Some(key.as_str()) {
             sound::stop_preview();
@@ -1049,6 +1657,7 @@ impl SettingsModalView {
             cx.background_executor().timer(Duration::from_secs(4)).await;
             let _ = this.update(cx, |view, cx| {
                 if view.playing_seq == seq {
+                    sound::stop_preview();
                     view.playing_file = None;
                     cx.notify();
                 }
@@ -3925,7 +4534,7 @@ impl SettingsModalView {
             0,
             sound::SoundItem {
                 file: String::new(),
-                name: t(lang, "Mặc định (Marimba)", "Default (Marimba)").into(),
+                name: t(lang, "Mặc định (Zalo)", "Default (Zalo)").into(),
             },
         );
         let mut notis: Vec<sound::SoundItem> = sound::list_by_prefix(&entries, "noti-")
@@ -3965,7 +4574,7 @@ impl SettingsModalView {
         for (idx, item) in list.into_iter().enumerate() {
             let is_selected = current_file == item.file;
             let preview_file = if item.file.is_empty() {
-                "ringtone-marimba.mp3".to_string()
+                sound::DEFAULT_RINGTONE_FILE.to_string()
             } else {
                 item.file.clone()
             };
@@ -5287,6 +5896,141 @@ impl SettingsModalView {
                     )),
             );
 
+        let on_open_ai_card = cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.open_ai_subview(window, cx);
+        });
+        let on_open_ai_btn = cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.open_ai_subview(window, cx);
+        });
+        let model_trimmed = cfg.ai_model.trim();
+        let url_trimmed = cfg.ai_base_url.trim();
+        let (ai_badge_lbl, ai_badge_bg, ai_badge_fg) = if !cfg.ai_enabled {
+            (
+                t(lang, "Đang tắt", "Off").to_string(),
+                pal.surface3,
+                pal.muted,
+            )
+        } else if model_trimmed.is_empty() || url_trimmed.is_empty() {
+            (
+                t(lang, "Chưa chọn model", "No model selected").to_string(),
+                hexa(0xf59e0b, if pal.is_dark { 0.18 } else { 0.13 }),
+                pal.amber,
+            )
+        } else {
+            let short_m: String = if model_trimmed.chars().count() > 26 {
+                format!("{}…", model_trimmed.chars().take(25).collect::<String>())
+            } else {
+                model_trimmed.to_string()
+            };
+            let lbl = if lang.is_en() {
+                format!("Active · {short_m}")
+            } else {
+                format!("Đang bật · {short_m}")
+            };
+            (
+                lbl,
+                hexa(0x22c55e, if pal.is_dark { 0.18 } else { 0.13 }),
+                pal.green,
+            )
+        };
+
+        let ai_entry_card = div()
+            .id("set-sys-ai-card")
+            .w_full()
+            .p(px(13.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(if cfg.ai_enabled {
+                hexa(pal.accent_rgb, if pal.is_dark { 0.34 } else { 0.28 })
+            } else {
+                pal.border
+            })
+            .flex()
+            .items_center()
+            .gap(px(11.0))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(pal.border_strong))
+            .on_click(on_open_ai_card)
+            .child(
+                div()
+                    .size(px(36.0))
+                    .rounded(px(10.0))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon(IconKind::Sparkles, 17.5, pal.accent_fg)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Trợ lý riêng tư @AI", "Private @AI Assistant")),
+                            )
+                            .child(pill_badge(ai_badge_lbl, ai_badge_bg, ai_badge_fg)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.muted)
+                            .whitespace_normal()
+                            .child(t(
+                                lang,
+                                "Tra cứu tin nhắn dài, đọc tài liệu PDF/Word/Excel/ảnh và tìm Web ngay khi gõ @AI (chỉ mình bạn thấy)",
+                                "Search long chat history, read PDF/Word/Excel/images, and search the Web with @AI (visible only to you)",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("set-sys-open-ai-btn")
+                    .px(px(11.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(hexa(pal.accent_rgb, 0.34))
+                    .text_color(pal.accent_fg)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(hexa(
+                            pal.accent_rgb,
+                            if pal.is_dark { 0.25 } else { 0.16 },
+                        ))
+                    })
+                    .active(move |s| s.opacity(0.85))
+                    .on_click(on_open_ai_btn)
+                    .child(t(lang, "Cấu hình @AI", "Configure @AI"))
+                    .child(icon(IconKind::ChevronRight, 13.0, pal.accent_fg)),
+            );
+
         div()
             .w_full()
             .min_h(px(456.0))
@@ -5294,6 +6038,7 @@ impl SettingsModalView {
             .flex_col()
             .gap(px(10.0))
             .child(version_card)
+            .child(ai_entry_card)
             .child(
                 div()
                     .mt(px(2.0))
@@ -5819,15 +6564,901 @@ impl SettingsModalView {
             card,
         )
     }
+
+    fn render_ai_subview(
+        &self,
+        lang: Lang,
+        cfg: &window_state::ShellSettings,
+        modal_h: f32,
+        pal: Palette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on_back = cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.ai_subview_open = false;
+            cx.notify();
+        });
+        let on_close_modal = cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.close(cx);
+        });
+
+        let header = div()
+            .w_full()
+            .flex_shrink_0()
+            .pl(px(12.0))
+            .pr(px(12.0))
+            .py(px(11.0))
+            .border_b_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id("ai-subview-back-btn")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .active(move |s| s.opacity(0.85))
+                            .on_click(on_back)
+                            .child(t(lang, "← Quay lại", "← Back")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .min_w_0()
+                            .child(icon(IconKind::Sparkles, 15.5, pal.accent_fg))
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(t(lang, "Trợ lý riêng tư @AI", "Private @AI Assistant")),
+                            )
+                            .child(pill_badge(
+                                t(lang, "Chỉ mình bạn thấy", "Only visible to you"),
+                                pal.accent_soft,
+                                pal.accent_fg,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("ai-subview-close-btn")
+                    .size(px(28.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(on_close_modal)
+                    .child(icon(IconKind::Close, 16.0, pal.muted)),
+            );
+
+        // 1. Master switch card
+        let st_master = self.store.clone();
+        let master_card = div()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(grouped_toggle_row(
+                "set-ai-master-enabled",
+                IconKind::Sparkles,
+                t(
+                    lang,
+                    "Bật trợ lý @AI trong ô soạn tin",
+                    "Enable @AI assistant in message composer",
+                ),
+                t(
+                    lang,
+                    "Bắt đầu tin nhắn bằng @AI để tra cứu chat, đọc tệp/ảnh đính kèm hoặc tìm Web — tuyệt đối không gửi lên Zalo",
+                    "Start a message with @AI to search chats, read attachments, or query the Web — never sent to Zalo",
+                ),
+                cfg.ai_enabled,
+                false,
+                false,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(&st_master, json!({ "ai_enabled": v }), Some(window), cx);
+                },
+            ));
+
+        // 2. Preset selector pills + Connection fields card
+        let mut preset_pills = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        let cur_preset = cfg.ai_preset.trim();
+        for &(preset_id, vi_lbl, en_lbl) in AI_PRESETS {
+            let is_active = cur_preset == preset_id;
+            let on_pick = cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.select_ai_preset(preset_id, window, cx);
+            });
+            preset_pills = preset_pills.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "set-ai-preset-{preset_id}"
+                    ))))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(if is_active {
+                        pal.accent_soft
+                    } else {
+                        pal.surface2
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        hexa(pal.accent_rgb, 0.45)
+                    } else {
+                        pal.border
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_active { pal.accent_fg } else { pal.text2 })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.bg(pal.surface3).text_color(pal.text)
+                        }
+                    })
+                    .on_click(on_pick)
+                    .child(t(lang, vi_lbl, en_lbl)),
+            );
+        }
+
+        let has_saved_key = !cfg.ai_encrypted_api_key.trim().is_empty();
+        let on_clear_key = cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.clear_ai_api_key(window, cx);
+        });
+        let on_fetch_models = cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.fetch_ai_models(window, cx);
+        });
+        let on_save_cfg = cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.save_ai_config(window, cx);
+        });
+        let on_test_conn = cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.test_ai_connection_now(window, cx);
+        });
+
+        let cur_typed_model = self.ai_model_input.read(cx).value().trim().to_string();
+        let active_model_ref = if !cur_typed_model.is_empty() {
+            cur_typed_model
+        } else {
+            cfg.ai_model.trim().to_string()
+        };
+
+        let mut conn_card = div()
+            .w_full()
+            .p(px(13.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(11.0))
+            // Preset chips
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text2)
+                            .child(t(
+                                lang,
+                                "Nhà cung cấp (1 chạm điền sẵn Endpoint)",
+                                "Provider preset (1-click Endpoint)",
+                            )),
+                    )
+                    .child(preset_pills),
+            )
+            // Base URL
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child("Base URL"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.muted)
+                                    .child("OpenAI-compatible (/v1)"),
+                            ),
+                    )
+                    .child(Input::new(&self.ai_url_input).small().w_full()),
+            )
+            // API Key
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .child("API Key"),
+                                    )
+                                    .when(has_saved_key, |el| {
+                                        el.child(pill_badge(
+                                            t(lang, "Đã mã hoá Keychain", "Encrypted in Keychain"),
+                                            hexa(0x22c55e, if pal.is_dark { 0.16 } else { 0.12 }),
+                                            pal.green,
+                                        ))
+                                    }),
+                            )
+                            .when(has_saved_key, |el| {
+                                el.child(
+                                    div()
+                                        .id("set-ai-clear-key")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.5))
+                                        .bg(hexa(0xf05d67, if pal.is_dark { 0.14 } else { 0.09 }))
+                                        .border_1()
+                                        .border_color(hexa(0xf05d67, 0.30))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.danger)
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(hexa(
+                                                0xf05d67,
+                                                if pal.is_dark { 0.22 } else { 0.15 },
+                                            ))
+                                        })
+                                        .on_click(on_clear_key)
+                                        .child(icon(IconKind::Trash, 11.5, pal.danger))
+                                        .child(t(lang, "Xoá Key", "Clear Key")),
+                                )
+                            }),
+                    )
+                    .child(Input::new(&self.ai_key_input).small().w_full()),
+            )
+            // Model + Fetch Models button
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .child("Model"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.ai_model_input).small().w_full()),
+                            )
+                            .child(
+                                div()
+                                    .id("set-ai-fetch-models")
+                                    .px(px(10.5))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.surface2)
+                                    .border_1()
+                                    .border_color(pal.border_strong)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.5))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .when(self.ai_fetching_models, |d| d.opacity(0.6))
+                                    .when(!self.ai_fetching_models, |d| {
+                                        d.cursor_pointer()
+                                            .hover(move |s| s.bg(pal.surface3))
+                                            .active(move |s| s.opacity(0.85))
+                                            .on_click(on_fetch_models)
+                                    })
+                                    .child(icon(IconKind::Refresh, 12.5, pal.accent_fg))
+                                    .child(if self.ai_fetching_models {
+                                        t(lang, "Đang tải…", "Fetching…")
+                                    } else {
+                                        t(lang, "Lấy danh sách Model", "Fetch Models")
+                                    }),
+                            ),
+                    ),
+            );
+
+        if !self.ai_discovered_models.is_empty() {
+            let mut chips = div()
+                .id("set-ai-discovered-chips")
+                .w_full()
+                .max_h(px(124.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0));
+
+            for (idx, model_name) in self.ai_discovered_models.iter().enumerate() {
+                let is_picked = active_model_ref == model_name.as_str();
+                let m_pick = model_name.clone();
+                let on_pick_model = cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    let chosen = m_pick.clone();
+                    this.ai_model_input.update(cx, |inp, cx| {
+                        inp.set_value(chosen.clone(), window, cx);
+                    });
+                    apply_shell_patch(
+                        &this.store,
+                        json!({ "ai_model": chosen }),
+                        Some(window),
+                        cx,
+                    );
+                    cx.notify();
+                });
+
+                chips = chips.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "set-ai-mchip-{idx}"
+                        ))))
+                        .px(px(8.5))
+                        .py(px(3.5))
+                        .rounded(px(7.0))
+                        .bg(if is_picked {
+                            pal.accent_soft
+                        } else {
+                            pal.surface
+                        })
+                        .border_1()
+                        .border_color(if is_picked {
+                            hexa(pal.accent_rgb, 0.45)
+                        } else {
+                            pal.border
+                        })
+                        .text_size(px(11.0))
+                        .font_weight(if is_picked {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_picked { pal.accent_fg } else { pal.text2 })
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            if is_picked {
+                                s
+                            } else {
+                                s.bg(pal.accent_soft).text_color(pal.accent_fg)
+                            }
+                        })
+                        .on_click(on_pick_model)
+                        .child(model_name.clone()),
+                );
+            }
+
+            let count_lbl = if lang.is_en() {
+                format!(
+                    "Discovered models ({}) — click to select:",
+                    self.ai_discovered_models.len()
+                )
+            } else {
+                format!(
+                    "Model khả dụng ({}) — bấm để chọn nhanh:",
+                    self.ai_discovered_models.len()
+                )
+            };
+
+            conn_card = conn_card.child(
+                div()
+                    .w_full()
+                    .p(px(9.0))
+                    .rounded(px(9.0))
+                    .bg(if pal.is_dark {
+                        hexa(0x080c14, 0.45)
+                    } else {
+                        pal.surface2
+                    })
+                    .border_1()
+                    .border_color(pal.line_soft)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.muted)
+                            .child(count_lbl),
+                    )
+                    .child(chips),
+            );
+        }
+
+        // Action row: Save + Test Connection
+        conn_card = conn_card.child(
+            div()
+                .w_full()
+                .pt(px(3.0))
+                .border_t_1()
+                .border_color(pal.line_soft)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("set-ai-save-btn")
+                        .px(px(13.5))
+                        .py(px(7.0))
+                        .rounded(px(9.0))
+                        .bg(pal.accent)
+                        .text_color(pal.accent_ink)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .when(self.ai_saving_cfg, |d| d.opacity(0.6))
+                        .when(!self.ai_saving_cfg, |d| {
+                            d.cursor_pointer()
+                                .hover(move |s| s.bg(pal.accent2))
+                                .active(move |s| s.opacity(0.86))
+                                .on_click(on_save_cfg)
+                        })
+                        .child(icon(IconKind::Check, 13.5, pal.accent_ink))
+                        .child(if self.ai_saving_cfg {
+                            t(lang, "Đang lưu…", "Saving…")
+                        } else {
+                            t(lang, "Lưu cấu hình", "Save Configuration")
+                        }),
+                )
+                .child(
+                    div()
+                        .id("set-ai-test-btn")
+                        .px(px(12.5))
+                        .py(px(7.0))
+                        .rounded(px(9.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .text_color(pal.text)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .when(self.ai_testing_conn, |d| d.opacity(0.65))
+                        .when(!self.ai_testing_conn, |d| {
+                            d.cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .active(move |s| s.opacity(0.86))
+                                .on_click(on_test_conn)
+                        })
+                        .child(icon(
+                            if self.ai_testing_conn {
+                                IconKind::RotateCw
+                            } else {
+                                IconKind::Sparkles
+                            },
+                            13.5,
+                            pal.accent_fg,
+                        ))
+                        .child(if self.ai_testing_conn {
+                            t(lang, "Đang kiểm tra…", "Testing…")
+                        } else {
+                            t(lang, "Kiểm tra kết nối", "Test Connection")
+                        }),
+                ),
+        );
+
+        if self.ai_testing_conn {
+            conn_card = conn_card.child(
+                div()
+                    .w_full()
+                    .px(px(11.0))
+                    .py(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(hexa(pal.accent_rgb, 0.30))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent_fg)
+                    .child(icon(IconKind::RotateCw, 13.0, pal.accent_fg))
+                    .child(t(
+                        lang,
+                        "Đang kiểm tra phản hồi từ endpoint và model…",
+                        "Checking response from endpoint and model…",
+                    )),
+            );
+        } else if let Some((msg, is_err)) = &self.ai_status_msg {
+            let (bg, border, fg, ico) = if *is_err {
+                (
+                    hexa(0xf05d67, if pal.is_dark { 0.14 } else { 0.09 }),
+                    hexa(0xf05d67, 0.34),
+                    pal.danger,
+                    IconKind::Info,
+                )
+            } else {
+                (
+                    hexa(0x22c55e, if pal.is_dark { 0.14 } else { 0.09 }),
+                    hexa(0x22c55e, 0.34),
+                    pal.green,
+                    IconKind::Check,
+                )
+            };
+            conn_card = conn_card.child(
+                div()
+                    .w_full()
+                    .px(px(11.0))
+                    .py(px(8.5))
+                    .rounded(px(9.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .mt(px(1.5))
+                            .flex_shrink_0()
+                            .child(icon(ico, 13.5, fg)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .whitespace_normal()
+                            .child(msg.clone()),
+                    ),
+            );
+        }
+
+        // 3. Permissions & Data Privacy card
+        let st_web = self.store.clone();
+        let st_cross = self.store.clone();
+        let permissions_card = div()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(grouped_toggle_row(
+                "set-ai-allow-web",
+                IconKind::Search,
+                t(
+                    lang,
+                    "Cho phép @AI tìm kiếm thông tin trên Web",
+                    "Allow @AI to search the Web",
+                ),
+                t(
+                    lang,
+                    "Tra cứu thông tin mới, tỷ giá hoặc tài liệu bên ngoài khi câu hỏi yêu cầu",
+                    "Look up current information, rates, or public web pages when requested",
+                ),
+                cfg.ai_allow_web_search,
+                false,
+                false,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(
+                        &st_web,
+                        json!({ "ai_allow_web_search": v }),
+                        Some(window),
+                        cx,
+                    );
+                },
+            ))
+            .child(grouped_toggle_row(
+                "set-ai-allow-cross-chat",
+                IconKind::Shield,
+                t(
+                    lang,
+                    "Cho phép tìm chéo sang các hội thoại khác",
+                    "Allow searching across other conversations",
+                ),
+                t(
+                    lang,
+                    "Các hội thoại ẩn và hội thoại đặt mã PIN luôn bị chặn cứng",
+                    "Hidden conversations and PIN-protected chats are always strictly blocked",
+                ),
+                cfg.ai_allow_cross_chat,
+                false,
+                true,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(
+                        &st_cross,
+                        json!({ "ai_allow_cross_chat": v }),
+                        Some(window),
+                        cx,
+                    );
+                },
+            ));
+
+        // 4. Local AI History Maintenance row
+        let st_clear_hist = self.store.clone();
+        let maintenance_card = div()
+            .w_full()
+            .px(px(13.0))
+            .py(px(11.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .child(t(
+                                lang,
+                                "Lịch sử hỏi đáp @AI lưu cục bộ",
+                                "Local @AI history",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.muted)
+                            .whitespace_normal()
+                            .child(t(
+                                lang,
+                                "Xoá toàn bộ thẻ trả lời @AI trên thiết bị này (không ảnh hưởng tin nhắn Zalo)",
+                                "Delete all local @AI response cards on this device (Zalo messages are unaffected)",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("set-ai-clear-history-btn")
+                    .px(px(11.0))
+                    .py(px(7.0))
+                    .rounded(px(8.5))
+                    .bg(hexa(0xf05d67, if pal.is_dark { 0.14 } else { 0.09 }))
+                    .border_1()
+                    .border_color(hexa(0xf05d67, 0.32))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.5))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.danger)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(hexa(0xf05d67, if pal.is_dark { 0.22 } else { 0.15 }))
+                    })
+                    .active(move |s| s.opacity(0.85))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        ai_agent::clear_all_ai_turns_now(st_clear_hist.clone(), false, cx);
+                        st_clear_hist.update(cx, |s, cx| {
+                            let msg = t(
+                                s.lang(),
+                                "Đã xoá toàn bộ lịch sử @AI trên máy",
+                                "Cleared all local @AI history on this device",
+                            );
+                            s.show_toast(msg, false, cx);
+                        });
+                    })
+                    .child(icon(IconKind::Trash, 13.0, pal.danger))
+                    .child(t(
+                        lang,
+                        "Xoá toàn bộ lịch sử @AI trên máy",
+                        "Clear all local @AI history",
+                    )),
+            );
+
+        let content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(master_card)
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .child(section_title(
+                        t(lang, "Kết nối & Mô hình", "Connection & Model"),
+                        pal,
+                    )),
+            )
+            .child(conn_card)
+            .child(
+                div().mt(px(2.0)).child(section_title(
+                    t(
+                        lang,
+                        "Quyền truy cập & Bảo mật dữ liệu",
+                        "Permissions & Data Privacy",
+                    ),
+                    pal,
+                )),
+            )
+            .child(permissions_card)
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .child(section_title(t(lang, "Bảo trì dữ liệu", "Data Maintenance"), pal)),
+            )
+            .child(maintenance_card);
+
+        let card = div()
+            .relative()
+            .w(px(580.0))
+            .h(px(modal_h))
+            .max_h(px(780.0))
+            .rounded(px(16.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("ai-subview-body-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.ai_scroll)
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .child(content),
+                    )
+                    .child(vertical_scrollbar(
+                        "ai-subview-scrollbar",
+                        &self.ai_scroll,
+                        pal,
+                    )),
+            );
+
+        let view_close = cx.entity();
+        modal_backdrop(
+            "ai-settings-subview-backdrop",
+            pal,
+            move |_, cx| {
+                view_close.update(cx, |this, cx| {
+                    this.ai_subview_open = false;
+                    cx.notify();
+                });
+            },
+            card,
+        )
+    }
 }
 
 impl Render for SettingsModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_open, target_tab, lang, cfg, hidden_pin_count, update_state) = {
+        let (is_open, target_tab, open_ai_req, lang, cfg, hidden_pin_count, update_state) = {
             let s = self.store.read(cx);
             (
                 s.settings_open,
                 s.settings_target_tab,
+                s.open_ai_settings_subview,
                 s.lang(),
                 s.shell_settings.clone(),
                 s.hidden_pin_count(),
@@ -5850,8 +7481,20 @@ impl Render for SettingsModalView {
                 self.load_account_display_seen(false, cx);
             }
         }
+        if open_ai_req {
+            self.store.update(cx, |s, _| {
+                s.open_ai_settings_subview = false;
+            });
+            self.tab = SettingsTab::System;
+            self.release_preview_open = false;
+            self.sync_ai_inputs_from_cfg(&cfg, lang, window, cx);
+            self.ai_status_msg = None;
+            self.ai_subview_open = true;
+        }
+        let has_ai_key = !cfg.ai_encrypted_api_key.trim().is_empty();
         if self.last_lang != lang {
             self.last_lang = lang;
+            self.last_ai_has_key = has_ai_key;
             self.pin_input.update(cx, |inp, cx| {
                 inp.set_placeholder(
                     t(lang, "Nhập 4 chữ số (vd 1234)", "Enter 4 digits (e.g. 1234)"),
@@ -5880,6 +7523,30 @@ impl Render for SettingsModalView {
                     window,
                     cx,
                 );
+            });
+            self.ai_key_input.update(cx, |inp, cx| {
+                inp.set_placeholder(ai_key_placeholder(lang, has_ai_key), window, cx);
+            });
+            self.ai_model_input.update(cx, |inp, cx| {
+                inp.set_placeholder(
+                    t(
+                        lang,
+                        "vd: qwen2.5:7b, gpt-4o-mini, deepseek-chat",
+                        "e.g. qwen2.5:7b, gpt-4o-mini, deepseek-chat",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+        } else if self.last_ai_has_key != has_ai_key {
+            self.last_ai_has_key = has_ai_key;
+            self.ai_key_input.update(cx, |inp, cx| {
+                inp.set_placeholder(ai_key_placeholder(lang, has_ai_key), window, cx);
+            });
+        }
+        if let Some(synced_model) = self.pending_ai_model_sync.take() {
+            self.ai_model_input.update(cx, |inp, cx| {
+                inp.set_value(synced_model, window, cx);
             });
         }
 
@@ -6061,6 +7728,10 @@ impl Render for SettingsModalView {
 
         let vp_h = f32::from(window.viewport_size().height);
         let modal_h = (vp_h - 68.0).clamp(560.0, 760.0);
+
+        if self.ai_subview_open {
+            return self.render_ai_subview(lang, &cfg, modal_h, pal, window, cx);
+        }
 
         if self.release_preview_open {
             return self.render_release_notes_preview(lang, &update_state, modal_h, pal, cx);

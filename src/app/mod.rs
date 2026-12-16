@@ -1,6 +1,8 @@
 //! Lớp ứng dụng (`src/app/`) — quản lý trạng thái GPUI, Tokio runtime,
 //! điều phối sự kiện realtime và toàn bộ luồng nghiệp vụ bất đồng bộ.
 
+pub mod ai_agent;
+pub mod ai_tools;
 pub mod app_lock;
 pub mod bank_qr;
 pub mod call_actions;
@@ -18,7 +20,9 @@ pub mod wallpaper;
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::AtomicI64;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
 pub use store::AppStore;
@@ -220,6 +224,7 @@ fn copy_text_via_clip_tool(text: &str) -> bool {
 /// Ghi hình ảnh (`image/png` + RGBA) vào clipboard hệ thống để dán sang ứng dụng khác.
 /// Trên Linux ưu tiên `wl-copy --type image/png` (Wayland) / `xclip -t image/png` (X11) vì giữ
 /// quyền sở hữu clipboard ngay cả sau khi trả về; fallback `arboard` giữ kết nối sống trong process.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub fn copy_image_to_clipboard(
     png_bytes: &[u8],
     width: usize,

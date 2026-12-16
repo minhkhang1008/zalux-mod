@@ -352,6 +352,13 @@ pub fn purge_allocator_memory() {
         }
         mi_collect(true);
     }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         extern "C" {
@@ -406,6 +413,14 @@ pub fn trim_for_tray() {
 }
 
 pub fn clear_cache() {
+    clear_pools(false);
+}
+
+pub fn purge_for_background() {
+    clear_pools(true);
+}
+
+fn clear_pools(include_emojis: bool) {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
@@ -419,7 +434,9 @@ pub fn clear_cache() {
         if let Some((_, sf)) = g.hover_gif.take() {
             dropped.extend(sf.frames.iter().cloned());
         }
-        // Giữ lại `g.emojis` vì bộ emoji Zalo dùng chung mọi tài khoản.
+        if include_emojis {
+            g.emojis.clear(&mut dropped);
+        }
         g.inflight.clear();
         g.failed.clear();
     }
@@ -927,7 +944,7 @@ fn request_image_inner(
         };
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
-            let ws = g.inflight.remove(&key_bg).unwrap_or_default();
+            let Some(ws) = g.inflight.remove(&key_bg) else { return };
             if pool == Pool::LightboxHd && LIGHTBOX_GEN.load(Ordering::SeqCst) != lb_gen {
                 // Lightbox đã đóng trong khi đang giải mã: thả ngay `decoded` thay vì chèn ngược 12–48 MB vào cache.
                 Vec::new()
@@ -1003,7 +1020,7 @@ pub fn request_emoji_cell(
         .flatten();
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
-            let ws = g.inflight.remove(&key_bg).unwrap_or_default();
+            let Some(ws) = g.inflight.remove(&key_bg) else { return };
             if let Some(img) = decoded {
                 g.failed.remove(&key_bg);
                 g.emojis
@@ -1144,7 +1161,7 @@ pub fn request_gif_hover_frames(
         };
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
-            let ws = g.inflight.remove(&key_bg).unwrap_or_default();
+            let Some(ws) = g.inflight.remove(&key_bg) else { return };
             if let Some(sf) = decoded {
                 g.failed.remove(&key_bg);
                 if let Some((_, old_sf)) = g.hover_gif.replace((key_bg.clone(), sf)) {
@@ -1319,7 +1336,7 @@ pub fn request_sticker_frames(
         }
         let mut dropped = Vec::new();
         let (waiters, retry_needed) = if let Ok(mut g) = cache().lock() {
-            let ws = g.inflight.remove(&key_bg).unwrap_or_default();
+            let Some(ws) = g.inflight.remove(&key_bg) else { return };
             if let Some(sf) = decoded {
                 g.failed.remove(&key_bg);
                 g.insert_sticker(key_bg.clone(), sf, next_tick(), &mut dropped);
@@ -1406,7 +1423,7 @@ pub fn request_sticker(
         }
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
-            let ws = g.inflight.remove(&key_bg).unwrap_or_default();
+            let Some(ws) = g.inflight.remove(&key_bg) else { return };
             if let Some(img) = decoded {
                 g.failed.remove(&key_bg);
                 g.media
@@ -1492,6 +1509,28 @@ mod tests {
         assert!(matches!(pool_for(160, false), Pool::Avatar));
         assert!(matches!(pool_for(0, false), Pool::LightboxHd));
         assert!(matches!(pool_for(480, false), Pool::Media));
+    }
+
+    #[test]
+    fn background_purge_releases_emoji_and_pending_requests() {
+        let before = LIGHTBOX_GEN.load(Ordering::SeqCst);
+        {
+            let mut g = cache().lock().unwrap();
+            let img = render_image_from_rgba(1, 1, vec![255; 4]).unwrap();
+            g.emojis.insert("test".into(), img, next_tick(), &mut Vec::new());
+            g.inflight.insert("test".into(), Vec::new());
+            record_failed(&mut g.failed, "test".into());
+        }
+        purge_for_background();
+        assert!(LIGHTBOX_GEN.load(Ordering::SeqCst) > before);
+        let g = cache().lock().unwrap();
+        for pool in [&g.avatars, &g.media, &g.lightbox_hd, &g.emojis] {
+            assert!(pool.entries.is_empty());
+            assert_eq!(pool.cur_bytes, 0);
+        }
+        assert!(g.stickers.is_empty() && g.hover_gif.is_none());
+        assert_eq!(g.stickers_bytes, 0);
+        assert!(g.inflight.is_empty() && g.failed.is_empty());
     }
 
     #[test]

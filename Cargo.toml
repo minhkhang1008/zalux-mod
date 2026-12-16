@@ -18,6 +18,7 @@ authors = ["Zalux Contributors"]
 repository = "https://github.com/todo-laterx/zalux-r"
 
 [dependencies]
+quick-xml = "0.41"
 mimalloc = { version = "0.1", default-features = false }
 gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui-component = { version = "0.13.0", default-features = false, features = ["gpui-pre"] }
@@ -54,11 +55,12 @@ ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSError"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSError", "NSBundle", "NSDictionary", "NSArray", "NSSet", "NSObject", "NSData", "NSGeometry"] }
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext", "block2"] }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders"] }
 rfd = "0.17"
-notify-rust = "4.19.0"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSRunningApplication", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSResponder", "NSView", "NSMenu", "NSMenuItem", "NSImage", "objc2-core-foundation"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationCategory", "UNNotificationAction", "UNNotificationTrigger", "block2", "bitflags"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = ["Security_Credentials_UI", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse"] }

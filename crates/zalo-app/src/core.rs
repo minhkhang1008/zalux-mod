@@ -274,6 +274,11 @@ impl AppCore {
         self.db.sync_pinned_flags(pinned_ids);
     }
 
+    /// Đồng bộ cờ `hidden` trong DB với danh sách hội thoại ẩn chính thức từ server.
+    pub fn sync_hidden_flags(&self, hidden_ids: &[String]) {
+        self.db.sync_hidden_flags(hidden_ids);
+    }
+
     /// Xoá toàn bộ cache trong RAM + HTTP cookie store khi đổi tài khoản / đăng xuất.
     pub fn reset_account_caches(&self) {
         self.invalidate_friends_cache();

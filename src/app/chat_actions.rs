@@ -750,28 +750,33 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
         return;
     }
     let first_id = cx.update(|cx| {
-        let (valid, active_none) = {
+        let (valid, active_none, hibernated) = {
             let s = store.read(cx);
             (
                 s.logged_in && s.session_gen == sess_gen && s.threads.is_empty(),
                 s.active.is_none(),
+                s.background_hibernated,
             )
         };
         if !valid {
             return None;
         }
         store.update(cx, |s, _| s.filter_deleted_previews(&mut local));
-        let first = if active_none {
+        let first = if active_none && !hibernated {
             first_thread_to_open(&local)
         } else {
             None
         };
-        let prewarm_ids: Vec<String> = local
-            .iter()
-            .filter(|t| !t.hidden)
-            .take(6)
-            .map(|t| t.id.clone())
-            .collect();
+        let prewarm_ids: Vec<String> = if hibernated {
+            Vec::new()
+        } else {
+            local
+                .iter()
+                .filter(|t| !t.hidden)
+                .take(6)
+                .map(|t| t.id.clone())
+                .collect()
+        };
         let labels = api::cached_labels().labels;
         store.update(cx, |s, cx| {
             s.conv_labels = labels;
@@ -782,7 +787,9 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
             s.sync_unread_badge();
             cx.notify();
         });
-        api::prewarm_top_threads(prewarm_ids);
+        if !hibernated {
+            api::prewarm_top_threads(prewarm_ids);
+        }
         first
     });
     if let Some(fid) = first_id {
@@ -858,7 +865,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     return None;
                 }
                 store.update(cx, |s, _| s.filter_deleted_previews(&mut list));
-                let (active, prev_by_id, active_max_msg_ts) = {
+                let (active, visible_active, hibernated, prev_by_id, active_max_msg_ts) = {
                     let s = store.read(cx);
                     let prev_map: HashMap<String, api::Thread> = s
                         .threads
@@ -866,7 +873,11 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                         .map(|t| (t.id.clone(), t.clone()))
                         .collect();
                     let max_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
-                    (s.active.clone(), prev_map, max_ts)
+                    let act = s.active.clone();
+                    let vis_act = (!s.background_hibernated && !s.app_lock.locked())
+                        .then(|| act.clone())
+                        .flatten();
+                    (act, vis_act, s.background_hibernated, prev_map, max_ts)
                 };
 
                 fn strip_me(s: &str) -> &str {
@@ -920,12 +931,12 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                             t.last = prev.last.clone();
                             t.last_mine = prev.last_mine;
                             t.last_sender = prev.last_sender.clone();
-                            t.last_reaction = if active.as_deref() == Some(t.id.as_str()) {
+                            t.last_reaction = if visible_active.as_deref() == Some(t.id.as_str()) {
                                 None
                             } else {
                                 prev.last_reaction.clone()
                             };
-                            t.unread = if active.as_deref() == Some(t.id.as_str()) {
+                            t.unread = if visible_active.as_deref() == Some(t.id.as_str()) {
                                 0
                             } else {
                                 t.unread.max(prev.unread)
@@ -938,7 +949,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                             {
                                 t.last = prev.last.clone();
                             }
-                            if active.as_deref() == Some(t.id.as_str()) {
+                            if visible_active.as_deref() == Some(t.id.as_str()) {
                                 t.unread = 0;
                                 t.last_reaction = None;
                             } else if t.last_ts == prev.last_ts && t.last_reaction.is_none() {
@@ -948,7 +959,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                                 api::invalidate_thread_msg_cache(&t.id);
                             }
                         }
-                    } else if active.as_deref() == Some(t.id.as_str()) {
+                    } else if visible_active.as_deref() == Some(t.id.as_str()) {
                         t.unread = 0;
                         t.last_reaction = None;
                     }
@@ -962,42 +973,51 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     &prev_by_id,
                     &mut list,
                 );
-                let reload_active = active.as_ref().and_then(|aid| {
-                    let t = list.iter().find(|t| &t.id == aid)?;
-                    let prev_ts = prev_by_id.get(aid).map(|p| p.last_ts).unwrap_or(0);
-                    if t.last_ts > prev_ts || t.last_ts > active_max_msg_ts {
-                        api::invalidate_thread_msg_cache(aid);
-                        Some(aid.clone())
-                    } else {
-                        None
-                    }
-                });
+                let reload_active = if hibernated {
+                    None
+                } else {
+                    visible_active.as_ref().and_then(|aid| {
+                        let t = list.iter().find(|t| &t.id == aid)?;
+                        let prev_ts = prev_by_id.get(aid).map(|p| p.last_ts).unwrap_or(0);
+                        if t.last_ts > prev_ts || t.last_ts > active_max_msg_ts {
+                            api::invalidate_thread_msg_cache(aid);
+                            Some(aid.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
                 let active_1v1 = active.as_ref().and_then(|aid| {
                     list.iter()
                         .find(|t| &t.id == aid && !t.group && !t.oa && !t.cloud)
                         .map(|t| t.id.clone())
                 });
-                let first_to_open = if active.is_none() {
+                let first_to_open = if active.is_none() && !hibernated {
                     first_thread_to_open(&list)
                 } else {
                     None
                 };
-                let prewarm_ids: Vec<String> = list
-                    .iter()
-                    .filter(|t| !t.hidden)
-                    .take(20)
-                    .map(|t| t.id.clone())
-                    .collect();
+                let prewarm_ids: Vec<String> = if hibernated {
+                    Vec::new()
+                } else {
+                    list.iter()
+                        .filter(|t| !t.hidden)
+                        .take(20)
+                        .map(|t| t.id.clone())
+                        .collect()
+                };
                 let mut presence_uids: Vec<String> = Vec::new();
-                if let Some(ref aid) = active_1v1 {
-                    presence_uids.push(aid.clone());
-                }
-                for t in list.iter().filter(|t| !t.group && !t.oa && !t.cloud && !t.hidden) {
-                    if !presence_uids.iter().any(|u| u == &t.id) {
-                        presence_uids.push(t.id.clone());
+                if !hibernated {
+                    if let Some(ref aid) = active_1v1 {
+                        presence_uids.push(aid.clone());
                     }
-                    if presence_uids.len() >= 15 {
-                        break;
+                    for t in list.iter().filter(|t| !t.group && !t.oa && !t.cloud && !t.hidden) {
+                        if !presence_uids.iter().any(|u| u == &t.id) {
+                            presence_uids.push(t.id.clone());
+                        }
+                        if presence_uids.len() >= 15 {
+                            break;
+                        }
                     }
                 }
                 let labels = api::cached_labels().labels;
@@ -1016,9 +1036,11 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                         cx.notify();
                     }
                 });
-                api::prewarm_top_threads(prewarm_ids);
-                load_notifications_now(store.clone(), cx);
-                refresh_hidden_msgs_now(store.clone(), cx);
+                if !hibernated {
+                    api::prewarm_top_threads(prewarm_ids);
+                    load_notifications_now(store.clone(), cx);
+                    refresh_hidden_msgs_now(store.clone(), cx);
+                }
                 Some((first_to_open, reload_active, presence_uids))
             });
 
@@ -1144,7 +1166,10 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         });
         return;
     }
-    if store.read(cx).active.as_deref() == Some(tid.as_str()) {
+    if store.read(cx).active.as_deref() == Some(tid.as_str())
+        && !store.read(cx).messages.is_empty()
+        && !store.read(cx).background_hibernated
+    {
         store.update(cx, |s, cx| {
             let mut dirty = false;
             if s.compact_sidebar_open {
@@ -1309,6 +1334,8 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
 
     // Chạy pha 1 + pha 2 đồng bộ lịch sử/ghim/thành viên/mark_seen ở nền.
     load_chat_with_seq(store.clone(), tid.clone(), Some(seq), cx);
+    // Nạp lịch sử hỏi đáp `@AI` riêng tư của hội thoại này ở nền (tối đa 20 lượt gần nhất).
+    crate::app::ai_agent::load_thread_ai_turns_async(store.clone(), tid.clone(), cx);
     // Nếu sidebar Thông tin hội thoại đang mở sẵn, nạp luôn kho Ảnh/Video/Tệp/Nhắc hẹn cho hội thoại mới.
     if show_info {
         load_info_now(store.clone(), cx);
@@ -2363,8 +2390,22 @@ pub fn load_newer(store: Entity<AppStore>, cx: &mut App) {
 // ---------------------------------------------------------------------------
 
 pub fn typing_ping(store: Entity<AppStore>, cx: &mut App) {
-    let Some(tid) = store.read(cx).active.clone() else {
-        return;
+    let tid = {
+        let s = store.read(cx);
+        let lead = s.draft.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '\u{200B}' | '\u{FEFF}' | '\u{2060}')
+        });
+        // Tuyệt đối không bắn tín hiệu "Đang nhập…" lên Zalo khi đang gõ lệnh riêng tư `@AI`.
+        if crate::app::ai_agent::is_ai_draft(&s.draft)
+            || lead == "@"
+            || lead.get(..2).is_some_and(|h| h.eq_ignore_ascii_case("@a"))
+        {
+            return;
+        }
+        let Some(t) = s.active.clone() else {
+            return;
+        };
+        t
     };
     spawn_bg(async move {
         api::typing(&tid).await;
@@ -2372,9 +2413,6 @@ pub fn typing_ping(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
-    if store.read(cx).is_active_group_send_locked() {
-        return;
-    }
     let (pending, draft, rich_styles) = {
         let s = store.read(cx);
         (
@@ -2383,6 +2421,15 @@ pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
             s.rich_styles_json.clone(),
         )
     };
+    // Chốt chặn tầng 1 (Fail-Closed): Mọi tin nhắn bắt đầu bằng `@AI` đều đi vào luồng trợ lý
+    // riêng tư cục bộ, TUYỆT ĐỐI không gửi lên máy chủ Zalo trong bất kỳ hoàn cảnh nào.
+    if crate::app::ai_agent::is_ai_draft(&draft) {
+        crate::app::ai_agent::handle_ai_command(store, draft, pending, cx);
+        return;
+    }
+    if store.read(cx).is_active_group_send_locked() {
+        return;
+    }
     if !pending.is_empty() {
         store.update(cx, |s, cx| {
             s.clear_active_draft();
@@ -2482,6 +2529,11 @@ pub fn send_pending_with_caption(
     caption: String,
     cx: &mut App,
 ) {
+    // Chốt chặn tầng 2 (Fail-Closed): Nếu caption của tệp/ảnh bắt đầu bằng `@AI`, chuyển thẳng sang trợ lý riêng tư.
+    if crate::app::ai_agent::is_ai_draft(&caption) {
+        crate::app::ai_agent::handle_ai_command(store, caption, items, cx);
+        return;
+    }
     let Some(tid) = store.read(cx).active.clone() else {
         return;
     };
@@ -2883,6 +2935,12 @@ pub fn send_text_payload(
     if trimmed.trim().is_empty() {
         return;
     }
+    // Chốt chặn tầng 3 (Fail-Closed): Phòng thủ lớp cuối trước khi tạo tin nhắn mạng Zalo.
+    if crate::app::ai_agent::is_ai_draft(&trimmed) {
+        let pending = store.read(cx).pending_attachments.clone();
+        crate::app::ai_agent::handle_ai_command(store, trimmed, pending, cx);
+        return;
+    }
 
     let prepared = store.update(cx, |s, cx| {
         if s.is_active_group_send_locked() {
@@ -3250,7 +3308,13 @@ pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
             s.logged_in && s.session_gen == sess_gen && s.active.as_deref() == Some(tid.as_str())
         });
         if still_valid {
-            cx.update(|cx| send_files_now(store, paths, cx));
+            cx.update(|cx| {
+                if crate::app::ai_agent::is_ai_draft(&store.read(cx).draft) {
+                    queue_pending_files(store, paths, cx);
+                } else {
+                    send_files_now(store, paths, cx);
+                }
+            });
         }
     })
     .detach();
@@ -3260,13 +3324,28 @@ pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
 /// đồng thời nhớ đường dẫn thư mục gốc trên máy để bấm mở trực tiếp không cần giải nén lại.
 pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
     static FOLDER_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let (sess_gen, tid_opt) = {
+    let (sess_gen, tid_opt, in_ai_mode) = {
         let s = store.read(cx);
         if !s.logged_in || s.is_active_group_send_locked() {
             return;
         }
-        (s.session_gen, s.active.clone())
+        (
+            s.session_gen,
+            s.active.clone(),
+            crate::app::ai_agent::is_ai_draft(&s.draft),
+        )
     };
+    if in_ai_mode {
+        store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Đang ở chế độ riêng tư @AI — hãy đính kèm từng tệp thay vì gửi thư mục lên Zalo",
+                "In private @AI mode — attach individual files instead of sending a folder to Zalo",
+            );
+            s.show_toast(msg, false, cx);
+        });
+        return;
+    }
     let Some(tid) = tid_opt else {
         return;
     };
@@ -3519,13 +3598,21 @@ pub fn paste_clipboard_media(store: Entity<AppStore>, explicit: bool, cx: &mut A
 }
 
 pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App) {
-    let (sess_gen, tid_opt) = {
+    let (sess_gen, tid_opt, in_ai_mode) = {
         let s = store.read(cx);
         if !s.logged_in || s.is_active_group_send_locked() {
             return;
         }
-        (s.session_gen, s.active.clone())
+        (
+            s.session_gen,
+            s.active.clone(),
+            crate::app::ai_agent::is_ai_draft(&s.draft),
+        )
     };
+    if in_ai_mode {
+        queue_pending_files(store, paths, cx);
+        return;
+    }
     let Some(tid) = tid_opt else {
         return;
     };

@@ -53,8 +53,33 @@ enum ChatListEntry {
     GroupGreeting,
     Empty,
     Row(Row),
+    AiTurn(i64),
     Upload { done: i64, tot: i64 },
     BottomPad,
+}
+
+#[inline]
+fn row_effective_ts(row: &Row, messages: &[api::Message]) -> i64 {
+    match row {
+        Row::Day { ts } | Row::Time { ts } => *ts,
+        Row::Msg { idx, .. } => messages.get(*idx).map(|m| m.ts).unwrap_or(0),
+    }
+}
+
+fn collect_sorted_visible_ai_turns(s: &AppStore, tid: &str) -> Vec<(i64, i64)> {
+    if s.shell_settings.ai_hide_cards || s.ai_turns.is_empty() {
+        return Vec::new();
+    }
+    let mut list: Vec<(i64, i64, i64)> = s
+        .ai_turns
+        .iter()
+        .filter(|t| t.thread_id.is_empty() || t.thread_id == tid)
+        .map(|t| (t.id, t.anchor_ts, t.created_at))
+        .collect();
+    list.sort_by_key(|&(_, anchor_ts, created_at)| (anchor_ts, created_at));
+    list.into_iter()
+        .map(|(id, anchor_ts, _)| (id, anchor_ts))
+        .collect()
 }
 
 /// View trung tâm của khung hội thoại (GPUI Entity).
@@ -71,6 +96,7 @@ pub struct ChatPaneView {
     prev_entry_count: usize,
     prev_has_older: bool,
     prev_has_greeting: bool,
+    prev_ai_visible_count: usize,
     prev_first_msg_id: String,
     /// Bộ nhớ đệm danh sách mục đã gộp (`build_rows`) để tránh tính lại mỗi frame khi cuộn 120Hz+.
     cached_entries_key: (
@@ -85,6 +111,7 @@ pub struct ChatPaneView {
         bool,
         usize,
         Option<(i64, i64)>,
+        (usize, u64),
     ),
     cached_entries: Rc<Vec<ChatListEntry>>,
     /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
@@ -233,17 +260,42 @@ impl ChatPaneView {
                 cx.notify();
             }
             AppEvent::ScrollChatToIndex(msg_idx) => {
-                let (has_older, rows) = {
+                let prev_greeting = this.prev_has_greeting;
+                let target_ix_opt = {
                     let s = store.read(cx);
+                    let tid = s.active.as_deref().unwrap_or("");
                     let is_group = s.active_thread().map(|th| th.group).unwrap_or(false);
-                    (s.has_older, build_rows(&s.messages, is_group))
+                    let rows = build_rows(&s.messages, is_group);
+                    let visible_ai = collect_sorted_visible_ai_turns(s, tid);
+                    rows.iter()
+                        .position(|r| match r {
+                            Row::Msg { idx, run, .. } => *idx == *msg_idx || run.contains(msg_idx),
+                            _ => false,
+                        })
+                        .map(|pos| {
+                            let ai_before = if visible_ai.is_empty() {
+                                0
+                            } else {
+                                let max_ts_up_to_pos = rows[..=pos]
+                                    .iter()
+                                    .map(|r| row_effective_ts(r, &s.messages))
+                                    .filter(|&ts| ts > 0)
+                                    .max()
+                                    .unwrap_or(0);
+                                if max_ts_up_to_pos > 0 {
+                                    visible_ai
+                                        .iter()
+                                        .filter(|&&(_, anchor_ts)| anchor_ts < max_ts_up_to_pos)
+                                        .count()
+                                } else {
+                                    0
+                                }
+                            };
+                            let top_extra = usize::from(if s.has_older { true } else { prev_greeting });
+                            1 + top_extra + pos + ai_before
+                        })
                 };
-                if let Some(pos) = rows.iter().position(|r| match r {
-                    Row::Msg { idx, run, .. } => *idx == *msg_idx || run.contains(msg_idx),
-                    _ => false,
-                }) {
-                    // +1 cho TopPad, +1 nữa nếu có nút LoadOlder phía trên
-                    let target_ix = 1 + usize::from(has_older) + pos;
+                if let Some(target_ix) = target_ix_opt {
                     this.list_state.pause_following_tail();
                     this.list_state.scroll_to_reveal_item(target_ix);
                 }
@@ -273,6 +325,7 @@ impl ChatPaneView {
             prev_entry_count: 0,
             prev_has_older: false,
             prev_has_greeting: false,
+            prev_ai_visible_count: 0,
             prev_first_msg_id: String::new(),
             cached_entries_key: (
                 String::new(),
@@ -286,6 +339,7 @@ impl ChatPaneView {
                 false,
                 0,
                 None,
+                (0, 0),
             ),
             cached_entries: Rc::new(Vec::new()),
             is_scrolled_up: false,
@@ -309,6 +363,7 @@ impl ChatPaneView {
             self.prev_entry_count = 0;
             self.prev_has_older = false;
             self.prev_has_greeting = false;
+            self.prev_ai_visible_count = 0;
             self.prev_first_msg_id.clear();
             if !self.chat_search_input.read(cx).value().is_empty() {
                 self.chat_search_input.update(cx, |inp, cx| {
@@ -458,7 +513,7 @@ impl ChatPaneView {
 
         // 5. Danh sách tin nhắn ảo hoá GPUI (`gpui::list` + `ListAlignment::Bottom` + `FollowMode::Tail`)
         // Dùng cache theo khoá `(tid, len, first_id, last_id, ...)` để cuộn 120Hz+ không chạy lại `build_rows`.
-        let (last_msg_id, messages_rev, scroll_seq) = {
+        let (last_msg_id, messages_rev, scroll_seq, ai_visible_count, ai_eff_rev) = {
             let s = self.store.read(cx);
             let lid = s
                 .messages
@@ -470,7 +525,20 @@ impl ChatPaneView {
                     )
                 })
                 .unwrap_or_default();
-            (lid, s.messages_rev, s.scroll_seq)
+            let ai_vis = if s.shell_settings.ai_hide_cards {
+                0
+            } else {
+                s.ai_turns
+                    .iter()
+                    .filter(|t| t.thread_id.is_empty() || t.thread_id == tid)
+                    .count()
+            };
+            let ai_rev = if s.shell_settings.ai_hide_cards {
+                0
+            } else {
+                s.ai_turns_rev
+            };
+            (lid, s.messages_rev, s.scroll_seq, ai_vis, ai_rev)
         };
         let (has_created_card_now, hydrated_sys_count) = {
             let s = self.store.read(cx);
@@ -509,29 +577,47 @@ impl ChatPaneView {
             has_created_card_now,
             hydrated_sys_count,
             upload_pair,
+            (ai_visible_count, ai_eff_rev),
         );
         let entries_rebuilt = self.cached_entries_key != cache_key;
         if entries_rebuilt {
-            let rows = {
+            let mut entries: Vec<ChatListEntry> = {
                 let s = self.store.read(cx);
-                build_rows(&s.messages, is_group)
+                let rows = build_rows(&s.messages, is_group);
+                let visible_ai_turns = collect_sorted_visible_ai_turns(s, &tid);
+                let mut entries: Vec<ChatListEntry> =
+                    Vec::with_capacity(rows.len() + visible_ai_turns.len() + 5);
+                entries.push(ChatListEntry::TopPad);
+                if has_older {
+                    entries.push(ChatListEntry::LoadOlder);
+                } else if has_greeting_now {
+                    entries.push(ChatListEntry::GroupGreeting);
+                }
+                if rows.is_empty() && visible_ai_turns.is_empty() {
+                    if !is_group || loading_chat {
+                        entries.push(ChatListEntry::Empty);
+                    }
+                } else {
+                    let mut ai_idx = 0usize;
+                    for r in rows {
+                        let r_ts = row_effective_ts(&r, &s.messages);
+                        if r_ts > 0 {
+                            while ai_idx < visible_ai_turns.len()
+                                && visible_ai_turns[ai_idx].1 < r_ts
+                            {
+                                entries.push(ChatListEntry::AiTurn(visible_ai_turns[ai_idx].0));
+                                ai_idx += 1;
+                            }
+                        }
+                        entries.push(ChatListEntry::Row(r));
+                    }
+                    while ai_idx < visible_ai_turns.len() {
+                        entries.push(ChatListEntry::AiTurn(visible_ai_turns[ai_idx].0));
+                        ai_idx += 1;
+                    }
+                }
+                entries
             };
-            let mut entries: Vec<ChatListEntry> = Vec::with_capacity(rows.len() + 5);
-            entries.push(ChatListEntry::TopPad);
-            if has_older {
-                entries.push(ChatListEntry::LoadOlder);
-            } else if has_greeting_now {
-                entries.push(ChatListEntry::GroupGreeting);
-            }
-            if rows.is_empty() {
-                if !is_group || loading_chat {
-                    entries.push(ChatListEntry::Empty);
-                }
-            } else {
-                for r in rows {
-                    entries.push(ChatListEntry::Row(r));
-                }
-            }
             if let Some((done, tot)) = upload_pair {
                 entries.push(ChatListEntry::Upload { done, tot });
             }
@@ -543,7 +629,9 @@ impl ChatPaneView {
         // Đồng bộ `ListState` theo sự kiện đổi hội thoại / chèn tin cũ lên đầu / thêm tin mới.
         let total_entries = self.cached_entries.len();
         let old_len = self.list_state.item_count();
+        let ai_count_changed = ai_visible_count != self.prev_ai_visible_count;
         let prepended_older = !thread_switched
+            && !ai_count_changed
             && !first_msg_id.is_empty()
             && !self.prev_first_msg_id.is_empty()
             && first_msg_id != self.prev_first_msg_id
@@ -551,11 +639,16 @@ impl ChatPaneView {
             && old_len > 0;
         let dropped_top_greeting = !thread_switched
             && !prepended_older
+            && !ai_count_changed
             && self.prev_has_greeting
             && !has_greeting_now
             && old_len == total_entries + 1;
 
-        if thread_switched || (self.prev_entry_count <= 3 && msg_count > 0 && at_bottom_store) {
+        if thread_switched
+            || (self.prev_entry_count <= 3
+                && (msg_count > 0 || ai_visible_count > 0)
+                && at_bottom_store)
+        {
             self.list_state.reset(total_entries);
             self.list_state.set_follow_mode(FollowMode::Tail);
             self.list_state.scroll_to_end();
@@ -624,8 +717,14 @@ impl ChatPaneView {
                 let tail_start = old_len.saturating_sub(1);
                 let new_tail = total_entries - tail_start;
                 self.list_state.splice(tail_start..old_len, new_tail);
+                if ai_count_changed {
+                    self.list_state.remeasure_items(0..total_entries);
+                }
             } else {
                 self.list_state.splice(total_entries..old_len, 0);
+                if ai_count_changed && total_entries > 0 {
+                    self.list_state.remeasure_items(0..total_entries);
+                }
             }
         } else if entries_rebuilt && old_len > 0 {
             // Cùng số lượng dòng nhưng nội dung/trạng thái tin nhắn đổi (vd pending -> real ID,
@@ -647,6 +746,7 @@ impl ChatPaneView {
         self.prev_entry_count = total_entries;
         self.prev_has_older = has_older;
         self.prev_has_greeting = has_greeting_now;
+        self.prev_ai_visible_count = ai_visible_count;
         self.prev_first_msg_id = first_msg_id;
 
         let entries_rc = self.cached_entries.clone();
@@ -727,6 +827,25 @@ impl ChatPaneView {
                     window,
                     cx,
                 ),
+                ChatListEntry::AiTurn(turn_id) => {
+                    let turn_opt = store_item
+                        .read(cx)
+                        .ai_turns
+                        .iter()
+                        .find(|t| t.id == *turn_id)
+                        .cloned();
+                    if let Some(turn) = turn_opt {
+                        crate::ui::ai_bubble::render_ai_turn_row(
+                            &store_item,
+                            &turn,
+                            pal,
+                            window,
+                            cx,
+                        )
+                    } else {
+                        div().into_any_element()
+                    }
+                }
                 ChatListEntry::Upload { done, tot } => {
                     let pct = if *tot > 0 {
                         ((*done * 100) / *tot).clamp(0, 100)
@@ -786,7 +905,7 @@ impl ChatPaneView {
 
         let show_jump_bottom =
             (self.is_scrolled_up || !at_bottom_store || unread_below > 0 || has_newer)
-                && msg_count > 0;
+                && (msg_count > 0 || ai_visible_count > 0);
 
         let thumb_bg = if pal.is_dark {
             hexa(0x94a3b8, 0.34)
@@ -1231,6 +1350,97 @@ impl ChatPaneView {
                     .size(px(7.0))
                     .rounded_full()
                     .bg(pal.accent2),
+            );
+        }
+
+        // Pill ẩn/hiện nhanh toàn bộ thẻ `@AI` riêng tư trong hội thoại hiện tại (chỉ hiện khi có thẻ @AI)
+        let (ai_turn_count, ai_cards_hidden) = {
+            let s = self.store.read(cx);
+            let cnt = s
+                .ai_turns
+                .iter()
+                .filter(|t| t.thread_id.is_empty() || t.thread_id == tid)
+                .count();
+            (cnt, s.shell_settings.ai_hide_cards)
+        };
+        if ai_turn_count > 0 {
+            let st_ai_toggle = self.store.clone();
+            let pill_label = if ai_cards_hidden {
+                if lang.is_en() {
+                    format!("Show @AI ({ai_turn_count})")
+                } else {
+                    format!("Hiện @AI ({ai_turn_count})")
+                }
+            } else {
+                format!("@AI ({ai_turn_count})")
+            };
+            let pill_tip = if ai_cards_hidden {
+                t(
+                    lang,
+                    "Hiện lại các thẻ @AI riêng tư trong hội thoại",
+                    "Show private @AI cards in this conversation",
+                )
+            } else {
+                t(
+                    lang,
+                    "Ẩn tạm các thẻ @AI riêng tư trong hội thoại",
+                    "Temporarily hide private @AI cards in this conversation",
+                )
+            };
+            let pill_bg = if ai_cards_hidden {
+                pal.surface2
+            } else {
+                pal.accent_soft
+            };
+            let pill_hover_bg = if ai_cards_hidden {
+                pal.surface3
+            } else {
+                hexa(pal.accent_rgb, if pal.is_dark { 0.24 } else { 0.17 })
+            };
+            let pill_border = if ai_cards_hidden {
+                pal.border
+            } else {
+                pal.accent_border
+            };
+            let pill_fg = if ai_cards_hidden {
+                pal.muted
+            } else {
+                pal.accent_fg
+            };
+            actions = actions.child(
+                div()
+                    .id("chat-hdr-ai-toggle")
+                    .mr(px(2.0))
+                    .h(px(28.0))
+                    .px(px(9.5))
+                    .rounded_full()
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(pill_border)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pill_fg)
+                    .whitespace_nowrap()
+                    .when(ai_cards_hidden, |el| el.opacity(0.86))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pill_hover_bg))
+                    .tooltip(move |window, cx| Tooltip::new(pill_tip).build(window, cx))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let cur_hidden = st_ai_toggle.read(cx).shell_settings.ai_hide_cards;
+                        let next = crate::system::SystemManager::update_shell_settings(
+                            serde_json::json!({ "ai_hide_cards": !cur_hidden }),
+                        );
+                        st_ai_toggle.update(cx, |s, cx| {
+                            s.shell_settings = next;
+                            cx.notify();
+                        });
+                    })
+                    .child(icon(IconKind::Sparkles, 12.5, pill_fg))
+                    .child(pill_label),
             );
         }
 
