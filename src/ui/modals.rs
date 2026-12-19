@@ -663,8 +663,22 @@ impl GlobalModalsView {
         if text.is_empty() || self.pd_poll_id <= 0 {
             return;
         }
-        let voted: Vec<i64> = self.pd_selected.iter().copied().collect();
-        social_actions::poll_add_option_now(self.store.clone(), self.pd_poll_id, text, voted, cx);
+        // Chỉ gửi các lựa chọn đã xác nhận trên server để tránh tự ý nộp bản nháp chưa bấm Xác nhận.
+        let pid = self.pd_poll_id;
+        let voted: Vec<i64> = {
+            let s = self.store.read(cx);
+            s.poll_cache
+                .get(&pid)
+                .or_else(|| {
+                    s.poll_detail_modal
+                        .as_ref()
+                        .filter(|m| m.poll.poll_id == pid)
+                        .map(|m| &m.poll)
+                })
+                .map(|p| p.options.iter().filter(|o| o.voted).map(|o| o.id).collect())
+                .unwrap_or_default()
+        };
+        social_actions::poll_add_option_now(self.store.clone(), pid, text, voted, cx);
         self.poll_add_opt_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.pd_adding = false;
@@ -1629,12 +1643,22 @@ impl GlobalModalsView {
 
         if self.pd_poll_id != cur.poll_id {
             self.pd_poll_id = cur.poll_id;
-            self.pd_selected = cur
-                .options
-                .iter()
-                .filter(|o| o.voted)
-                .map(|o| o.id)
-                .collect();
+            self.pd_selected = if !cur.closed {
+                self.store
+                    .read(cx)
+                    .poll_draft_votes
+                    .get(&cur.poll_id)
+                    .map(|v| v.iter().copied().collect())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                cur.options
+                    .iter()
+                    .filter(|o| o.voted)
+                    .map(|o| o.id)
+                    .collect()
+            });
             self.pd_vote_changed = false;
             self.pd_adding = false;
             self.pd_voter_view = None;
@@ -2277,28 +2301,47 @@ impl GlobalModalsView {
                     v.sort_unstable();
                     v
                 };
-                let changed = !prev_ids.is_empty() && prev_ids != self.pd_selected;
-                right_acts = right_acts.child(action_btn(
-                    "pd-vote-btn",
-                    t(lang, "Bình chọn", "Vote"),
-                    true,
-                    false,
-                    pal,
-                    move |_, cx| {
-                        view_vote.update(cx, |this, cx| {
-                            if changed {
-                                this.pd_vote_changed = true;
-                            }
-                            social_actions::poll_vote_now(
-                                this.store.clone(),
-                                pid_v,
-                                next_ids.clone(),
-                                cx,
-                            );
-                            cx.notify();
-                        });
-                    },
-                ));
+                let has_diff = prev_ids != self.pd_selected;
+                let changed = !prev_ids.is_empty() && has_diff;
+                if has_diff {
+                    right_acts = right_acts.child(action_btn(
+                        "pd-vote-btn",
+                        t(lang, "Xác nhận", "Confirm"),
+                        true,
+                        false,
+                        pal,
+                        move |_, cx| {
+                            view_vote.update(cx, |this, cx| {
+                                if changed {
+                                    this.pd_vote_changed = true;
+                                }
+                                social_actions::poll_vote_now(
+                                    this.store.clone(),
+                                    pid_v,
+                                    next_ids.clone(),
+                                    cx,
+                                );
+                                cx.notify();
+                            });
+                        },
+                    ));
+                } else {
+                    right_acts = right_acts.child(
+                        div()
+                            .id("pd-vote-btn-disabled")
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .rounded(px(9.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.muted)
+                            .opacity(0.6)
+                            .child(t(lang, "Xác nhận", "Confirm")),
+                    );
+                }
             }
             right_acts = right_acts.child(action_btn(
                 "pd-close-btn",

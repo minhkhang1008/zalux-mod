@@ -881,6 +881,8 @@ pub struct SettingsModalView {
     ai_status_msg: Option<(String, bool)>,
     last_ai_has_key: bool,
     pending_ai_model_sync: Option<String>,
+    noti_testing: bool,
+    noti_diag: Option<crate::system::notification::NotificationDiagReport>,
     last_lang: Lang,
     body_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
@@ -1058,6 +1060,8 @@ impl SettingsModalView {
             hue_bounds: Rc::new(Cell::new(Bounds::default())),
             account_display_seen: None,
             account_seen_loading: false,
+            noti_testing: false,
+            noti_diag: None,
             account_seen_saving: false,
             account_seen_loaded_gen: 0,
             ai_subview_open: false,
@@ -4091,7 +4095,203 @@ impl SettingsModalView {
                         cx,
                     );
                 },
-            ));
+            ))
+            .child({
+                let testing = self.noti_testing;
+                let diag = self.noti_diag.clone();
+                let (sub_text, sub_color) = match diag.as_ref() {
+                    Some(rep) if !rep.ok => (rep.summary.clone(), pal.danger),
+                    Some(rep) if rep.warning => (rep.summary.clone(), pal.amber),
+                    Some(rep) => (rep.summary.clone(), pal.green),
+                    None => (
+                        t(
+                            lang,
+                            "Gửi thông báo thử, tự kiểm tra quyền hệ thống & sửa lỗi",
+                            "Send a test alert, check OS permissions & auto-fix issues",
+                        )
+                        .to_string(),
+                        pal.muted,
+                    ),
+                };
+                let show_os_btn = diag.as_ref().is_some_and(|r| r.can_open_os_settings);
+                let mut actions = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0();
+                if show_os_btn {
+                    actions = actions.child(
+                        div()
+                            .id("set-notify-open-os")
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border_strong)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(|_, _, cx| {
+                                cx.stop_propagation();
+                                crate::system::notification::open_os_notification_settings();
+                            })
+                            .child(t(lang, "Mở Cài đặt hệ thống", "OS Settings")),
+                    );
+                }
+                actions = actions.child(
+                    div()
+                        .id("set-notify-test-btn")
+                        .h(px(28.0))
+                        .px(px(11.0))
+                        .rounded(px(8.0))
+                        .bg(if testing {
+                            pal.surface2
+                        } else {
+                            pal.accent_soft
+                        })
+                        .border_1()
+                        .border_color(if testing {
+                            pal.border
+                        } else {
+                            hexa(pal.accent_rgb, 0.38)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if testing { pal.muted } else { pal.accent_fg })
+                        .when(!testing, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(hexa(pal.accent_rgb, 0.24)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.noti_testing {
+                                        return;
+                                    }
+                                    this.noti_testing = true;
+                                    cx.notify();
+                                    let store_bg = this.store.clone();
+                                    cx.spawn(async move |weak, cx| {
+                                        let report = crate::app::spawn_bg(async move {
+                                            tokio::task::spawn_blocking(move || {
+                                                crate::system::notification::test_and_fix_notifications(
+                                                    lang,
+                                                )
+                                            })
+                                            .await
+                                            .unwrap_or_else(|e| {
+                                                crate::system::notification::NotificationDiagReport {
+                                                    ok: false,
+                                                    warning: false,
+                                                    summary: format!("Task error: {e}"),
+                                                    settings_patched: false,
+                                                    can_open_os_settings: false,
+                                                }
+                                            })
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| {
+                                            crate::system::notification::NotificationDiagReport {
+                                                ok: false,
+                                                warning: false,
+                                                summary: format!("Background task error: {e}"),
+                                                settings_patched: false,
+                                                can_open_os_settings: false,
+                                            }
+                                        });
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.noti_testing = false;
+                                            if report.settings_patched {
+                                                let latest = window_state::settings();
+                                                store_bg.update(cx, |s, cx| {
+                                                    s.shell_settings = latest;
+                                                    cx.notify();
+                                                });
+                                            }
+                                            let toast_msg = report.summary.clone();
+                                            let is_err = !report.ok;
+                                            store_bg.update(cx, |s, cx| {
+                                                s.show_toast(toast_msg, is_err, cx);
+                                            });
+                                            this.noti_diag = Some(report);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }))
+                        })
+                        .child(if testing {
+                            t(lang, "Đang kiểm tra…", "Checking…")
+                        } else {
+                            t(lang, "Gửi thông báo thử", "Send test")
+                        }),
+                );
+
+                div()
+                    .id("set-notify-test")
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .border_t_1()
+                    .border_color(pal.line_soft)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.surface2)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon(IconKind::Bell, 14.0, pal.accent_fg)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text)
+                                            .child(t(
+                                                lang,
+                                                "Kiểm tra & tự sửa thông báo",
+                                                "Test & auto-fix notifications",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(sub_color)
+                                            .whitespace_normal()
+                                            .child(sub_text),
+                                    ),
+                            ),
+                    )
+                    .child(actions)
+            });
 
         div()
             .flex()

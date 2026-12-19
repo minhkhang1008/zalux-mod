@@ -62,7 +62,7 @@ objc2-local-authentication = { version = "0.3.2", default-features = false, feat
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders"] }
 rfd = "0.17"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSRunningApplication", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSResponder", "NSView", "NSMenu", "NSMenuItem", "NSImage", "objc2-core-foundation"] }
-objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationCategory", "UNNotificationAction", "UNNotificationTrigger", "block2", "bitflags"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "UNError", "UNNotificationSettings", "UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationCategory", "UNNotificationAction", "UNNotificationTrigger", "block2", "bitflags"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = ["Security_Credentials_UI", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

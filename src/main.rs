@@ -368,6 +368,19 @@ fn sync_lightbox_window(
                 save_lightbox_bounds(window);
                 window.remove_window();
             });
+            let has_draft = {
+                let s = store.read(cx);
+                !s.draft.trim().is_empty() || !s.pending_attachments.is_empty()
+            };
+            if has_draft {
+                store.update(cx, |s, cx| {
+                    s.lightbox_in_window = false;
+                    cx.emit(app::AppEvent::FocusMainWindow);
+                    cx.emit(app::AppEvent::FocusComposer);
+                    cx.notify();
+                });
+                return;
+            }
         }
         if store.read(cx).lightbox_in_window {
             store.update(cx, |s, cx| {
@@ -696,6 +709,7 @@ fn main() {
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
         system::tray::on_app_launched();
+        system::notification::on_app_launched();
 
         // Nạp sẵn bộ font OFL (Inter + Be Vietnam Pro) cho tuỳ chọn đổi font tức thì trong Cài đặt.
         if let Err(err) = cx.text_system().add_fonts(ui::theme::bundled_ui_fonts()) {

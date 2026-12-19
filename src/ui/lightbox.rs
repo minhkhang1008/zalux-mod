@@ -137,6 +137,9 @@ pub struct LightboxView {
     /// Picker Sticker/Emoji/GIF dùng chung, vẽ trong cửa sổ lightbox phía trên composer trả lời.
     picker: Option<Entity<crate::ui::picker::PickerView>>,
     reply_open: bool,
+    /// `true` chỉ khi phiên trả lời hiện tại được khởi tạo từ bên trong lightbox
+    /// (không xoá nháp/trích dẫn đã có sẵn ở khung chat chính trước khi mở ảnh).
+    reply_started_in_lightbox: bool,
     /// Chuột đang hover trên chrome (thanh trên/dock/thanh chuyển ảnh) — giữ chrome rõ dù đang zoom.
     chrome_hover: bool,
     /// Tin đích đang trích dẫn trong thanh trả lời (mặc định: tin ảnh hiện tại).
@@ -182,50 +185,15 @@ impl LightboxView {
             let open = store.read(cx).lightbox.is_some();
             if !open {
                 let was = this.was_open;
-                let had_reply = this.reply_open || this.reply_target.is_some();
-                this.was_open = false;
-                this.zoom = 1.0;
-                this.pan_x = 0.0;
-                this.pan_y = 0.0;
-                this.pan_drag = None;
-                this.down_on_media = false;
-                this.drag_moved = false;
-                this.backdrop_down_pos = None;
-                this.last_slide_key.clear();
-                this.cached_matched_msg_idx = None;
-                this.reply_open = false;
-                this.reply_target = None;
-                this.reply_seen_key.clear();
-                if had_reply {
-                    chat_actions::clear_reply_and_draft(this.store.clone(), cx);
-                }
-                // Chỉ dọn picker khi chính view này vừa đóng lightbox VÀ picker thuộc về
-                // lightbox. Entity overlay trong cửa sổ chính (was luôn false) không được
-                // đóng picker của khung chat chính mỗi khi store thay đổi.
-                if was && store.read(cx).picker_in_lightbox {
+                if was || this.reply_open || this.reply_target.is_some() {
+                    this.finish_close_handoff(false, cx);
+                } else if store.read(cx).picker_in_lightbox {
                     store.update(cx, |s, cx| {
                         s.sticker_open = false;
                         s.sticker_keep_open = false;
                         s.picker_in_lightbox = false;
                         cx.notify();
                     });
-                }
-                this.related.clear();
-                this.related_for.clear();
-                this.related_loading = false;
-                this.rail_expanded = false;
-                this.rail_pinned = false;
-                this.rail_hover_chip = false;
-                this.rail_hover_panel = false;
-                this.rail_close_seq = 0;
-                this.related_sig.clear();
-                this.mouse_edges = 0;
-                this.video_fullscreen = false;
-                this.stop_video();
-                if was {
-                    media_cache::release_after_lightbox();
-                    let _ = media_cache::flush_dropped_images(cx);
-                    this.schedule_post_close_reclaim(cx);
                 }
             } else {
                 // Realtime: mỗi khi hội thoại của ảnh có tin mới / đổi preview thì nạp lại
@@ -373,6 +341,7 @@ impl LightboxView {
             composer: None,
             picker: None,
             reply_open: false,
+            reply_started_in_lightbox: false,
             chrome_hover: false,
             reply_target: None,
             reply_seen_key: String::new(),
@@ -581,20 +550,49 @@ impl LightboxView {
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
-        // Chỉ xoá nháp khi chính lightbox đang mở khung trả lời; reply đặt ở khung
-        // chính (chưa mở trong lightbox) không bị đụng vào khi đóng ảnh.
-        let had_reply = self.reply_open || self.reply_target.is_some();
+        self.finish_close_handoff(true, cx);
+    }
+
+    /// Đóng lightbox và bàn giao mọi bình luận đang soạn (nội dung, định dạng, đính kèm, trích dẫn)
+    /// sang ô nhập tin nhắn ở cửa sổ chat chính thay vì xoá mất.
+    fn finish_close_handoff(&mut self, clear_store_lightbox: bool, cx: &mut Context<Self>) {
+        let was = self.was_open;
+        let started_in_lb = self.reply_started_in_lightbox;
+        // Chỉ flush nội dung từ composer của lightbox khi chính phiên trả lời trong lightbox đang mở,
+        // tránh ghi đè bản nháp mới hơn mà người dùng vừa gõ ở cửa sổ chat chính.
+        if self.reply_open && started_in_lb {
+            if let Some(comp) = self.composer.clone() {
+                comp.update(cx, |c, cx| c.flush_draft_to_store(cx));
+            }
+        }
+        let target_tid = self
+            .store
+            .read(cx)
+            .lightbox
+            .as_ref()
+            .and_then(|lb| lb.current())
+            .map(|it| it.thread_id.clone())
+            .unwrap_or_default();
+        let saved_reply_target = self.reply_target.clone();
+
         self.stop_video();
         self.zoom = 1.0;
         self.pan_x = 0.0;
         self.pan_y = 0.0;
         self.pan_drag = None;
+        self.down_on_media = false;
+        self.drag_moved = false;
+        self.backdrop_down_pos = None;
         self.was_open = false;
         self.last_slide_key.clear();
         self.cached_matched_msg_idx = None;
         self.reply_open = false;
         self.reply_target = None;
+        self.reply_started_in_lightbox = false;
         self.reply_seen_key.clear();
+        self.related.clear();
+        self.related_for.clear();
+        self.related_loading = false;
         self.rail_expanded = false;
         self.rail_pinned = false;
         self.rail_hover_chip = false;
@@ -602,17 +600,80 @@ impl LightboxView {
         self.rail_close_seq = 0;
         self.related_sig.clear();
         self.mouse_edges = 0;
-        if had_reply {
-            chat_actions::clear_reply_and_draft(self.store.clone(), cx);
+        self.video_fullscreen = false;
+
+        let handoff = {
+            let s = self.store.read(cx);
+            let has_draft = !s.draft.trim().is_empty() || !s.pending_attachments.is_empty();
+            match close_draft_action(has_draft, started_in_lb) {
+                LightboxCloseDraftAction::HandoffToMain => Some((
+                    s.draft.clone(),
+                    s.composer_fmt.clone(),
+                    s.rich_styles_json.clone(),
+                    s.pending_attachments.clone(),
+                    s.reply_to.clone().or(saved_reply_target),
+                )),
+                LightboxCloseDraftAction::ClearEmptyLightboxReply
+                | LightboxCloseDraftAction::KeepExistingMainState => None,
+            }
+        };
+
+        let clear_empty_reply = matches!(
+            close_draft_action(handoff.is_some(), started_in_lb),
+            LightboxCloseDraftAction::ClearEmptyLightboxReply
+        );
+
+        let need_switch_tid = if handoff.is_some()
+            && !target_tid.is_empty()
+            && self.store.read(cx).active.as_deref() != Some(target_tid.as_str())
+        {
+            Some(target_tid)
+        } else {
+            None
+        };
+
+        if let Some(tid) = need_switch_tid {
+            chat_actions::select_thread(self.store.clone(), tid, cx);
         }
+
         self.store.update(cx, |s, cx| {
             s.close_popovers();
-            s.lightbox = None;
+            if s.picker_in_lightbox {
+                s.sticker_open = false;
+                s.sticker_keep_open = false;
+                s.picker_in_lightbox = false;
+            }
+            if clear_store_lightbox {
+                s.lightbox = None;
+            }
+            s.lightbox_in_window = false;
+            if let Some((draft_text, fmt, styles, atts, quote)) = handoff {
+                s.draft = draft_text.clone();
+                s.composer_fmt = fmt;
+                s.rich_styles_json = styles;
+                s.pending_attachments = atts;
+                s.reply_to = quote;
+                s.sync_active_draft(chat_actions::now_ms());
+                cx.emit(AppEvent::ComposerSetDraft(draft_text));
+                cx.emit(AppEvent::FocusMainWindow);
+                cx.emit(AppEvent::FocusComposer);
+            } else {
+                if clear_empty_reply {
+                    s.reply_to = None;
+                    s.sync_active_draft(chat_actions::now_ms());
+                }
+                if clear_store_lightbox || was {
+                    cx.emit(AppEvent::FocusMainWindow);
+                }
+            }
             cx.notify();
         });
-        media_cache::release_after_lightbox();
-        let _ = media_cache::flush_dropped_images(cx);
-        self.schedule_post_close_reclaim(cx);
+
+        if clear_store_lightbox || was {
+            media_cache::release_after_lightbox();
+            let _ = media_cache::flush_dropped_images(cx);
+            self.schedule_post_close_reclaim(cx);
+        }
     }
 
     /// Đóng khung chat trả lời đang hiển thị (xoá reply + nháp), giữ nguyên panel phản hồi.
@@ -623,6 +684,7 @@ impl LightboxView {
         chat_actions::clear_reply_and_draft(self.store.clone(), cx);
         self.reply_open = false;
         self.reply_target = None;
+        self.reply_started_in_lightbox = false;
         self.reply_seen_key.clear();
         true
     }
@@ -650,6 +712,7 @@ impl LightboxView {
             chat_actions::clear_reply_and_draft(self.store.clone(), cx);
             self.reply_open = false;
             self.reply_target = None;
+            self.reply_started_in_lightbox = false;
             self.reply_seen_key.clear();
             return true;
         }
@@ -666,16 +729,17 @@ impl LightboxView {
 
     /// Chuyển media: tắt ghim panel phản hồi và đóng khung chat trả lời đang hiển thị.
     fn reset_overlays_for_slide_change(&mut self, cx: &mut Context<Self>) {
-        let had_reply = self.reply_open || self.reply_target.is_some();
+        let had_lb_reply = self.reply_started_in_lightbox && (self.reply_open || self.reply_target.is_some());
         self.reply_open = false;
         self.reply_target = None;
+        self.reply_started_in_lightbox = false;
         self.reply_seen_key.clear();
         self.rail_pinned = false;
         self.rail_expanded = false;
         self.rail_hover_chip = false;
         self.rail_hover_panel = false;
         self.rail_close_seq = self.rail_close_seq.wrapping_add(1);
-        if had_reply {
+        if had_lb_reply {
             chat_actions::clear_reply_and_draft(self.store.clone(), cx);
         }
         if self.store.read(cx).sticker_open {
@@ -982,9 +1046,13 @@ impl Render for LightboxView {
             return div().into_any_element();
         };
 
-        // Tự focus khi Lightbox vừa mở để phím tắt (Esc/←/→/+/−/r) hoạt động tức thì.
-        if !self.was_open {
+        // Tự focus khi Lightbox vừa mở và giữ focus luôn nằm trong cửa sổ lightbox
+        // (nếu vừa bấm nút/vùng không focusable khiến focus thành None) để phím Esc/←/→ luôn hoạt động ngay.
+        let just_opened = !self.was_open;
+        if just_opened {
             self.was_open = true;
+            window.focus(&self.focus_handle, cx);
+        } else if window.focused(cx).is_none() {
             window.focus(&self.focus_handle, cx);
         }
 
@@ -1056,22 +1124,29 @@ impl Render for LightboxView {
                     };
                     if open_in_lb && key != self.reply_seen_key {
                         self.reply_seen_key = key;
-                        self.reply_target = Some(m);
-                        self.reply_open = true;
-                        // Đích trích dẫn thuộc hội thoại của item — chuyển khung chính sang
-                        // đúng hội thoại trước khi soạn để composer gửi đúng chỗ.
-                        if !item.thread_id.is_empty()
-                            && self.store.read(cx).active.as_deref()
-                                != Some(item.thread_id.as_str())
-                        {
-                            chat_actions::select_thread(
-                                self.store.clone(),
-                                item.thread_id.clone(),
-                                cx,
-                            );
+                        if just_opened {
+                            // Trích dẫn đã tồn tại ở khung chat chính trước khi mở ảnh:
+                            // không tự chiếm quyền xoá nháp của khung chính.
+                            self.reply_started_in_lightbox = false;
+                        } else {
+                            self.reply_target = Some(m);
+                            self.reply_open = true;
+                            self.reply_started_in_lightbox = true;
+                            // Đích trích dẫn thuộc hội thoại của item — chuyển khung chính sang
+                            // đúng hội thoại trước khi soạn để composer gửi đúng chỗ.
+                            if !item.thread_id.is_empty()
+                                && self.store.read(cx).active.as_deref()
+                                    != Some(item.thread_id.as_str())
+                            {
+                                chat_actions::select_thread(
+                                    self.store.clone(),
+                                    item.thread_id.clone(),
+                                    cx,
+                                );
+                            }
+                            self.ensure_composer(window, cx);
+                            self.focus_composer(window, cx);
                         }
-                        self.ensure_composer(window, cx);
-                        self.focus_composer(window, cx);
                     }
                 }
                 None => {
@@ -2379,7 +2454,6 @@ impl Render for LightboxView {
                     {
                         let st_reply_dock = self.store.clone();
                         let reply_msg = msg.clone();
-                        let reply_key = format!("{}:{}:{}", msg.id, msg.cli_id, msg.ts);
                         let is_open = self.reply_open;
                         let label = if is_open {
                             t(lang, "Bỏ", "Cancel")
@@ -2416,26 +2490,22 @@ impl Render for LightboxView {
                                 .build(window, cx)
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 if is_open {
+                                    this.reply_started_in_lightbox = false;
                                     chat_actions::clear_reply_and_draft(st_reply_dock.clone(), cx);
                                 } else {
+                                    // Xoá `reply_seen_key` để ngay cả khi ảnh đang được trích dẫn sẵn
+                                    // ở khung chat chính, bấm Bình luận vẫn mở composer trong lightbox.
+                                    this.reply_seen_key.clear();
                                     let m = reply_msg.clone();
-                                    let key = reply_key.clone();
                                     st_reply_dock.update(cx, |s, cx| {
-                                        let cur_key = s.reply_to.as_ref().map(|x| {
-                                            format!("{}:{}:{}", x.id, x.cli_id, x.ts)
-                                        });
-                                        if cur_key.as_deref() == Some(key.as_str()) {
-                                            s.reply_to = None;
-                                        } else {
-                                            s.reply_to = Some(m);
-                                        }
+                                        s.reply_to = Some(m);
                                         cx.notify();
                                     });
                                 }
-                            })
+                            }))
                             .child(icon(
                                 if is_open { IconKind::Close } else { IconKind::Reply },
                                 17.0,
@@ -3355,17 +3425,13 @@ impl Render for LightboxView {
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     cx.stop_propagation();
                     window.prevent_default();
-                    if this.video_fullscreen {
+                    if this.video_fullscreen && window.is_fullscreen() {
                         this.video_fullscreen = false;
-                        if window.is_fullscreen() {
-                            window.toggle_fullscreen();
-                        }
-                        cx.notify();
-                    } else if this.dismiss_overlays_quick(cx) {
-                        // Esc đóng từng lớp overlay (picker sticker/cảm xúc → huỷ reply
-                        // → tắt panel ghim) trước khi đóng hẳn lightbox.
+                        window.toggle_fullscreen();
                         cx.notify();
                     } else {
+                        // Nhấn Esc đóng ngay cửa sổ xem ảnh; mọi bình luận đang soạn tự nhảy
+                        // về ô nhập tin nhắn ở cửa sổ chat chính.
                         this.close(cx);
                     }
                 }
@@ -3518,6 +3584,26 @@ impl Render for LightboxView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LightboxCloseDraftAction {
+    /// Giữ nguyên bình luận/trích dẫn đang soạn và bàn giao sang khung chat chính.
+    HandoffToMain,
+    /// Bình luận được mở trong lightbox nhưng chưa gõ gì: dọn trích dẫn trống.
+    ClearEmptyLightboxReply,
+    /// Không đụng vào nháp/trích dẫn vốn có của khung chat chính.
+    KeepExistingMainState,
+}
+
+fn close_draft_action(has_draft: bool, reply_started_in_lightbox: bool) -> LightboxCloseDraftAction {
+    if !reply_started_in_lightbox {
+        LightboxCloseDraftAction::KeepExistingMainState
+    } else if has_draft {
+        LightboxCloseDraftAction::HandoffToMain
+    } else {
+        LightboxCloseDraftAction::ClearEmptyLightboxReply
+    }
+}
+
 /// Hàm tiện ích dựng `LightboxView` ở tầng gốc của Shell.
 pub fn render_lightbox(view: &Entity<LightboxView>) -> AnyElement {
     view.clone().into_any_element()
@@ -3525,7 +3611,27 @@ pub fn render_lightbox(view: &Entity<LightboxView>) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_lb_zoom, filmstrip_window};
+    use super::{clamp_lb_zoom, close_draft_action, filmstrip_window, LightboxCloseDraftAction};
+
+    #[test]
+    fn close_draft_action_hands_off_active_comment_and_preserves_main_chat_reply() {
+        assert_eq!(
+            close_draft_action(true, true),
+            LightboxCloseDraftAction::HandoffToMain
+        );
+        assert_eq!(
+            close_draft_action(true, false),
+            LightboxCloseDraftAction::KeepExistingMainState
+        );
+        assert_eq!(
+            close_draft_action(false, true),
+            LightboxCloseDraftAction::ClearEmptyLightboxReply
+        );
+        assert_eq!(
+            close_draft_action(false, false),
+            LightboxCloseDraftAction::KeepExistingMainState
+        );
+    }
 
     #[test]
     fn filmstrip_window_centers_and_clamps_smoothly() {

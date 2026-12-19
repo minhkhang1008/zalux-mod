@@ -6353,18 +6353,39 @@ fn render_poll_bubble(
         );
     }
 
+    let mut committed_ids: Vec<i64> = cur
+        .options
+        .iter()
+        .filter(|o| o.voted)
+        .map(|o| o.id)
+        .collect();
+    committed_ids.sort_unstable();
+    committed_ids.dedup();
+    let can_vote_poll = !cur.closed && cur.poll_id > 0;
+    let draft_opt: Option<Vec<i64>> = if can_vote_poll {
+        store.read(cx).poll_draft_votes.get(&pid).cloned()
+    } else {
+        None
+    };
+    let selected_ids: Vec<i64> = draft_opt
+        .clone()
+        .unwrap_or_else(|| committed_ids.clone());
+    let has_pending_vote =
+        can_vote_poll && draft_opt.as_ref().is_some_and(|d| d != &committed_ids);
+
     let mut opts_col = div().flex().flex_col().gap(px(5.0));
     for opt in &cur.options {
         let oid = opt.id;
-        let voted = opt.voted;
+        let is_selected = selected_ids.contains(&oid);
         let pct = if total > 0 {
             ((opt.votes * 100) / total).clamp(0, 100) as f32
         } else {
             0.0
         };
         let st_vote = store.clone();
-        let cur_snapshot = cur.clone();
-        let can_vote = !cur.closed && cur.poll_id > 0;
+        let committed_for_click = committed_ids.clone();
+        let allow_multi = cur.allow_multi;
+        let can_vote = can_vote_poll;
 
         let mut voters_row = div().flex().items_center().pl(px(5.0));
         if !cur.is_anonymous && !opt.voters.is_empty() {
@@ -6380,7 +6401,7 @@ fn render_poll_bubble(
                         .when(ai > 0, |el| el.ml(px(-5.0)))
                         .rounded_full()
                         .border_1()
-                        .border_color(if voted {
+                        .border_color(if is_selected {
                             hexa(0x0b7cff, 0.45)
                         } else {
                             pal.surface2
@@ -6405,32 +6426,30 @@ fn render_poll_bubble(
                 .rounded(px(9.0))
                 .bg(pal.surface2)
                 .border_1()
-                .border_color(if voted { pal.accent2 } else { pal.border })
+                .border_color(if is_selected { pal.accent2 } else { pal.border })
                 .when(can_vote, |el| {
                     el.cursor_pointer()
                         .hover(move |s| s.border_color(pal.accent2))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
-                            let mut ids: Vec<i64> = cur_snapshot
-                                .options
-                                .iter()
-                                .filter(|o| o.voted)
-                                .map(|o| o.id)
-                                .collect();
-                            if cur_snapshot.allow_multi {
-                                if let Some(pos) = ids.iter().position(|x| *x == oid) {
-                                    ids.remove(pos);
-                                } else {
-                                    ids.push(oid);
+                            st_vote.update(cx, |s, cx| {
+                                let next = crate::app::store::next_poll_draft_selection(
+                                    &committed_for_click,
+                                    s.poll_draft_votes.get(&pid).map(Vec::as_slice),
+                                    oid,
+                                    allow_multi,
+                                );
+                                match next {
+                                    Some(ids) => {
+                                        s.poll_draft_votes.insert(pid, ids);
+                                    }
+                                    None => {
+                                        s.poll_draft_votes.remove(&pid);
+                                    }
                                 }
-                            } else {
-                                ids.clear();
-                                if !voted {
-                                    ids.push(oid);
-                                }
-                            }
-                            social_actions::poll_vote_now(st_vote.clone(), pid, ids, cx);
+                                cx.notify();
+                            });
                         })
                 })
                 .child(
@@ -6440,7 +6459,7 @@ fn render_poll_bubble(
                         .bottom_0()
                         .left_0()
                         .w(px(bar_w))
-                        .bg(if voted {
+                        .bg(if opt.voted {
                             pal.accent_soft
                         } else if pal.is_dark {
                             hexa(0xffffff, 0.05)
@@ -6457,22 +6476,33 @@ fn render_poll_bubble(
                         .child(
                             div()
                                 .size(px(16.0))
-                                .rounded_full()
-                                .bg(if voted { pal.accent } else { gpui::transparent_black() })
+                                .when(allow_multi, |el| el.rounded(px(4.5)))
+                                .when(!allow_multi, |el| el.rounded_full())
+                                .bg(if is_selected {
+                                    pal.accent
+                                } else {
+                                    gpui::transparent_black()
+                                })
                                 .border_1()
-                                .border_color(if voted { pal.accent } else { pal.border_strong })
+                                .border_color(if is_selected {
+                                    pal.accent
+                                } else {
+                                    pal.border_strong
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .flex_shrink_0()
-                                .when(voted, |el| el.child(icon(IconKind::Check, 10.0, pal.accent_ink))),
+                                .when(is_selected, |el| {
+                                    el.child(icon(IconKind::Check, 10.0, pal.accent_ink))
+                                }),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_size(px(12.5))
-                                .font_weight(if voted {
+                                .font_weight(if is_selected {
                                     FontWeight::SEMIBOLD
                                 } else {
                                     FontWeight::NORMAL
@@ -6485,7 +6515,7 @@ fn render_poll_bubble(
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if voted { pal.accent_fg } else { pal.muted })
+                                .text_color(if is_selected { pal.accent_fg } else { pal.muted })
                                 .child(opt.votes.to_string()),
                         ),
                 ),
@@ -6532,6 +6562,104 @@ fn render_poll_bubble(
                 .child(cur.question.clone()),
         )
         .child(opts_col)
+        .when(has_pending_vote, |el| {
+            let st_cancel = store.clone();
+            let st_confirm = store.clone();
+            let pending_ids = selected_ids.clone();
+            el.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "poll-pending-bar-{pid}-{}",
+                        msg.ts
+                    ))))
+                    .pt(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.accent_fg)
+                            .child(t(lang, "Chưa xác nhận", "Unconfirmed")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "poll-cancel-{pid}-{}",
+                                        msg.ts
+                                    ))))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .bg(pal.surface2)
+                                    .border_1()
+                                    .border_color(pal.border_strong)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text2)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        st_cancel.update(cx, |s, cx| {
+                                            s.poll_draft_votes.remove(&pid);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(t(lang, "Huỷ", "Cancel")),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "poll-confirm-{pid}-{}",
+                                        msg.ts
+                                    ))))
+                                    .px(px(11.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .bg(pal.accent)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_ink)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.opacity(0.9))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let ids_to_send = st_confirm.update(cx, |s, cx| {
+                                            let ids = s
+                                                .poll_draft_votes
+                                                .remove(&pid)
+                                                .unwrap_or_else(|| pending_ids.clone());
+                                            cx.notify();
+                                            ids
+                                        });
+                                        social_actions::poll_vote_now(
+                                            st_confirm.clone(),
+                                            pid,
+                                            ids_to_send,
+                                            cx,
+                                        );
+                                    })
+                                    .child(t(lang, "Xác nhận", "Confirm")),
+                            ),
+                    ),
+            )
+        })
         .child(
             div()
                 .flex()

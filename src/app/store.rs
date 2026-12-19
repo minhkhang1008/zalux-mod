@@ -27,6 +27,40 @@ pub fn same_group_id(a: &str, b: &str) -> bool {
     !na.is_empty() && na == nb
 }
 
+/// Tính tập phương án bình chọn tạm thời sau khi bấm 1 phương án trong bong bóng chat.
+/// Trả về `None` nếu lựa chọn quay về trùng đúng với trạng thái đã gửi lên server (`committed`).
+pub fn next_poll_draft_selection(
+    committed: &[i64],
+    current_draft: Option<&[i64]>,
+    clicked_oid: i64,
+    allow_multi: bool,
+) -> Option<Vec<i64>> {
+    let mut base: Vec<i64> = current_draft.unwrap_or(committed).to_vec();
+    if allow_multi {
+        if let Some(pos) = base.iter().position(|&id| id == clicked_oid) {
+            base.remove(pos);
+        } else {
+            base.push(clicked_oid);
+        }
+    } else if base.contains(&clicked_oid) {
+        base.clear();
+    } else {
+        base.clear();
+        base.push(clicked_oid);
+    }
+    base.sort_unstable();
+    base.dedup();
+
+    let mut committed_sorted = committed.to_vec();
+    committed_sorted.sort_unstable();
+    committed_sorted.dedup();
+    if base == committed_sorted {
+        None
+    } else {
+        Some(base)
+    }
+}
+
 /// Tra alias theo `uid` rồi `global`.
 pub fn alias_lookup<'a>(map: &'a HashMap<String, String>, uid: &str, global: &str) -> Option<&'a str> {
     [uid, global]
@@ -309,6 +343,8 @@ pub struct AppStore {
     pub poll_detail_modal: Option<api::PollModalState>,
     pub poll_rev: u64,
     pub poll_cache: HashMap<i64, api::PollInfo>,
+    /// Lựa chọn bình chọn đang tạm chọn trong bong bóng chat (chưa bấm Xác nhận).
+    pub poll_draft_votes: HashMap<i64, Vec<i64>>,
     pub hidden_msgs_cache: Vec<api::HiddenMsgItem>,
     pub recalled_msgs: Vec<api::HiddenMsgItem>,
     pub recalled_total: usize,
@@ -590,6 +626,7 @@ impl AppStore {
             poll_detail_modal: None,
             poll_rev: 0,
             poll_cache: HashMap::new(),
+            poll_draft_votes: HashMap::new(),
             hidden_msgs_cache: Vec::new(),
             recalled_msgs: Vec::new(),
             recalled_total: 0,
@@ -1125,6 +1162,9 @@ impl AppStore {
                 self.poll_cache.clear();
             }
         }
+        if info.closed {
+            self.poll_draft_votes.remove(&poll_id);
+        }
         self.poll_cache.insert(poll_id, info);
     }
 
@@ -1173,6 +1213,7 @@ impl AppStore {
         // Replacing each collection also releases its backing allocation.
         self.messages = Default::default();
         self.poll_cache = Default::default();
+        self.poll_draft_votes = Default::default();
         self.pinned = Default::default();
         self.reminders = Default::default();
         self.todos = Default::default();
@@ -1375,6 +1416,7 @@ impl AppStore {
         self.recalled_loading = false;
         self.reveal_hidden_msgs = false;
         self.poll_cache.clear();
+        self.poll_draft_votes.clear();
         self.poll_detail_modal = None;
         self.poll_detail_edit = false;
         self.poll_modal_open = false;
@@ -2141,6 +2183,31 @@ mod draft_tests {
         assert_eq!(s.user_aliases["chat"], "Friend");
         s.reset_account_session_state();
         assert!(!s.background_hibernated);
+    }
+
+    #[test]
+    fn poll_draft_selection_requires_confirm_and_clears_when_reverted() {
+        assert_eq!(next_poll_draft_selection(&[], None, 10, false), Some(vec![10]));
+        assert_eq!(
+            next_poll_draft_selection(&[10], None, 20, false),
+            Some(vec![20])
+        );
+        assert_eq!(
+            next_poll_draft_selection(&[10], Some(&[20]), 10, false),
+            None
+        );
+        assert_eq!(
+            next_poll_draft_selection(&[10], None, 10, false),
+            Some(vec![])
+        );
+        assert_eq!(
+            next_poll_draft_selection(&[10], None, 20, true),
+            Some(vec![10, 20])
+        );
+        assert_eq!(
+            next_poll_draft_selection(&[10], Some(&[10, 20]), 20, true),
+            None
+        );
     }
 
     #[test]

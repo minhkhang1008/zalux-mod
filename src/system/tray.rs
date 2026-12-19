@@ -89,7 +89,17 @@ pub fn unread_total() -> i64 {
 }
 
 pub fn window_focused() -> bool {
-    FOCUSED.load(Ordering::SeqCst)
+    if !FOCUSED.load(Ordering::SeqCst) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app = objc2_app_kit::NSRunningApplication::currentApplication();
+        if app.isHidden() || !app.isActive() {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn tray_available() -> bool {

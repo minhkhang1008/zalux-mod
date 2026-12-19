@@ -480,6 +480,7 @@ pub fn poll_vote_now(store: Entity<AppStore>, poll_id: i64, option_ids: Vec<i64>
         if !s.logged_in {
             return None;
         }
+        s.poll_draft_votes.remove(&poll_id);
         let current = s
             .poll_detail_modal
             .as_ref()
@@ -683,6 +684,7 @@ pub fn poll_lock_now(store: Entity<AppStore>, poll_id: i64, cx: &mut App) {
                         return;
                     }
                     let lang = s.lang();
+                    s.poll_draft_votes.remove(&poll_id);
                     if let Some(cached) = s.poll_cache.get_mut(&poll_id) {
                         cached.closed = true;
                     }

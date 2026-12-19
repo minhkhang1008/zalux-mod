@@ -554,14 +554,321 @@ pub fn init_desktop_notifications() {
     }
 }
 
+/// Gọi sau khi `NSApplication` / vòng lặp GPUI đã khởi động trên luồng chính để chắc chắn
+/// delegate & quyền `UNUserNotificationCenter` được gắn đúng vào tiến trình đang chạy.
+pub fn on_app_launched() {
+    #[cfg(target_os = "macos")]
+    init_desktop_notifications();
+}
+
 pub fn request_notification_permission_if_needed() {
     #[cfg(target_os = "macos")]
     mac::request_permission();
 }
 
+/// Sinh định danh duy nhất cho mỗi thông báo tin nhắn trên macOS (vẫn gom nhóm theo
+/// `threadIdentifier`), tránh việc `UNUserNotificationCenter` âm thầm thay thế mục cũ
+/// trong Notification Center mà không hiện banner mới khi nội dung lặp lại (vd "ok", "[Ảnh]").
+fn unique_message_identifier(thread_id: &str, ts_ms: i64, seq: u64) -> String {
+    format!("zalux-msg-{thread_id}-{ts_ms}-{seq}")
+}
+
+/// Kết quả kiểm tra, gửi thử và tự sửa lỗi thông báo desktop.
+#[derive(Clone, Debug)]
+pub struct NotificationDiagReport {
+    pub ok: bool,
+    pub warning: bool,
+    pub summary: String,
+    pub settings_patched: bool,
+    pub can_open_os_settings: bool,
+}
+
+/// Mở trực tiếp mục Cài đặt Thông báo của hệ điều hành cho Zalux.
+pub fn open_os_notification_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = open::that_detached(
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=io.zalux.ZaluxR",
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = open::that_detached("ms-settings:notifications");
+    }
+}
+
+fn reset_filter_and_sound_state() {
+    if let Ok(mut st) = state().lock() {
+        *st = FilterState::default();
+    }
+    LAST_SOUND_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Gửi thông báo thử nghiệm, tự bắt lỗi cấu hình / quyền hệ thống và tự khắc phục các lỗi
+/// có thể sửa ngay (bật lại cờ thông báo trong app, dọn cooldown/dedupe, gắn lại delegate,
+/// tự xin quyền macOS khi trạng thái là `NotDetermined`).
+///
+/// Chạy trên luồng nền (`spawn_blocking`), không bao giờ chặn luồng UI GPUI.
+pub fn test_and_fix_notifications(lang: crate::i18n::Lang) -> NotificationDiagReport {
+    use crate::i18n::t;
+
+    reset_filter_and_sound_state();
+
+    let mut cfg = window_state::settings();
+    let mut settings_patched = false;
+    let mut fixes: Vec<&str> = Vec::new();
+    if !cfg.notifications {
+        cfg = super::SystemManager::update_shell_settings(json!({ "notifications": true }));
+        settings_patched = true;
+        fixes.push(t(
+            lang,
+            "Đã tự bật Thông báo desktop trong Zalux",
+            "Auto-enabled Desktop notifications in Zalux",
+        ));
+    }
+
+    if cfg.sound {
+        super::sound::play_notification_sound();
+    }
+
+    let title = t(lang, "Zalux · Thông báo thử", "Zalux · Test notification");
+    let body = t(
+        lang,
+        "Thông báo hoạt động bình thường! Bạn sẽ nhận được banner khi có tin nhắn mới.",
+        "Desktop notifications are working! You will see banners for new messages.",
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        mac::install();
+        if !mac::bundled() {
+            return match mac::post_checked(title, body, mac::Payload::Test) {
+                Ok(()) => NotificationDiagReport {
+                    ok: true,
+                    warning: true,
+                    summary: t(
+                        lang,
+                        "Đã gửi qua AppleScript (đang chạy ngoài Zalux.app — hãy mở /Applications/Zalux.app để nhận thông báo gốc macOS).",
+                        "Sent via AppleScript (running outside Zalux.app — launch /Applications/Zalux.app for native macOS notifications).",
+                    )
+                    .to_string(),
+                    settings_patched,
+                    can_open_os_settings: true,
+                },
+                Err(err) => NotificationDiagReport {
+                    ok: false,
+                    warning: false,
+                    summary: format!(
+                        "{}: {err}",
+                        t(
+                            lang,
+                            "Không gửi được vì đang chạy ngoài Zalux.app",
+                            "Failed because app is running outside Zalux.app",
+                        )
+                    ),
+                    settings_patched,
+                    can_open_os_settings: true,
+                },
+            };
+        }
+
+        let mut status = mac::query_settings();
+        if let Some(st) = status {
+            if st.is_not_determined() {
+                match mac::request_permission_blocking() {
+                    Ok(true) => {
+                        fixes.push(t(
+                            lang,
+                            "Đã xin và được cấp quyền thông báo macOS",
+                            "Requested and obtained macOS notification permission",
+                        ));
+                        status = mac::query_settings();
+                    }
+                    Ok(false) => {
+                        return NotificationDiagReport {
+                            ok: false,
+                            warning: false,
+                            summary: t(
+                                lang,
+                                "Bạn vừa từ chối quyền thông báo của Zalux. Hãy bấm 'Mở Cài đặt hệ thống' và bật Cho phép thông báo cho Zalux.",
+                                "Notification permission was denied. Click 'OS Settings' and turn on Allow Notifications for Zalux.",
+                            )
+                            .to_string(),
+                            settings_patched,
+                            can_open_os_settings: true,
+                        };
+                    }
+                    Err(err) => {
+                        return NotificationDiagReport {
+                            ok: false,
+                            warning: false,
+                            summary: format!(
+                                "{}: {err}",
+                                t(
+                                    lang,
+                                    "Lỗi xin quyền thông báo macOS",
+                                    "macOS notification permission error",
+                                )
+                            ),
+                            settings_patched,
+                            can_open_os_settings: true,
+                        };
+                    }
+                }
+            }
+        }
+
+        if let Some(st) = status {
+            if st.is_denied() {
+                return NotificationDiagReport {
+                    ok: false,
+                    warning: false,
+                    summary: t(
+                        lang,
+                        "macOS đang tắt quyền thông báo cho Zalux. Hãy bấm 'Mở Cài đặt hệ thống' → bật Cho phép thông báo (Allow Notifications).",
+                        "macOS has notifications disabled for Zalux. Click 'OS Settings' → turn on Allow Notifications.",
+                    )
+                    .to_string(),
+                    settings_patched,
+                    can_open_os_settings: true,
+                };
+            }
+            if st.banners_disabled() {
+                return NotificationDiagReport {
+                    ok: false,
+                    warning: true,
+                    summary: t(
+                        lang,
+                        "Zalux đã có quyền nhưng kiểu thông báo trên macOS đang đặt là 'Không' (None). Hãy bấm 'Mở Cài đặt hệ thống' và chọn Biểu ngữ (Banners).",
+                        "Zalux is authorized, but macOS alert style is set to 'None'. Click 'OS Settings' and select Banners.",
+                    )
+                    .to_string(),
+                    settings_patched,
+                    can_open_os_settings: true,
+                };
+            }
+        }
+
+        if let Err(first_err) = mac::post_checked(title, body, mac::Payload::Test) {
+            // Thử tự sửa 1 lần bằng cách xin lại quyền (hay gặp sau khi build lại Zalux.app).
+            let _ = mac::request_permission_blocking();
+            if let Err(err) = mac::post_checked(title, body, mac::Payload::Test) {
+                return NotificationDiagReport {
+                    ok: false,
+                    warning: false,
+                    summary: format!(
+                        "{}: {err} ({first_err})",
+                        t(
+                            lang,
+                            "macOS từ chối gửi thông báo",
+                            "macOS rejected notification delivery",
+                        )
+                    ),
+                    settings_patched,
+                    can_open_os_settings: true,
+                };
+            }
+            fixes.push(t(
+                lang,
+                "Đã làm mới đăng ký thông báo macOS",
+                "Refreshed macOS notification registration",
+            ));
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if !fixes.is_empty() {
+            parts.push(fixes.join(" · "));
+        }
+        parts.push(
+            t(
+                lang,
+                "Đã gửi thông báo thử thành công!",
+                "Test notification sent successfully!",
+            )
+            .to_string(),
+        );
+        let warning = !cfg.notify_when_focused;
+        if warning {
+            parts.push(
+                t(
+                    lang,
+                    "Lưu ý: 'Thông báo cả khi đang mở cửa sổ' đang tắt — tin mới chỉ hiện banner khi bạn chuyển sang ứng dụng khác.",
+                    "Note: 'Notify while window is focused' is off — banners only appear when Zalux is in the background.",
+                )
+                .to_string(),
+            );
+        }
+        return NotificationDiagReport {
+            ok: true,
+            warning,
+            summary: parts.join(" "),
+            settings_patched,
+            can_open_os_settings: false,
+        };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut n = notify_rust::Notification::new();
+        #[cfg(target_os = "windows")]
+        n.app_id(WINDOWS_AUMID);
+        n.appname("Zalux").summary(title).body(body);
+        match n.show() {
+            Ok(_) => {
+                let mut parts: Vec<String> = Vec::new();
+                if !fixes.is_empty() {
+                    parts.push(fixes.join(" · "));
+                }
+                parts.push(
+                    t(
+                        lang,
+                        "Đã gửi thông báo thử thành công!",
+                        "Test notification sent successfully!",
+                    )
+                    .to_string(),
+                );
+                let warning = !cfg.notify_when_focused;
+                if warning {
+                    parts.push(
+                        t(
+                            lang,
+                            "Lưu ý: 'Thông báo cả khi đang mở cửa sổ' đang tắt — tin mới chỉ hiện khi chuyển sang ứng dụng khác.",
+                            "Note: 'Notify while window is focused' is off — banners only appear when Zalux is in the background.",
+                        )
+                        .to_string(),
+                    );
+                }
+                NotificationDiagReport {
+                    ok: true,
+                    warning,
+                    summary: parts.join(" "),
+                    settings_patched,
+                    can_open_os_settings: cfg!(target_os = "windows"),
+                }
+            }
+            Err(err) => NotificationDiagReport {
+                ok: false,
+                warning: false,
+                summary: format!(
+                    "{}: {err}",
+                    t(
+                        lang,
+                        "Không gửi được thông báo hệ thống",
+                        "Failed to deliver system notification",
+                    )
+                ),
+                settings_patched,
+                can_open_os_settings: cfg!(target_os = "windows"),
+            },
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn show(req: &NotificationRequest) {
-    mac::post(&req.title, &req.body, mac::Payload::Message(req));
+    if let Err(err) = mac::post_checked(&req.title, &req.body, mac::Payload::Message(req)) {
+        tracing::warn!("[shell] macOS notification failed: {err}");
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -575,7 +882,7 @@ fn show(req: &NotificationRequest) {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{emit_system_event, json, NotificationRequest, OnceLock};
+    use super::{emit_system_event, json, now_ms, unique_message_identifier, NotificationRequest, OnceLock};
     use crate::system::tray;
     use block2::{DynBlock, RcBlock};
     use objc2::{
@@ -587,12 +894,104 @@ mod mac {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
     use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSSet, NSString};
     use objc2_user_notifications::*;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     const CALL_ID: &str = "zalux-incoming-call";
     const CATEGORY: &str = "ZALUX_INCOMING_CALL";
+    static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
+    static CALL_GEN: AtomicU64 = AtomicU64::new(0);
 
-    fn bundled() -> bool {
+    pub(super) fn bundled() -> bool {
         NSBundle::mainBundle().bundleIdentifier().is_some_and(|id| id.length() > 0)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct MacNotifStatus {
+        pub auth: UNAuthorizationStatus,
+        pub alert_setting: UNNotificationSetting,
+        pub alert_style: UNAlertStyle,
+    }
+
+    impl MacNotifStatus {
+        pub(super) fn is_not_determined(self) -> bool {
+            self.auth == UNAuthorizationStatus::NotDetermined
+        }
+        pub(super) fn is_denied(self) -> bool {
+            self.auth == UNAuthorizationStatus::Denied
+        }
+        pub(super) fn banners_disabled(self) -> bool {
+            self.alert_setting == UNNotificationSetting::Disabled
+                || self.alert_style == UNAlertStyle::None
+        }
+    }
+
+    fn format_nserror(error: *mut NSError) -> String {
+        if error.is_null() {
+            return String::new();
+        }
+        // SAFETY: `error` is a valid non-null NSError pointer supplied by Objective-C callback.
+        let err = unsafe { &*error };
+        format!(
+            "{} (code {}): {}",
+            err.domain(),
+            err.code(),
+            err.localizedDescription()
+        )
+    }
+
+    pub(super) fn query_settings() -> Option<MacNotifStatus> {
+        autoreleasepool(|_| {
+            if !bundled() {
+                return None;
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            let done = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+                autoreleasepool(|_| {
+                    // SAFETY: `settings` is a valid non-null UNNotificationSettings instance.
+                    let s = unsafe { settings.as_ref() };
+                    let _ = tx.try_send(MacNotifStatus {
+                        auth: s.authorizationStatus(),
+                        alert_setting: s.alertSetting(),
+                        alert_style: s.alertStyle(),
+                    });
+                });
+            });
+            UNUserNotificationCenter::currentNotificationCenter()
+                .getNotificationSettingsWithCompletionHandler(&done);
+            rx.recv_timeout(Duration::from_secs(3)).ok()
+        })
+    }
+
+    pub(super) fn request_permission_blocking() -> Result<bool, String> {
+        autoreleasepool(|_| {
+            if !bundled() {
+                return Ok(false);
+            }
+            install();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let done = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+                autoreleasepool(|_| {
+                    let res = if !error.is_null() {
+                        Err(format_nserror(error))
+                    } else {
+                        Ok(granted.as_bool())
+                    };
+                    let _ = tx.try_send(res);
+                });
+            });
+            UNUserNotificationCenter::currentNotificationCenter()
+                .requestAuthorizationWithOptions_completionHandler(
+                    UNAuthorizationOptions::Alert
+                        | UNAuthorizationOptions::Sound
+                        | UNAuthorizationOptions::Badge,
+                    &done,
+                );
+            rx.recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|_| Err("Hết thời gian chờ hộp thoại cấp quyền macOS".into()))
+        })
     }
 
     fn call_action(action: &str, group: bool) -> Option<&'static str> {
@@ -628,6 +1027,8 @@ mod mac {
             }
         } else if let Some(thread_id) = value("thread_id").filter(|_| clicked) {
             tray::request_open_thread(thread_id);
+        } else if value("test_noti").is_some() && clicked {
+            tray::request_show_main();
         } else {
             return;
         }
@@ -691,8 +1092,11 @@ mod mac {
     pub(super) fn request_permission() {
         autoreleasepool(|_| {
             if !bundled() { return; }
+            install();
             let done = RcBlock::new(|_granted: Bool, error: *mut NSError| {
-                if !error.is_null() { tracing::warn!("macOS notification authorization failed"); }
+                if !error.is_null() {
+                    tracing::warn!("macOS notification authorization failed: {}", format_nserror(error));
+                }
             });
             UNUserNotificationCenter::currentNotificationCenter()
                 .requestAuthorizationWithOptions_completionHandler(
@@ -703,49 +1107,134 @@ mod mac {
     pub(super) enum Payload<'a> {
         Message(&'a NotificationRequest),
         Call(&'a str, bool),
+        Test,
     }
 
     pub(super) fn post(title: &str, body: &str, payload: Payload<'_>) {
+        if let Err(err) = post_checked(title, body, payload) {
+            tracing::warn!("[shell] macOS notification delivery failed: {err}");
+        }
+    }
+
+    pub(super) fn post_checked(title: &str, body: &str, payload: Payload<'_>) -> Result<(), String> {
         autoreleasepool(|_| {
             if !bundled() {
-                let _ = std::process::Command::new("/usr/bin/osascript")
-                    .args(["-e", "on run argv", "-e",
+                let output = std::process::Command::new("/usr/bin/osascript")
+                    .args([
+                        "-e",
+                        "on run argv",
+                        "-e",
                         "display notification (item 2 of argv) with title (item 1 of argv)",
-                        "-e", "end run", "--", title, body]).status();
-                return;
+                        "-e",
+                        "end run",
+                        "--",
+                        title,
+                        body,
+                    ])
+                    .output()
+                    .map_err(|e| format!("osascript spawn error: {e}"))?;
+                if output.status.success() {
+                    return Ok(());
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    format!("osascript exited with {}", output.status)
+                } else {
+                    stderr
+                });
+            }
+            install();
+            let call_gen_snapshot = matches!(payload, Payload::Call(_, _))
+                .then(|| CALL_GEN.load(Ordering::SeqCst));
+            // Không chặn thông báo cuộc gọi đến tới 15s để hỏi quyền; chỉ tự xin quyền cho tin nhắn/test.
+            if !matches!(payload, Payload::Call(_, _)) {
+                if let Some(st) = query_settings() {
+                    if st.is_not_determined() {
+                        let _ = request_permission_blocking();
+                    }
+                }
             }
             let content = UNMutableNotificationContent::new();
             content.setTitle(&NSString::from_str(title));
             content.setBody(&NSString::from_str(body));
             // Leave sound nil. Zalux owns sound playback and mute preferences.
+            let center = UNUserNotificationCenter::currentNotificationCenter();
             let (id, info) = match payload {
                 Payload::Message(req) => {
                     let thread = NSString::from_str(&req.thread_id);
                     content.setThreadIdentifier(&thread);
-                    (format!("zalux-msg-{}", req.dbus_id), NSDictionary::<NSString, NSString>::from_slices::<NSString>(
-                        &[&NSString::from_str("thread_id")], &[&thread]))
+                    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+                    (
+                        unique_message_identifier(&req.thread_id, now_ms(), seq),
+                        NSDictionary::<NSString, NSString>::from_slices::<NSString>(
+                            &[&NSString::from_str("thread_id")],
+                            &[&thread],
+                        ),
+                    )
                 }
                 Payload::Call(call_id, group) => {
+                    // Dọn banner cuộc gọi cũ trước khi bắn cuộc gọi mới để macOS luôn hiện banner mới.
+                    let ids = NSArray::from_retained_slice(&[NSString::from_str(CALL_ID)]);
+                    center.removePendingNotificationRequestsWithIdentifiers(&ids);
+                    center.removeDeliveredNotificationsWithIdentifiers(&ids);
                     content.setCategoryIdentifier(&NSString::from_str(CATEGORY));
-                    (CALL_ID.to_owned(), NSDictionary::<NSString, NSString>::from_slices::<NSString>(
-                        &[&NSString::from_str("call_id"), &NSString::from_str("is_group")],
-                        &[&NSString::from_str(call_id), &NSString::from_str(if group { "1" } else { "0" })]))
+                    (
+                        CALL_ID.to_owned(),
+                        NSDictionary::<NSString, NSString>::from_slices::<NSString>(
+                            &[&NSString::from_str("call_id"), &NSString::from_str("is_group")],
+                            &[
+                                &NSString::from_str(call_id),
+                                &NSString::from_str(if group { "1" } else { "0" }),
+                            ],
+                        ),
+                    )
+                }
+                Payload::Test => {
+                    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+                    (
+                        format!("zalux-test-{}-{seq}", now_ms()),
+                        NSDictionary::<NSString, NSString>::from_slices::<NSString>(
+                            &[&NSString::from_str("test_noti")],
+                            &[&NSString::from_str("1")],
+                        ),
+                    )
                 }
             };
             // SAFETY: erase immutable dictionary generics. All keys and values are
             // NSString instances, valid property-list objects for userInfo.
-            unsafe { content.setUserInfo(&Retained::cast_unchecked(info)); }
+            unsafe {
+                content.setUserInfo(&Retained::cast_unchecked(info));
+            }
             let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-                &NSString::from_str(&id), &content, None);
-            let done = RcBlock::new(|error: *mut NSError| {
-                if !error.is_null() { tracing::warn!("macOS notification delivery failed"); }
+                &NSString::from_str(&id),
+                &content,
+                None,
+            );
+            let (tx, rx) = mpsc::sync_channel(1);
+            let done = RcBlock::new(move |error: *mut NSError| {
+                autoreleasepool(|_| {
+                    let res = if !error.is_null() {
+                        Err(format_nserror(error))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = tx.try_send(res);
+                });
             });
-            UNUserNotificationCenter::currentNotificationCenter()
-                .addNotificationRequest_withCompletionHandler(&request, Some(&done));
-        });
+            if let Some(gen) = call_gen_snapshot {
+                if CALL_GEN.load(Ordering::SeqCst) != gen {
+                    return Ok(());
+                }
+            }
+            center.addNotificationRequest_withCompletionHandler(&request, Some(&done));
+            rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| {
+                Err("Hết thời gian chờ phản hồi từ macOS Notification Center (3s)".into())
+            })
+        })
     }
 
     pub(super) fn close_call() {
+        CALL_GEN.fetch_add(1, Ordering::SeqCst);
         autoreleasepool(|_| {
             if !bundled() { return; }
             let ids = NSArray::from_retained_slice(&[NSString::from_str(CALL_ID)]);
@@ -1273,5 +1762,14 @@ mod tests {
         // Bật notify_when_focused -> kêu cả trong hội thoại đang mở.
         c.notify_when_focused = true;
         assert!(should_play_incoming_sound(&c, &active_msg, 32_000));
+    }
+
+    #[test]
+    fn unique_message_identifier_prevents_macos_banner_suppression() {
+        let a = unique_message_identifier("t1", 1_700_000_000_000, 1);
+        let b = unique_message_identifier("t1", 1_700_000_000_000, 2);
+        assert_ne!(a, b);
+        assert!(a.starts_with("zalux-msg-t1-"));
+        assert!(b.starts_with("zalux-msg-t1-"));
     }
 }

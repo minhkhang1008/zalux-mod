@@ -1254,6 +1254,25 @@ impl ComposerView {
         }
     }
 
+    /// Đồng bộ nội dung mới nhất trong `TextareaState` về `AppStore` trước khi đóng cửa sổ lightbox.
+    pub fn flush_draft_to_store(&self, cx: &mut App) {
+        let latest = self.draft_input.read(cx).value().to_string();
+        if latest == self.store.read(cx).draft {
+            return;
+        }
+        self.store.update(cx, |s, cx| {
+            let prev = std::mem::replace(&mut s.draft, latest);
+            s.composer_fmt.sync_text_edit(&prev, &s.draft);
+            if s.composer_fmt_open || s.composer_fmt.has_any() {
+                s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+            } else {
+                s.rich_styles_json = None;
+            }
+            s.sync_active_draft(chat_actions::now_ms());
+            cx.notify();
+        });
+    }
+
     fn set_draft_and_focus(&mut self, next: String, window: &mut Window, cx: &mut Context<Self>) {
         let end = next.len();
         self.set_draft_with_cursor_and_focus(next, end, window, cx);
