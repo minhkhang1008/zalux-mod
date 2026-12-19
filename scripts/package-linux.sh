@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build Linux release packages (.rpm, .deb, .AppImage) for Zalux Rush into dist/
+# Build Linux release packages (.rpm, .deb, .AppImage) for Zalux Mod into dist/
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
@@ -21,7 +21,7 @@ BIN="$ROOT_DIR/target/release/zalux-r"
 build_deb() {
   echo "[zalux-pkg] Packaging .deb (${DEB_ARCH})..."
   if command -v cargo-deb >/dev/null 2>&1; then
-    cargo deb --no-build --output "$DIST_DIR/zalux-r_${VERSION}_${DEB_ARCH}.deb"
+    cargo deb --no-build --output "$DIST_DIR/zalux-mod_${VERSION}_${DEB_ARCH}.deb"
   elif command -v dpkg-deb >/dev/null 2>&1; then
     local stage="$DIST_DIR/.stage-deb"
     rm -rf "$stage"
@@ -30,23 +30,23 @@ build_deb() {
       "$stage/usr/share/applications" \
       "$stage/usr/share/metainfo" \
       "$stage/usr/share/icons/hicolor/256x256/apps"
-    install -Dm755 "$BIN" "$stage/usr/bin/zalux-r"
-    install -Dm644 packaging/linux/zalux-r.desktop "$stage/usr/share/applications/zalux-r.desktop"
-    install -Dm644 packaging/linux/io.zalux.ZaluxR.metainfo.xml "$stage/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml"
-    install -Dm644 packaging/linux/io.zalux.ZaluxR.policy "$stage/usr/share/polkit-1/actions/io.zalux.ZaluxR.policy"
-    install -Dm644 assets/zalux.png "$stage/usr/share/icons/hicolor/256x256/apps/zalux-r.png"
+    install -Dm755 "$BIN" "$stage/usr/bin/zalux-mod"
+    install -Dm644 packaging/linux/zalux-mod.desktop "$stage/usr/share/applications/zalux-mod.desktop"
+    install -Dm644 packaging/linux/io.github.minhkhang1008.ZaluxMod.metainfo.xml "$stage/usr/share/metainfo/io.github.minhkhang1008.ZaluxMod.metainfo.xml"
+    install -Dm644 packaging/linux/io.github.minhkhang1008.ZaluxMod.policy "$stage/usr/share/polkit-1/actions/io.github.minhkhang1008.ZaluxMod.policy"
+    install -Dm644 assets/zalux.png "$stage/usr/share/icons/hicolor/256x256/apps/zalux-mod.png"
     cat > "$stage/DEBIAN/control" <<EOF
-Package: zalux-r
+Package: zalux-mod
 Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: ${DEB_ARCH}
-Maintainer: Zalux Contributors
+Maintainer: minhkhang1008 & Zalux Contributors
 Depends: libvulkan1, libwayland-client0, libxkbcommon0
 Recommends: ffmpeg
 Description: Native GPU-accelerated Rust desktop client for Zalo (GPUI)
 EOF
-    dpkg-deb --build --root-owner-group "$stage" "$DIST_DIR/zalux-r_${VERSION}_${DEB_ARCH}.deb"
+    dpkg-deb --build --root-owner-group "$stage" "$DIST_DIR/zalux-mod_${VERSION}_${DEB_ARCH}.deb"
     rm -rf "$stage"
   else
     echo "[zalux-pkg] SKIP .deb: install cargo-deb or dpkg-deb"
@@ -61,8 +61,8 @@ build_rpm() {
     local top="$DIST_DIR/.rpmbuild"
     rm -rf "$top"
     mkdir -p "$top"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-    cat > "$top/SPECS/zalux-r.spec" <<EOF
-Name:           zalux-r
+    cat > "$top/SPECS/zalux-mod.spec" <<EOF
+Name:           zalux-mod
 Version:        ${VERSION}
 Release:        1%{?dist}
 Summary:        Lightweight native Rust desktop client for Zalo
@@ -72,23 +72,23 @@ Recommends:     ffmpeg-free
 %global debug_package %{nil}
 
 %description
-Zalux Rush is a native GPU-accelerated Rust desktop client for Zalo built with GPUI.
+Zalux Mod is a native GPU-accelerated Rust desktop client for Zalo built with GPUI.
 
 %install
-install -Dm755 "$BIN" %{buildroot}/usr/bin/zalux-r
-install -Dm644 "$ROOT_DIR/packaging/linux/zalux-r.desktop" %{buildroot}/usr/share/applications/zalux-r.desktop
-install -Dm644 "$ROOT_DIR/packaging/linux/io.zalux.ZaluxR.metainfo.xml" %{buildroot}/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml
-install -Dm644 "$ROOT_DIR/packaging/linux/io.zalux.ZaluxR.policy" %{buildroot}/usr/share/polkit-1/actions/io.zalux.ZaluxR.policy
-install -Dm644 "$ROOT_DIR/assets/zalux.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/zalux-r.png
+install -Dm755 "$BIN" %{buildroot}/usr/bin/zalux-mod
+install -Dm644 "$ROOT_DIR/packaging/linux/zalux-mod.desktop" %{buildroot}/usr/share/applications/zalux-mod.desktop
+install -Dm644 "$ROOT_DIR/packaging/linux/io.github.minhkhang1008.ZaluxMod.metainfo.xml" %{buildroot}/usr/share/metainfo/io.github.minhkhang1008.ZaluxMod.metainfo.xml
+install -Dm644 "$ROOT_DIR/packaging/linux/io.github.minhkhang1008.ZaluxMod.policy" %{buildroot}/usr/share/polkit-1/actions/io.github.minhkhang1008.ZaluxMod.policy
+install -Dm644 "$ROOT_DIR/assets/zalux.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/zalux-mod.png
 
 %files
-/usr/bin/zalux-r
-/usr/share/applications/zalux-r.desktop
-/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml
-/usr/share/polkit-1/actions/io.zalux.ZaluxR.policy
-/usr/share/icons/hicolor/256x256/apps/zalux-r.png
+/usr/bin/zalux-mod
+/usr/share/applications/zalux-mod.desktop
+/usr/share/metainfo/io.github.minhkhang1008.ZaluxMod.metainfo.xml
+/usr/share/polkit-1/actions/io.github.minhkhang1008.ZaluxMod.policy
+/usr/share/icons/hicolor/256x256/apps/zalux-mod.png
 EOF
-    rpmbuild --define "_topdir $top" -bb "$top/SPECS/zalux-r.spec"
+    rpmbuild --define "_topdir $top" -bb "$top/SPECS/zalux-mod.spec"
     find "$top/RPMS" -name '*.rpm' -exec cp -f {} "$DIST_DIR/" \;
     rm -rf "$top"
   else
@@ -98,27 +98,27 @@ EOF
 
 build_appimage() {
   echo "[zalux-pkg] Packaging .AppImage (${ARCH})..."
-  local appdir="$DIST_DIR/Zalux.AppDir"
+  local appdir="$DIST_DIR/ZaluxMod.AppDir"
   rm -rf "$appdir"
   mkdir -p "$appdir/usr/bin" \
     "$appdir/usr/share/applications" \
     "$appdir/usr/share/metainfo" \
     "$appdir/usr/share/icons/hicolor/256x256/apps"
-  install -Dm755 "$BIN" "$appdir/usr/bin/zalux-r"
-  install -Dm644 packaging/linux/zalux-r.desktop "$appdir/zalux-r.desktop"
-  install -Dm644 packaging/linux/zalux-r.desktop "$appdir/usr/share/applications/zalux-r.desktop"
-  install -Dm644 packaging/linux/io.zalux.ZaluxR.metainfo.xml "$appdir/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml"
-  install -Dm644 assets/zalux.png "$appdir/zalux-r.png"
-  install -Dm644 assets/zalux.png "$appdir/usr/share/icons/hicolor/256x256/apps/zalux-r.png"
+  install -Dm755 "$BIN" "$appdir/usr/bin/zalux-mod"
+  install -Dm644 packaging/linux/zalux-mod.desktop "$appdir/zalux-mod.desktop"
+  install -Dm644 packaging/linux/zalux-mod.desktop "$appdir/usr/share/applications/zalux-mod.desktop"
+  install -Dm644 packaging/linux/io.github.minhkhang1008.ZaluxMod.metainfo.xml "$appdir/usr/share/metainfo/io.github.minhkhang1008.ZaluxMod.metainfo.xml"
+  install -Dm644 assets/zalux.png "$appdir/zalux-mod.png"
+  install -Dm644 assets/zalux.png "$appdir/usr/share/icons/hicolor/256x256/apps/zalux-mod.png"
   cat > "$appdir/AppRun" <<'EOF'
 #!/usr/bin/env bash
 HERE="$(dirname "$(readlink -f "$0")")"
-exec "$HERE/usr/bin/zalux-r" "$@"
+exec "$HERE/usr/bin/zalux-mod" "$@"
 EOF
   chmod +x "$appdir/AppRun"
 
   if command -v appimagetool >/dev/null 2>&1; then
-    ARCH="$ARCH" appimagetool "$appdir" "$DIST_DIR/Zalux-${VERSION}-${ARCH}.AppImage"
+    ARCH="$ARCH" appimagetool "$appdir" "$DIST_DIR/Zalux-Mod-${VERSION}-${ARCH}.AppImage"
     rm -rf "$appdir"
   else
     echo "[zalux-pkg] AppDir staged at $appdir (install appimagetool to finalize .AppImage)"

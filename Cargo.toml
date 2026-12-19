@@ -10,9 +10,9 @@ exclude = [
 
 [package]
 name = "zalux-r"
-version = "1.3.1"
+version = "1.3.2"
 edition = "2021"
-description = "Zalux Rush - native desktop client for Zalo"
+description = "Zalux Mod - native desktop client for Zalo (fork of zalux-r)"
 license = "GPL-3.0-only"
 authors = ["Zalux Contributors"]
 repository = "https://github.com/minhkhang1008/zalux-mod"
@@ -86,31 +86,32 @@ windows-sys = { version = "0.61", features = [
 embed-resource = "3.0"
 
 [package.metadata.deb]
-name = "zalux-r"
-maintainer = "Zalux Contributors"
+name = "zalux-mod"
+maintainer = "minhkhang1008 & Zalux Contributors"
 section = "net"
 priority = "optional"
 depends = "$auto, libvulkan1, libwayland-client0, libxkbcommon0"
 recommends = "ffmpeg"
 extended-description = """\
-Zalux Rush is a native GPU-accelerated Rust desktop client for Zalo built with GPUI, \
+Zalux Mod is a community fork of Zalux, a native GPU-accelerated Rust desktop client for Zalo built with GPUI, \
 supporting smooth native rendering, 1-1 & group audio/video calls, sync-v2 history, \
 ZStyle/RTF messages, interactive polls, and floating incoming call alerts."""
 assets = [
-    ["target/release/zalux-r", "usr/bin/zalux-r", "755"],
-    ["packaging/linux/zalux-r.desktop", "usr/share/applications/zalux-r.desktop", "644"],
-    ["packaging/linux/io.zalux.ZaluxR.metainfo.xml", "usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml", "644"],
-    ["packaging/linux/io.zalux.ZaluxR.policy", "usr/share/polkit-1/actions/io.zalux.ZaluxR.policy", "644"],
-    ["assets/zalux.png", "usr/share/icons/hicolor/256x256/apps/zalux-r.png", "644"],
+    ["target/release/zalux-r", "usr/bin/zalux-mod", "755"],
+    ["packaging/linux/zalux-mod.desktop", "usr/share/applications/zalux-mod.desktop", "644"],
+    ["packaging/linux/io.github.minhkhang1008.ZaluxMod.metainfo.xml", "usr/share/metainfo/io.github.minhkhang1008.ZaluxMod.metainfo.xml", "644"],
+    ["packaging/linux/io.github.minhkhang1008.ZaluxMod.policy", "usr/share/polkit-1/actions/io.github.minhkhang1008.ZaluxMod.policy", "644"],
+    ["assets/zalux.png", "usr/share/icons/hicolor/256x256/apps/zalux-mod.png", "644"],
 ]
 
 [package.metadata.generate-rpm]
+name = "zalux-mod"
 assets = [
-    { source = "target/release/zalux-r", dest = "/usr/bin/zalux-r", mode = "755" },
-    { source = "packaging/linux/zalux-r.desktop", dest = "/usr/share/applications/zalux-r.desktop", mode = "644" },
-    { source = "packaging/linux/io.zalux.ZaluxR.metainfo.xml", dest = "/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml", mode = "644" },
-    { source = "packaging/linux/io.zalux.ZaluxR.policy", dest = "/usr/share/polkit-1/actions/io.zalux.ZaluxR.policy", mode = "644" },
-    { source = "assets/zalux.png", dest = "/usr/share/icons/hicolor/256x256/apps/zalux-r.png", mode = "644" },
+    { source = "target/release/zalux-r", dest = "/usr/bin/zalux-mod", mode = "755" },
+    { source = "packaging/linux/zalux-mod.desktop", dest = "/usr/share/applications/zalux-mod.desktop", mode = "644" },
+    { source = "packaging/linux/io.github.minhkhang1008.ZaluxMod.metainfo.xml", dest = "/usr/share/metainfo/io.github.minhkhang1008.ZaluxMod.metainfo.xml", mode = "644" },
+    { source = "packaging/linux/io.github.minhkhang1008.ZaluxMod.policy", dest = "/usr/share/polkit-1/actions/io.github.minhkhang1008.ZaluxMod.policy", mode = "644" },
+    { source = "assets/zalux.png", dest = "/usr/share/icons/hicolor/256x256/apps/zalux-mod.png", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.requires]

@@ -4,7 +4,7 @@
 > Không Electron · Không WebView · Một tệp thực thi gọn nhẹ cho **Windows · macOS · Linux**.
 
 > [!NOTE]
-> **Ghi nhận nguồn gốc & Bản quyền:** Đây là bản **fork/mod cộng đồng** của [`@minhkhang1008`](https://github.com/minhkhang1008) phát triển dựa trên mã nguồn gốc [**Zalux (`todo-laterx/zalux-r`)**](https://github.com/todo-laterx/zalux-r) theo giấy phép **GNU GPL v3.0 (`GPL-3.0-only`)**. Đây **không phải** bản phát hành chính thức của dự án Zalux gốc. Nếu bạn đóng gói và phân phối các tệp cài đặt nhị phân công khai từ bản mod này, vui lòng tuân thủ [TRADEMARK.md](TRADEMARK.md) (đổi tên hiển thị ứng dụng, `app_id` và biểu tượng riêng).
+> **Ghi nhận nguồn gốc & Bản quyền:** Đây là bản **fork/mod cộng đồng** của [`@minhkhang1008`](https://github.com/minhkhang1008) phát triển dựa trên mã nguồn gốc [**Zalux (`todo-laterx/zalux-r`)**](https://github.com/todo-laterx/zalux-r) theo giấy phép **GNU GPL v3.0 (`GPL-3.0-only`)**. Đây **không phải** bản phát hành chính thức của dự án Zalux gốc. Theo [TRADEMARK.md](TRADEMARK.md), bản mod đã dùng tên hiển thị **Zalux Mod**, mã định danh `io.github.minhkhang1008.ZaluxMod` và biểu tượng riêng.
 
 [**Dự án gốc (`todo-laterx/zalux-r`)**](https://github.com/todo-laterx/zalux-r) · [**Tải về bản Mod**](https://github.com/minhkhang1008/zalux-mod/releases/latest) · [**Ghi chú phát hành**](https://github.com/minhkhang1008/zalux-mod/releases) · [**Lộ trình (Roadmap)**](ROADMAP.md) · [**Triết lý UI/UX**](docs/DESIGN_PHILOSOPHY.md)
 
@@ -55,11 +55,11 @@ Tải bản Mod tại [**GitHub Releases (`minhkhang1008/zalux-mod`)**](https://
 
 | Hệ điều hành | Đồ họa GPU | Gói cài đặt | Tự động cập nhật |
 |---|---|---|---|
-| **Windows** (10 1903+ / 11 x64) | DirectX GPUI | `Zalux-Setup-x64.exe` (Cài đặt) · `zalux-r-windows-x64.zip` (Portable) | Hỗ trợ trực tiếp |
-| **macOS** (Apple Silicon & Intel) | Metal GPUI | `Zalux-macos-arm64.dmg` · `Zalux-macos-x64.dmg` · `.app.tar.gz` | Hỗ trợ trực tiếp |
-| **Linux** (x86_64 · Wayland & X11) | Vulkan GPUI | `Zalux-*-x86_64.AppImage` · `.deb` (Ubuntu/Debian) · `.rpm` (Fedora) | Hỗ trợ trực tiếp trên `.AppImage` |
+| **Windows** (10 1903+ / 11 x64) | DirectX GPUI | `Zalux-Mod-Setup-x64.exe` (Cài đặt) · `zalux-mod-windows-x64.zip` (Portable) | Hỗ trợ trực tiếp |
+| **macOS** (Apple Silicon & Intel) | Metal GPUI | `Zalux-Mod-macos-arm64.dmg` · `Zalux-Mod-macos-x64.dmg` · `.app.tar.gz` | Hỗ trợ trực tiếp |
+| **Linux** (x86_64 · Wayland & X11) | Vulkan GPUI | `Zalux-Mod-*-x86_64.AppImage` · `.deb` (Ubuntu/Debian) · `.rpm` (Fedora) | Hỗ trợ trực tiếp trên `.AppImage` |
 
-> **Linux gặp màn hình đen?** Thoát hẳn Zalux từ khay hệ thống rồi thử `zalux-r --lavapipe` (với AppImage, thêm `--lavapipe` sau tên tệp). Chế độ này cần Mesa Lavapipe và có thể dùng nhiều CPU hơn. Mở lại như bình thường để dùng GPU. Nếu đã đặt `VK_DRIVER_FILES` hoặc `VK_ICD_FILENAMES`, Zalux giữ cấu hình đó.
+> **Linux gặp màn hình đen?** Thoát hẳn Zalux Mod từ khay hệ thống rồi thử `zalux-mod --lavapipe` (với AppImage, thêm `--lavapipe` sau tên tệp). Chế độ này cần Mesa Lavapipe và có thể dùng nhiều CPU hơn. Mở lại như bình thường để dùng GPU. Nếu đã đặt `VK_DRIVER_FILES` hoặc `VK_ICD_FILENAMES`, Zalux Mod giữ cấu hình đó.
 
 > **Lưu ý Windows:** Zalux yêu cầu tối thiểu **Windows 10 phiên bản 1903 (build 18362)** trở lên (hoặc Windows 11 x64) do GPUI sử dụng API DPI `GetSystemMetricsForDpi` (từ Windows 10 1607) và thư viện ICU tích hợp sẵn của hệ điều hành (từ 1903). Các bản đời cũ hơn như Windows 10 LTSC 2015 (1507) hiện chưa được hỗ trợ.
 

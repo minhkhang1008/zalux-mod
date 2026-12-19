@@ -308,7 +308,7 @@ pub fn push_toast(store: Entity<AppStore>, toast: DesktopToastPayload, cx: &mut 
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
-        app_id: Some("zalux-r-notification".to_string()),
+        app_id: Some("zalux-mod-notification".to_string()),
         ..Default::default()
     };
     let opening = cx.open_window(options, move |window, cx| {

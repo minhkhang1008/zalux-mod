@@ -51,9 +51,9 @@ pub enum InstallKind {
     LinuxAppImage(PathBuf),
     /// Binary chạy độc lập nằm trong thư mục user có quyền ghi (Linux portable hoặc Windows `.exe`).
     PortableBinary(PathBuf),
-    /// Cài đặt cấp hệ thống (vd `/usr/bin/zalux-r` từ `.deb`/`.rpm`/AUR) — không tự ghi đè.
+    /// Cài đặt cấp hệ thống (vd `/usr/bin/zalux-mod` từ `.deb`/`.rpm`/AUR) — không tự ghi đè.
     SystemPackage,
-    /// macOS chạy bên trong bundle `Zalux.app`.
+    /// macOS chạy bên trong bundle `Zalux Mod.app`.
     MacAppBundle(PathBuf),
 }
 
@@ -292,7 +292,7 @@ pub fn detect_install_kind() -> InstallKind {
 
 #[cfg(target_os = "macos")]
 fn find_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
-    // .../Zalux.app/Contents/MacOS/zalux-r -> .../Zalux.app
+    // .../Zalux Mod.app/Contents/MacOS/zalux-r -> .../Zalux Mod.app
     let macos_dir = exe.parent()?;
     if macos_dir.file_name()?.to_str()? != "MacOS" {
         return None;
@@ -1067,7 +1067,7 @@ fn apply_macos_bundle_swap_and_relaunch(
                 .map(|e| e.path())
                 .find(|p| p.extension().and_then(|x| x.to_str()) == Some("app"))
         })
-        .ok_or_else(|| "Không tìm thấy Zalux.app trong gói cập nhật".to_string())?;
+        .ok_or_else(|| "Không tìm thấy Zalux Mod.app trong gói cập nhật".to_string())?;
 
     // Ưu tiên đổi chỗ Contents (giữ danh tính bundle); khác ổ đĩa (EXDEV) thì rơi về cách
     // rename cả bundle sang `.old` như trước. Backup chỉ xoá sau khi lên lịch mở lại xong,
@@ -1082,15 +1082,15 @@ fn apply_macos_bundle_swap_and_relaunch(
             let backup = append_suffix(bundle_path, ".old");
             let _ = fs::remove_dir_all(&backup);
             fs::rename(bundle_path, &backup)
-                .map_err(|e| format!("Không thể dự phòng Zalux.app cũ: {e}"))?;
+                .map_err(|e| format!("Không thể dự phòng Zalux Mod.app cũ: {e}"))?;
             if let Err(err) = fs::rename(&new_bundle, bundle_path) {
                 let _ = fs::rename(&backup, bundle_path);
-                return Err(format!("Không thể thay thế Zalux.app mới: {err}"));
+                return Err(format!("Không thể thay thế Zalux Mod.app mới: {err}"));
             }
             MacSwap::Renamed { backup }
         }
         Err(e) => {
-            return Err(format!("Không thể thay thế nội dung Zalux.app: {e}"));
+            return Err(format!("Không thể thay thế nội dung Zalux Mod.app: {e}"));
         }
     };
 
@@ -1125,9 +1125,9 @@ fn apply_macos_bundle_swap_and_relaunch(
             };
             let _ = fs::remove_dir_all(&extract_dir);
             match rollback {
-                Ok(()) => Err(format!("Không thể lên lịch mở lại Zalux: {err}")),
+                Ok(()) => Err(format!("Không thể lên lịch mở lại Zalux Mod: {err}")),
                 Err(rb) => Err(format!(
-                    "Không thể lên lịch mở lại Zalux ({err}) hoặc khôi phục bản cũ ({rb})"
+                    "Không thể lên lịch mở lại Zalux Mod ({err}) hoặc khôi phục bản cũ ({rb})"
                 )),
             }
         }
@@ -1233,7 +1233,7 @@ mod tests {
             "pub_date": "2026-12-09T12:00:00Z",
             "platforms": {
                 "linux-x86_64-appimage": {
-                    "url": "https://github.com/minhkhang1008/zalux-mod/releases/download/v2.1.0/Zalux-2.1.0-x86_64.AppImage",
+                    "url": "https://github.com/minhkhang1008/zalux-mod/releases/download/v2.1.0/Zalux-Mod-2.1.0-x86_64.AppImage",
                     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     "sig": "AAAA",
                     "size": 25000000

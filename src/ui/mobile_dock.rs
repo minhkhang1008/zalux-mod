@@ -1129,7 +1129,7 @@ impl Render for MobileDockView {
 
         // Nút Avatar (thay cho bánh răng Cài đặt): có chấm xanh online + chấm cập nhật nếu có.
         let display_name = if me_name.trim().is_empty() {
-            "Zalux".to_string()
+            "Zalux Mod".to_string()
         } else {
             me_name.clone()
         };

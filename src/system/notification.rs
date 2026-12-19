@@ -420,14 +420,14 @@ fn show(req: &NotificationRequest) {
 
     let open_lbl = crate::i18n::tr("Mở hội thoại", "Open chat");
     let mut n = Notification::new();
-    n.appname("Zalux")
+    n.appname("Zalux Mod")
         .summary(&req.title)
         .body(&req.body)
         .hint(Hint::Category("im.received".to_string()))
-        .hint(Hint::DesktopEntry("zalux-r".to_string()))
+        .hint(Hint::DesktopEntry("zalux-mod".to_string()))
         .id(req.dbus_id)
         // Đăng ký cả "default" (click trực tiếp vào body notification) và "open-thread"
-        // (nút hành động) để bấm bất kỳ đâu cũng mở hội thoại và nổi Zalux lên trước.
+        // (nút hành động) để bấm bất kỳ đâu cũng mở hội thoại và nổi Zalux Mod lên trước.
         .action("default", open_lbl)
         .action("open-thread", open_lbl);
 
@@ -448,13 +448,13 @@ fn show(req: &NotificationRequest) {
     }
 }
 
-/// AppUserModelID cố định của Zalux trên Windows (dùng chung cho HKCU registry,
+/// AppUserModelID cố định của Zalux Mod trên Windows (dùng chung cho HKCU registry,
 /// shortcut Start Menu Inno Setup và Windows Toast notifications).
 #[cfg(target_os = "windows")]
-pub const WINDOWS_AUMID: &str = "me.zalux.desktop";
+pub const WINDOWS_AUMID: &str = "io.github.minhkhang1008.ZaluxMod";
 
-/// Đăng ký AppUserModelID trong HKCU (`Software\Classes\AppUserModelId\me.zalux.desktop`)
-/// với `DisplayName = "Zalux"` + `IconUri` trỏ tới `zalux.png` và gọi
+/// Đăng ký AppUserModelID trong HKCU (`Software\Classes\AppUserModelId\io.github.minhkhang1008.ZaluxMod`)
+/// với `DisplayName = "Zalux Mod"` + `IconUri` trỏ tới `zalux.png` và gọi
 /// `SetCurrentProcessExplicitAppUserModelID`. Không cần quyền quản trị, hoạt động cho cả
 /// bản cài đặt Setup lẫn bản Portable `.zip`.
 #[cfg(target_os = "windows")]
@@ -471,9 +471,10 @@ pub fn ensure_windows_aumid_registered() {
 
     let data_dir = super::window_state::shell_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
-    let icon_path = data_dir.join("zalux.png");
-    if !icon_path.is_file() {
-        let _ = std::fs::write(&icon_path, include_bytes!("../../assets/zalux.png"));
+    let icon_path = data_dir.join("zalux-mod.png");
+    let icon_bytes = include_bytes!("../../assets/zalux.png");
+    if std::fs::read(&icon_path).ok().as_deref() != Some(icon_bytes.as_slice()) {
+        let _ = std::fs::write(&icon_path, icon_bytes);
     }
 
     let subkey = to_wide(&format!(
@@ -508,7 +509,7 @@ pub fn ensure_windows_aumid_registered() {
                 );
             }
         };
-        set_sz("DisplayName", "Zalux");
+        set_sz("DisplayName", "Zalux Mod");
         if let Some(icon_str) = icon_path.to_str() {
             set_sz("IconUri", icon_str);
         }
@@ -533,7 +534,7 @@ fn show(req: &NotificationRequest) {
 
     let mut n = Notification::new();
     n.app_id(WINDOWS_AUMID)
-        .appname("Zalux")
+        .appname("Zalux Mod")
         .summary(&req.title)
         .body(&req.body);
 
@@ -589,12 +590,12 @@ pub struct NotificationDiagReport {
     pub can_open_os_settings: bool,
 }
 
-/// Mở trực tiếp mục Cài đặt Thông báo của hệ điều hành cho Zalux.
+/// Mở trực tiếp mục Cài đặt Thông báo của hệ điều hành cho Zalux Mod.
 pub fn open_os_notification_settings() {
     #[cfg(target_os = "macos")]
     {
         let _ = open::that_detached(
-            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=io.zalux.ZaluxR",
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=io.github.minhkhang1008.ZaluxMod",
         );
     }
     #[cfg(target_os = "windows")]
@@ -628,8 +629,8 @@ pub fn test_and_fix_notifications(lang: crate::i18n::Lang) -> NotificationDiagRe
         settings_patched = true;
         fixes.push(t(
             lang,
-            "Đã tự bật Thông báo desktop trong Zalux",
-            "Auto-enabled Desktop notifications in Zalux",
+            "Đã tự bật Thông báo desktop trong Zalux Mod",
+            "Auto-enabled Desktop notifications in Zalux Mod",
         ));
     }
 
@@ -637,7 +638,7 @@ pub fn test_and_fix_notifications(lang: crate::i18n::Lang) -> NotificationDiagRe
         super::sound::play_notification_sound();
     }
 
-    let title = t(lang, "Zalux · Thông báo thử", "Zalux · Test notification");
+    let title = t(lang, "Zalux Mod · Thông báo thử", "Zalux Mod · Test notification");
     let body = t(
         lang,
         "Thông báo hoạt động bình thường! Bạn sẽ nhận được banner khi có tin nhắn mới.",
@@ -692,7 +693,7 @@ pub fn test_and_fix_notifications(lang: crate::i18n::Lang) -> NotificationDiagRe
                 t(
                     lang,
                     "Lưu ý: 'Thông báo cả khi đang mở cửa sổ' đang tắt — tin mới chỉ hiện banner khi bạn chuyển sang ứng dụng khác.",
-                    "Note: 'Notify while window is focused' is off — banners only appear when Zalux is in the background.",
+                    "Note: 'Notify while window is focused' is off — banners only appear when Zalux Mod is in the background.",
                 )
                 .to_string(),
             );
@@ -722,7 +723,7 @@ pub fn test_and_fix_notifications(lang: crate::i18n::Lang) -> NotificationDiagRe
         let mut n = notify_rust::Notification::new();
         #[cfg(target_os = "windows")]
         n.app_id(WINDOWS_AUMID);
-        n.appname("Zalux").summary(title).body(body);
+        n.appname("Zalux Mod").summary(title).body(body);
         match n.show() {
             Ok(_) => {
                 let mut parts: Vec<String> = Vec::new();
@@ -743,7 +744,7 @@ pub fn test_and_fix_notifications(lang: crate::i18n::Lang) -> NotificationDiagRe
                         t(
                             lang,
                             "Lưu ý: 'Thông báo cả khi đang mở cửa sổ' đang tắt — tin mới chỉ hiện khi chuyển sang ứng dụng khác.",
-                            "Note: 'Notify while window is focused' is off — banners only appear when Zalux is in the background.",
+                            "Note: 'Notify while window is focused' is off — banners only appear when Zalux Mod is in the background.",
                         )
                         .to_string(),
                     );
@@ -794,7 +795,7 @@ fn emit_desktop_toast(req: &NotificationRequest, msg: &IncomingMessage) {
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn show(req: &NotificationRequest) {
     let _ = notify_rust::Notification::new()
-        .appname("Zalux")
+        .appname("Zalux Mod")
         .summary(&req.title)
         .body(&req.body)
         .show();
@@ -1028,7 +1029,7 @@ mod mac {
             let content = UNMutableNotificationContent::new();
             content.setTitle(&NSString::from_str(title));
             content.setBody(&NSString::from_str(body));
-            // Leave sound nil. Zalux owns sound playback and mute preferences.
+            // Leave sound nil. Zalux Mod owns sound playback and mute preferences.
             let center = UNUserNotificationCenter::currentNotificationCenter();
             let (id, info) = match payload {
                 Payload::Call(call_id, group) => {
@@ -1152,14 +1153,14 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             let accept_lbl = crate::i18n::t(lang, "Nghe máy", "Answer");
             let decline_lbl = crate::i18n::t(lang, "Từ chối", "Decline");
             let mut n = Notification::new();
-            n.appname("Zalux")
+            n.appname("Zalux Mod")
                 .summary(&title)
                 .body(body)
                 .id(INCOMING_CALL_NOTIF_ID)
                 .timeout(Timeout::Never)
                 .hint(Hint::Urgency(Urgency::Critical))
                 .hint(Hint::Category("call.incoming".to_string()))
-                .hint(Hint::DesktopEntry("zalux-r".to_string()))
+                .hint(Hint::DesktopEntry("zalux-mod".to_string()))
                 .hint(Hint::Resident(true))
                 .action("accept", accept_lbl)
                 .action("decline", decline_lbl);
@@ -1229,7 +1230,7 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             );
             let mut n = notify_rust::Notification::new();
             n.app_id(WINDOWS_AUMID);
-            n.appname("Zalux").summary(&title).body(body);
+            n.appname("Zalux Mod").summary(&title).body(body);
             if let Ok(handle) = n.show() {
                 let _ = handle.wait_for_response(|resp: &notify_rust::NotificationResponse| {
                     if matches!(
@@ -1266,7 +1267,7 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
                 "Open the floating call window to answer or decline.",
             );
             let _ = notify_rust::Notification::new()
-                .appname("Zalux")
+                .appname("Zalux Mod")
                 .summary(&title)
                 .body(body)
                 .show();
@@ -1284,7 +1285,7 @@ pub fn close_incoming_call_notification() {
             use notify_rust::{Notification, Timeout};
             // Gửi replace nhanh với timeout 1ms để đóng sạch banner Critical trên mọi DE.
             let _ = Notification::new()
-                .appname("Zalux")
+                .appname("Zalux Mod")
                 .id(INCOMING_CALL_NOTIF_ID)
                 .summary("")
                 .body("")

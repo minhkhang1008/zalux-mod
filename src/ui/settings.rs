@@ -1,4 +1,4 @@
-//! Hộp thoại Thiết lập Zalux trên GPUI (5 tab:
+//! Hộp thoại Thiết lập Zalux Mod trên GPUI (5 tab:
 //! Chung · Riêng tư · Âm thanh · Phản hồi nhanh · Hệ thống) + modal Đồng bộ lịch sử.
 
 mod font_picker;
@@ -4080,8 +4080,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Vẫn bắn thông báo khi Zalux đang hiện phía trước",
-                    "Send alerts even when Zalux is in foreground",
+                    "Vẫn bắn thông báo khi Zalux Mod đang hiện phía trước",
+                    "Send alerts even when Zalux Mod is in foreground",
                 ),
                 cfg.notify_when_focused,
                 !cfg.notifications,
@@ -4560,8 +4560,8 @@ impl SettingsModalView {
             } else {
                 t(
                     lang,
-                    "Bảo vệ Zalux bằng mã PIN, lưu cục bộ trên thiết bị này.",
-                    "Protect Zalux with a PIN stored locally on this device.",
+                    "Bảo vệ Zalux Mod bằng mã PIN, lưu cục bộ trên thiết bị này.",
+                    "Protect Zalux Mod with a PIN stored locally on this device.",
                 )
             };
             let icon_badge = |kind: IconKind, size: f32| {
@@ -4686,8 +4686,8 @@ impl SettingsModalView {
                                         .text_color(pal.muted)
                                         .child(t(
                                             lang,
-                                            "Khoá khi không thao tác trong Zalux",
-                                            "Lock after inactivity in Zalux",
+                                            "Khoá khi không thao tác trong Zalux Mod",
+                                            "Lock after inactivity in Zalux Mod",
                                         )),
                                 ),
                         )
@@ -4896,8 +4896,8 @@ impl SettingsModalView {
                             .text_color(pal.text2)
                             .child(t(
                                 lang,
-                                "Các tuỳ chọn trên chỉ áp dụng cục bộ trong Zalux trên máy tính, không đổi cài đặt Zalo điện thoại.",
-                                "The shields above apply locally inside Zalux on desktop without modifying your Zalo mobile settings.",
+                                "Các tuỳ chọn trên chỉ áp dụng cục bộ trong Zalux Mod trên máy tính, không đổi cài đặt Zalo điện thoại.",
+                                "The shields above apply locally inside Zalux Mod on desktop without modifying your Zalo mobile settings.",
                             )),
                     ),
             )
@@ -6000,7 +6000,7 @@ impl SettingsModalView {
                                             .text_size(px(14.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text)
-                                            .child("Zalux"),
+                                            .child("Zalux Mod"),
                                     )
                                     .child(pill_badge(
                                         format!(
@@ -6166,8 +6166,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Tự mở Zalux khi bạn đăng nhập máy tính",
-                    "Launch Zalux automatically when you sign in",
+                    "Tự mở Zalux Mod khi bạn đăng nhập máy tính",
+                    "Launch Zalux Mod automatically when you sign in",
                 ),
                 cfg.autostart,
                 false,
@@ -6214,7 +6214,7 @@ impl SettingsModalView {
                 t(
                     lang,
                     "Tắt tuỳ chọn này để bấm nút X thoát hẳn ứng dụng",
-                    "Turn off to quit Zalux completely when closing the window",
+                    "Turn off to quit Zalux Mod completely when closing the window",
                 ),
                 cfg.minimize_to_tray,
                 false,
@@ -6256,7 +6256,7 @@ impl SettingsModalView {
                 },
             ));
 
-        // Tầng 2b: Phím tắt dạng lưới 2×2 cân đối (bỏ nút Thoát Zalux thừa)
+        // Tầng 2b: Phím tắt dạng lưới 2×2 cân đối (bỏ nút Thoát Zalux Mod thừa)
         let shortcuts_card = div()
             .w_full()
             .p(px(10.0))
@@ -6341,8 +6341,8 @@ impl SettingsModalView {
                     .text_center()
                     .child(t(
                         lang,
-                        "Zalux là dự án độc lập, không liên kết với VNG / Zalo.",
-                        "Zalux is an independent project, not affiliated with VNG / Zalo.",
+                        "Zalux Mod là dự án độc lập, không liên kết với VNG / Zalo.",
+                        "Zalux Mod is an independent project, not affiliated with VNG / Zalo.",
                     )),
             );
 
@@ -8065,7 +8065,7 @@ impl Render for SettingsModalView {
                             .text_size(px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
-                            .child(t(lang, "Thiết lập Zalux", "Zalux Settings")),
+                            .child(t(lang, "Thiết lập Zalux Mod", "Zalux Mod Settings")),
                     ),
             )
             .child(

@@ -761,7 +761,7 @@ fn settings_mutex() -> &'static std::sync::Mutex<ShellSettings> {
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             {
-                let exists = base.join("autostart").join("zalux-r.desktop").is_file();
+                let exists = base.join("autostart").join("zalux-mod.desktop").is_file();
                 if st.autostart != exists {
                     st.autostart = exists;
                 }
@@ -789,7 +789,7 @@ pub fn settings() -> ShellSettings {
         .unwrap_or_default()
 }
 
-/// Đồng bộ file XDG autostart (`~/.config/autostart/zalux-r.desktop`) trên Linux.
+/// Đồng bộ file XDG autostart (`~/.config/autostart/zalux-mod.desktop`) trên Linux.
 #[cfg(target_os = "linux")]
 pub fn sync_autostart(enabled: bool) {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -798,7 +798,7 @@ pub fn sync_autostart(enabled: bool) {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
     let Some(cfg_dir) = base else { return };
     let dir = cfg_dir.join("autostart");
-    let path = dir.join("zalux-r.desktop");
+    let path = dir.join("zalux-mod.desktop");
     if !enabled {
         let _ = fs::remove_file(&path);
         return;
@@ -806,16 +806,16 @@ pub fn sync_autostart(enabled: bool) {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(str::to_string))
-        .unwrap_or_else(|| "zalux-r".to_string());
+        .unwrap_or_else(|| "zalux-mod".to_string());
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=Zalux\nComment=Zalo Desktop Client\nExec=\"{exe}\"\nTerminal=false\nCategories=Network;InstantMessaging;\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=Zalux Mod\nComment=Zalo Desktop Client\nExec=\"{exe}\"\nTerminal=false\nCategories=Network;InstantMessaging;\nX-GNOME-Autostart-enabled=true\n"
     );
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(&path, content);
     }
 }
 
-/// Kiểm tra khóa Registry user-scope `HKCU\...\Run\Zalux` có đang tồn tại không.
+/// Kiểm tra khóa Registry user-scope `HKCU\...\Run\ZaluxMod` có đang tồn tại không.
 #[cfg(target_os = "windows")]
 fn query_windows_autostart_enabled() -> Option<bool> {
     use std::os::windows::process::CommandExt as _;
@@ -823,7 +823,7 @@ fn query_windows_autostart_enabled() -> Option<bool> {
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let status = std::process::Command::new("reg")
         .creation_flags(CREATE_NO_WINDOW)
-        .args(["query", RUN_KEY, "/v", "Zalux"])
+        .args(["query", RUN_KEY, "/v", "ZaluxMod"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -850,21 +850,21 @@ pub fn sync_autostart(enabled: bool) {
             return;
         };
         let quoted = format!("\"{}\"", exe.to_string_lossy());
-        cmd.args(["add", RUN_KEY, "/v", "Zalux", "/t", "REG_SZ", "/d", &quoted, "/f"]);
+        cmd.args(["add", RUN_KEY, "/v", "ZaluxMod", "/t", "REG_SZ", "/d", &quoted, "/f"]);
     } else {
-        cmd.args(["delete", RUN_KEY, "/v", "Zalux", "/f"]);
+        cmd.args(["delete", RUN_KEY, "/v", "ZaluxMod", "/f"]);
     }
     let _ = cmd.status();
 }
 
-/// Đồng bộ tự khởi động trên macOS qua `~/Library/LaunchAgents/io.zalux.ZaluxR.plist`.
+/// Đồng bộ tự khởi động trên macOS qua `~/Library/LaunchAgents/io.github.minhkhang1008.ZaluxMod.plist`.
 #[cfg(target_os = "macos")]
 pub fn sync_autostart(enabled: bool) {
     let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) else {
         return;
     };
     let dir = home.join("Library").join("LaunchAgents");
-    let plist_path = dir.join("io.zalux.ZaluxR.plist");
+    let plist_path = dir.join("io.github.minhkhang1008.ZaluxMod.plist");
     if !enabled {
         let _ = fs::remove_file(&plist_path);
         return;
@@ -878,7 +878,7 @@ pub fn sync_autostart(enabled: bool) {
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n\
 <dict>\n\
-  <key>Label</key><string>io.zalux.ZaluxR</string>\n\
+  <key>Label</key><string>io.github.minhkhang1008.ZaluxMod</string>\n\
   <key>ProgramArguments</key>\n\
   <array><string>{exe_escaped}</string></array>\n\
   <key>RunAtLoad</key><true/>\n\

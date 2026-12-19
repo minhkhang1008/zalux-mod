@@ -1,4 +1,4 @@
-//! Root GPUI Shell và điều phối toàn bộ giao diện Zalux (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
+//! Root GPUI Shell và điều phối toàn bộ giao diện Zalux Mod (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
 
 #![deny(clippy::disallowed_methods)]
 
@@ -60,7 +60,7 @@ pub(crate) const MOBILE_BP: f64 = COMPACT_SIDEBAR_BP;
 /// Ngưỡng chuyển bảng Thông tin hội thoại (Info) sang ngăn kéo nổi phủ mép phải khung chat.
 const OVERLAY_INFO_BP: f64 = 1160.0;
 
-/// Cửa sổ chính của Zalux trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
+/// Cửa sổ chính của Zalux Mod trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
 /// Shell 3-pane, đồng thời gắn toàn bộ overlay tầng gốc.
 pub struct RootShell {
     store: Entity<AppStore>,
@@ -1499,17 +1499,17 @@ impl Render for RootShell {
         }
 
         if self.store.read(cx).app_lock.mode != crate::app::app_lock::Mode::Ready {
-            if self.last_window_title != "Zalux" {
-                self.last_window_title = "Zalux".to_string();
-                window.set_window_title("Zalux");
+            if self.last_window_title != "Zalux Mod" {
+                self.last_window_title = "Zalux Mod".to_string();
+                window.set_window_title("Zalux Mod");
             }
             return app_lock::render(&self.store, &self.focus_handle, window, cx);
         }
 
         let title = if logged_in && !me_name.is_empty() {
-            format!("Zalux - {me_name}")
+            format!("Zalux Mod - {me_name}")
         } else {
-            "Zalux".to_string()
+            "Zalux Mod".to_string()
         };
         if title != self.last_window_title {
             self.last_window_title = title.clone();

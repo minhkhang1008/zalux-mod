@@ -1,21 +1,21 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.zalux.ZaluxR</id>
-  <name>Zalux</name>
+  <id>io.github.minhkhang1008.ZaluxMod</id>
+  <name>Zalux Mod</name>
   <summary>Lightweight native Rust desktop client for Zalo</summary>
-  <metadata_license>MIT</metadata_license>
-  <project_license>MIT</project_license>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
   <description>
     <p>
-      Zalux Rush is a native 120Hz GPU-accelerated Rust desktop client for Zalo
+      Zalux Mod is a native 120Hz GPU-accelerated Rust desktop client for Zalo
       built on GPUI, featuring 1-1 and group audio/video calls, full sync-v2
       history synchronization, ZStyle/RTF rendering, interactive group polls, and
       floating incoming call alerts.
     </p>
   </description>
-  <launchable type="desktop-id">zalux-r.desktop</launchable>
+  <launchable type="desktop-id">zalux-mod.desktop</launchable>
   <provides>
-    <binary>zalux-r</binary>
+    <binary>zalux-mod</binary>
   </provides>
   <categories>
     <category>Network</category>

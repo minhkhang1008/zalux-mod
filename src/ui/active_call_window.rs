@@ -327,19 +327,19 @@ pub fn speaker_layout(
 
 fn window_title_for(snap: &ActiveCallSnapshot, lang: Lang) -> String {
     match snap {
-        ActiveCallSnapshot::None => "Zalux Call".to_string(),
+        ActiveCallSnapshot::None => "Zalux Mod Call".to_string(),
         ActiveCallSnapshot::OneToOne(c) => {
             if c.name.trim().is_empty() {
-                "Zalux Call".to_string()
+                "Zalux Mod Call".to_string()
             } else {
-                format!("Zalux Call — {}", c.name.trim())
+                format!("Zalux Mod Call — {}", c.name.trim())
             }
         }
         ActiveCallSnapshot::Group(g) => {
             if g.name.trim().is_empty() {
-                format!("Zalux Call — {}", t(lang, "Cuộc gọi nhóm", "Group call"))
+                format!("Zalux Mod Call — {}", t(lang, "Cuộc gọi nhóm", "Group call"))
             } else {
-                format!("Zalux Call — {}", g.name.trim())
+                format!("Zalux Mod Call — {}", g.name.trim())
             }
         }
     }
@@ -473,7 +473,7 @@ pub fn sync_active_call_window(
         inactive_frame_interval: Some(Duration::from_micros(16_667)),
         window_min_size: Some(size(px(360.0), px(420.0))),
         window_background: WindowBackgroundAppearance::Opaque,
-        app_id: Some("zalux-r-active-call".to_string()),
+        app_id: Some("zalux-mod-active-call".to_string()),
         ..Default::default()
     };
 

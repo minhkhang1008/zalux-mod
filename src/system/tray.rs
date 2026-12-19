@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-const TRAY_TITLE: &str = "Zalux";
+const TRAY_TITLE: &str = "Zalux Mod";
 const ORDERING: Ordering = Ordering::SeqCst;
 
 static BADGE_TOTAL: AtomicI64 = AtomicI64::new(0);
@@ -454,7 +454,7 @@ mod platform {
 
     impl ksni::Tray for ZaluxTray {
         fn id(&self) -> String {
-            "zalux-r".to_string()
+            "zalux-mod".to_string()
         }
 
         fn title(&self) -> String {
@@ -497,7 +497,7 @@ mod platform {
             let lang = Lang::from_code(&settings.lang);
             vec![
                 StandardItem {
-                    label: t(lang, "Mở Zalux", "Open Zalux").to_string(),
+                    label: t(lang, "Mở Zalux Mod", "Open Zalux Mod").to_string(),
                     activate: Box::new(|this: &mut Self| {
                         this.emit(json!({ "action": "show-main" }));
                     }),
@@ -839,7 +839,7 @@ mod platform {
         if hmenu.is_null() {
             return;
         }
-        let lbl_open = wide_nul(t(lang, "Mở Zalux", "Open Zalux"));
+        let lbl_open = wide_nul(t(lang, "Mở Zalux Mod", "Open Zalux Mod"));
         let lbl_settings = wide_nul(t(lang, "Cài đặt", "Settings"));
         let lbl_quit = wide_nul(t(lang, "Thoát", "Quit"));
 
@@ -1150,7 +1150,7 @@ mod platform {
                         menu.addItem(&entry);
                     }
                 };
-                add(t(lang, "Mở Zalux", "Open Zalux"), sel!(onOpenZalux:));
+                add(t(lang, "Mở Zalux Mod", "Open Zalux Mod"), sel!(onOpenZalux:));
                 add(t(lang, "Cài đặt", "Settings"), sel!(onOpenSettings:));
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
                 add(t(lang, "Thoát", "Quit"), sel!(onQuitZalux:));
@@ -1248,8 +1248,8 @@ mod tests {
 
     #[test]
     fn window_title_with_badge() {
-        assert_eq!(window_title(0), "Zalux");
-        assert_eq!(window_title(3), "(3) Zalux");
+        assert_eq!(window_title(0), "Zalux Mod");
+        assert_eq!(window_title(3), "(3) Zalux Mod");
     }
 
     fn blank(size: usize) -> Vec<u8> {

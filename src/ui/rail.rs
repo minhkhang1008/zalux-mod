@@ -1,4 +1,4 @@
-//! Thanh điều hướng dọc 64px bên trái của Zalux (GPUI).
+//! Thanh điều hướng dọc 64px bên trái của Zalux Mod (GPUI).
 //!
 //! - Trên cùng: Avatar chính mình (`42×42` tròn + chấm online xanh `10px`) bấm mở thẻ hồ sơ cá nhân
 //!   qua `social_actions::open_person_card`.
@@ -7,7 +7,7 @@
 //!   1: Bạn bè (`UserPlus` — tự nạp danh bạ & lời mời khi bấm)
 //!   2: Thông báo (`Bell` + huy hiệu đỏ thông báo chưa xem — tự nạp thông báo khi bấm)
 //!   4: Thùng rác (`Trash` + huy hiệu phụ số tin trong thùng rác — tự làm mới bộ đệm khi bấm)
-//! - Dưới cùng: `flex_1()` spacer, lối tắt **Tài liệu của tôi** (`Cloud`) rồi nút **Thiết lập Zalux** (`Settings`), cùng cỡ 42×42 bo 11px.
+//! - Dưới cùng: `flex_1()` spacer, lối tắt **Tài liệu của tôi** (`Cloud`) rồi nút **Thiết lập Zalux Mod** (`Settings`), cùng cỡ 42×42 bo 11px.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -258,7 +258,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     };
 
     let display_name = if me_name.trim().is_empty() {
-        "Zalux".to_string()
+        "Zalux Mod".to_string()
     } else {
         me_name.clone()
     };
@@ -470,7 +470,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Dưới cùng: nút Thiết lập Zalux (42×42 bo 11px)
+    // Dưới cùng: nút Thiết lập Zalux Mod (42×42 bo 11px)
     // Khi có phiên bản mới: chấm accent 9px góc trên-phải với quầng sáng nhấp nháy lan tỏa
     // để nổi bật từ xa; hover hiện tooltip phiên bản mới, bấm vào nhảy thẳng tab Hệ thống.
     let st_settings = store.clone();

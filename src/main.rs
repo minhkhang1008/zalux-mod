@@ -1,4 +1,4 @@
-//! Zalux Rush — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
+//! Zalux Mod — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -143,9 +143,9 @@ fn open_main_window(
         WindowBounds::Windowed(bounds)
     };
     let initial_title = if logged_in && !me_name.is_empty() {
-        format!("Zalux - {me_name}")
+        format!("Zalux Mod - {me_name}")
     } else {
-        "Zalux".to_string()
+        "Zalux Mod".to_string()
     };
 
     let opts = WindowOptions {
@@ -158,7 +158,7 @@ fn open_main_window(
         show: !selftest::is_headless_self_test(),
         is_resizable: true,
         is_minimizable: true,
-        app_id: Some("zalux-r".to_string()),
+        app_id: Some("zalux-mod".to_string()),
         window_min_size: Some(ui::zoom::unscaled_window_size(boot_win.min_w, boot_win.min_h)),
         window_decorations: Some(WindowDecorations::Server),
         icon,
@@ -280,14 +280,14 @@ fn sync_lightbox_window(
         let opts = WindowOptions {
             window_bounds: Some(window_bounds),
             titlebar: Some(TitlebarOptions {
-                title: Some("Zalux".into()),
+                title: Some("Zalux Mod".into()),
                 ..Default::default()
             }),
             focus: true,
             show: true,
             is_resizable: true,
             is_minimizable: true,
-            app_id: Some("zalux-r-lightbox".to_string()),
+            app_id: Some("zalux-mod-lightbox".to_string()),
             window_min_size: Some(ui::zoom::unscaled_window_size(960.0, 640.0)),
             ..Default::default()
         };
@@ -441,7 +441,7 @@ fn configure_vulkan_icd() {
     if std::env::args_os().any(|arg| arg == "--lavapipe") {
         let Some(path) = lavapipe_icd(&VULKAN_ICD_DIRS) else {
             eprintln!(
-                "Zalux: không tìm thấy Mesa Lavapipe (lvp_icd*.json). \
+                "Zalux Mod: không tìm thấy Mesa Lavapipe (lvp_icd*.json). \
                  Hãy cài driver Vulkan của Mesa hoặc chạy lại không kèm --lavapipe."
             );
             std::process::exit(1);
@@ -682,7 +682,7 @@ fn main() {
     system::note_boot();
 
     // Chống mở trùng nhiều instance (Linux / Windows / macOS):
-    // nếu đã có Zalux đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
+    // nếu đã có Zalux Mod đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
     let Some(_instance_guard) = system::single_instance::acquire_or_activate() else {
         return;
     };
@@ -699,7 +699,7 @@ fn main() {
         .map(|im| Arc::new(im.to_rgba8()));
 
     // `QuitMode::Explicit`: bắt buộc để GPUI KHÔNG tự gọi `cx.quit()` khi bấm X đóng cửa sổ cuối cùng —
-    // Zalux mặc định thu gọn xuống khay hệ thống / Menu Bar và chỉ thoát hẳn khi chọn "Thoát" hoặc Cmd+Q.
+    // Zalux Mod mặc định thu gọn xuống khay hệ thống / Menu Bar và chỉ thoát hẳn khi chọn "Thoát" hoặc Cmd+Q.
     let app = gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .with_assets(ui::icons::ZaluxAssets);
@@ -777,10 +777,10 @@ fn main() {
                 KeyBinding::new("ctrl-cmd-f", ToggleActiveWindowFullScreen, None),
             ]);
             cx.set_menus(vec![
-                Menu::new("Zalux").items([
+                Menu::new("Zalux Mod").items([
                     MenuItem::action("Settings…", OpenSettings),
                     MenuItem::separator(),
-                    MenuItem::action("Quit Zalux", QuitNow),
+                    MenuItem::action("Quit Zalux Mod", QuitNow),
                 ]),
                 Menu::new("Edit").items([
                     MenuItem::os_action("Undo", gpui_component::input::Undo, OsAction::Undo),
