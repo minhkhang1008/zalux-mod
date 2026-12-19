@@ -1263,6 +1263,7 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         s.reminder_modal_open = false;
         s.todo_modal_open = false;
         s.send_card_open = false;
+        s.send_bank_open = false;
         s.select_mode = false;
         s.selected_msgs.clear();
         s.forward_batch = None;
@@ -2977,8 +2978,13 @@ pub fn send_text_payload(
         s.sticker_open = false;
         cx.emit(AppEvent::ComposerSetDraft(String::new()));
 
+        let is_group = s.is_group_tid(&tid);
+        let effective_members = if is_group {
+            s.effective_group_members_for_tid(&tid)
+        } else {
+            Vec::new()
+        };
         let reply = s.reply_to.take();
-        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
 
         let quote = reply.map(|m| {
             let from_uid = resolve_msg_owner_uid_for_protocol(s, &tid, is_group, &m)
@@ -3026,12 +3032,7 @@ pub fn send_text_payload(
         let max_existing_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
         let base_ts = now_ms().max(max_existing_ts.saturating_add(1));
         let mentions = if is_group {
-            let members = if s.group_info.id == tid {
-                s.group_info.members.as_slice()
-            } else {
-                &[]
-            };
-            build_group_mentions_json(&text, members)
+            build_group_mentions_json(&text, &effective_members)
         } else {
             None
         };
@@ -3063,24 +3064,24 @@ pub fn send_text_payload(
             let text_props_str = chunk_styles_val
                 .as_ref()
                 .map(|st| json!({ "styles": st, "ver": 0 }).to_string());
-            let opt_raw = match (chunk_quote.as_ref(), text_props_str.as_ref()) {
-                (Some(q), Some(tp)) => json!({
-                    "action": "rtf",
-                    "title": chunk_text,
-                    "text": chunk_text,
-                    "params": tp,
-                    "quote": q
-                })
-                .to_string(),
-                (None, Some(tp)) => json!({
-                    "action": "rtf",
-                    "title": chunk_text,
-                    "text": chunk_text,
-                    "params": tp
-                })
-                .to_string(),
-                (Some(q), None) => json!({ "text": chunk_text, "quote": q }).to_string(),
-                (None, None) => String::new(),
+            let opt_mentions = chunk_mentions_val.as_ref()
+                .map(api::parse_mentions_value).unwrap_or_default();
+            let opt_raw = if chunk_quote.is_some() || text_props_str.is_some() || chunk_mentions_val.is_some() {
+                let mut raw = json!({ "text": chunk_text });
+                if let Some(tp) = text_props_str {
+                    raw["action"] = json!("rtf");
+                    raw["title"] = json!(chunk_text);
+                    raw["params"] = Value::String(tp);
+                }
+                if let Some(q) = &chunk_quote {
+                    raw["quote"] = q.clone();
+                }
+                if let Some(mv) = &chunk_mentions_val {
+                    raw["mentions"] = mv.clone();
+                }
+                raw.to_string()
+            } else {
+                String::new()
             };
             let opt_rtf = if opt_raw.is_empty() {
                 None
@@ -3105,6 +3106,7 @@ pub fn send_text_payload(
                 mine: true,
                 kind: "webchat".into(),
                 raw: opt_raw,
+                mentions: opt_mentions,
                 quote: opt_quote_meta,
                 rtf: opt_rtf,
                 pending: true,
@@ -3513,6 +3515,299 @@ pub fn send_contact_card_now(
         if valid && sent {
             reload_chat_async(store.clone(), tid, cx).await;
             load_threads_async(store, cx).await;
+        }
+    })
+    .detach();
+}
+
+pub fn open_send_bank(store: Entity<AppStore>, cx: &mut App) {
+    if store.update(cx, |s, cx| {
+        if !s.logged_in || s.active.is_none() || s.is_active_group_send_locked() {
+            return false;
+        }
+        s.close_popovers();
+        s.send_bank_open = true;
+        cx.notify();
+        true
+    }) {
+        sync_saved_bank_accounts_now(store, cx);
+    }
+}
+
+pub fn sync_saved_bank_accounts_now(store: Entity<AppStore>, cx: &mut App) {
+    use crate::app::bank_qr;
+    let Some(session) = store.update(cx, |s, cx| {
+        if !s.logged_in || s.saved_bank_accounts_loading || s.saved_bank_accounts_saving {
+            return None;
+        }
+        s.saved_bank_accounts_loading = true;
+        cx.notify();
+        Some(s.session_gen)
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = spawn_bg(async {
+            tokio::join!(api::list_supported_banks(), api::list_saved_bank_accounts())
+        })
+        .await;
+        let logos = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != session {
+                return Vec::new();
+            }
+            s.saved_bank_accounts_loading = false;
+            cx.notify();
+            let (banks, accounts) = match result {
+                Ok(pair) => pair,
+                Err(e) => {
+                    s.show_toast(e.to_string(), true, cx);
+                    return Vec::new();
+                }
+            };
+            bank_qr::register_supported_banks(banks.as_deref().unwrap_or_default());
+            if let Ok(banks) = banks {
+                s.supported_banks = banks;
+            }
+            let mut accounts = match accounts {
+                Ok(items) => items,
+                Err(e) => {
+                    s.show_toast(e, true, cx);
+                    return Vec::new();
+                }
+            };
+            let catalog = bank_qr::merged_supported_banks();
+            for a in &mut accounts {
+                if let Some(b) = catalog.iter().find(|b| b.bin == a.bin) {
+                    if a.short_name.trim().is_empty() {
+                        a.short_name.clone_from(&b.short_name);
+                    }
+                    if a.bank_name.trim().is_empty() {
+                        a.bank_name.clone_from(&b.name);
+                    }
+                    if a.bank_logo.trim().is_empty() {
+                        a.bank_logo.clone_from(&b.logo);
+                    }
+                }
+            }
+            s.saved_bank_accounts = accounts;
+            s.saved_bank_accounts
+                .iter()
+                .map(|a| a.bin.to_string())
+                .collect()
+        });
+        for bin in logos {
+            if !bank_qr::should_spawn_logo_load(&bin) {
+                continue;
+            }
+            let weak = store.downgrade();
+            let task = spawn_bg(bank_qr::ensure_bank_logo_loaded_bg(bin));
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                if task.await.unwrap_or(false) {
+                    let _ = weak.update(cx, |s, cx| {
+                        if s.logged_in && s.session_gen == session {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    })
+    .detach();
+}
+
+// Serialize writes with refreshes so a stale list cannot replace a newly saved account.
+fn change_bank_account(
+    store: Entity<AppStore>,
+    operation: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
+    success: Option<(&'static str, &'static str)>,
+    after: impl FnOnce(Entity<AppStore>, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let Some(session) = store.update(cx, |s, cx| {
+        if !s.logged_in || s.saved_bank_accounts_saving || s.saved_bank_accounts_loading {
+            return None;
+        }
+        s.saved_bank_accounts_saving = true;
+        cx.notify();
+        Some(s.session_gen)
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = spawn_bg(operation)
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        // Publish write completion and the follow-up refresh in the same GPUI update.
+        cx.update(|cx| {
+            if store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != session {
+                    return false;
+                }
+                s.saved_bank_accounts_saving = false;
+                cx.notify();
+                if let Err(e) = result {
+                    s.show_toast(e, true, cx);
+                    return false;
+                }
+                if let Some((vi, en)) = success {
+                    s.show_toast(i18n::t(s.lang(), vi, en), false, cx);
+                }
+                true
+            }) {
+                sync_saved_bank_accounts_now(store.clone(), cx);
+                after(store, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_bank_account_now(
+    store: Entity<AppStore>,
+    editing_id: Option<i64>,
+    bin: i64,
+    bank_number: String,
+    holder_name: Option<String>,
+    short_name: String,
+    bank_name: String,
+    logo_url: String,
+    also_send: bool,
+    cx: &mut App,
+) {
+    let target = store.read(cx).active.clone();
+    let expected_uid = store.read(cx).me.uid.clone();
+    let number = bank_number.clone();
+    let holder = holder_name.clone();
+    change_bank_account(
+        store,
+        async move {
+            if let Some(id) = editing_id {
+                return api::update_saved_bank_account(
+                    Some(&expected_uid),
+                    id,
+                    bin,
+                    &number,
+                    holder.as_deref(),
+                )
+                .await;
+            }
+            match api::create_saved_bank_account(
+                Some(&expected_uid),
+                bin,
+                &number,
+                holder.as_deref(),
+            )
+            .await
+            {
+                Err(e)
+                    if also_send && (e.contains("-263") || e.contains("đã có trong danh sách")) =>
+                {
+                    Ok(())
+                }
+                result => result,
+            }
+        },
+        (!also_send).then_some((
+            "Đã lưu số tài khoản (đồng bộ Zalo)",
+            "Bank account saved (synced with Zalo)",
+        )),
+        move |store, cx| {
+            // Never send to a different conversation if the user navigated during the save.
+            if also_send && store.read(cx).active == target && store.read(cx).send_bank_open {
+                send_bank_card_now(
+                    store,
+                    bin,
+                    bank_number,
+                    holder_name,
+                    short_name,
+                    bank_name,
+                    logo_url,
+                    cx,
+                );
+            }
+        },
+        cx,
+    );
+}
+
+pub fn delete_bank_account_now(
+    store: Entity<AppStore>,
+    account_id: i64,
+    is_default: bool,
+    cx: &mut App,
+) {
+    let expected_uid = store.read(cx).me.uid.clone();
+    change_bank_account(
+        store,
+        async move {
+            api::delete_saved_bank_account(Some(&expected_uid), account_id, is_default).await
+        },
+        Some(("Đã xóa số tài khoản", "Bank account deleted")),
+        |_, _| {},
+        cx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn send_bank_card_now(
+    store: Entity<AppStore>,
+    bin: i64,
+    bank_number: String,
+    holder_name: Option<String>,
+    short_name: String,
+    bank_name: String,
+    logo_url: String,
+    cx: &mut App,
+) {
+    let Some((session, tid, expected_uid)) = store.update(cx, |s, cx| {
+        if !s.logged_in || s.is_active_group_send_locked() {
+            return None;
+        }
+        let tid = s.active.clone()?;
+        s.send_bank_open = false;
+        cx.notify();
+        Some((s.session_gen, tid, s.me.uid.clone()))
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let thread = tid.clone();
+        let result = spawn_bg(async move {
+            api::send_bank_card(
+                Some(&expected_uid),
+                &thread,
+                bin,
+                &bank_number,
+                holder_name.as_deref(),
+                Some(&short_name),
+                Some(&bank_name),
+                Some(&logo_url),
+            )
+            .await
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != session {
+                return false;
+            }
+            if let Err(e) = result {
+                s.show_toast(e, true, cx);
+                return false;
+            }
+            s.show_toast(
+                i18n::t(s.lang(), "Đã gửi mã QR ngân hàng", "Bank QR sent"),
+                false,
+                cx,
+            );
+            true
+        }) {
+            reload_chat_async(store.clone(), tid, cx).await;
+            if store.read_with(cx, |s, _| s.logged_in && s.session_gen == session) {
+                load_threads_async(store, cx).await;
+            }
         }
     })
     .detach();
@@ -6706,6 +7001,64 @@ pub fn copy_text(store: Entity<AppStore>, text: String, cx: &mut App) {
     });
 }
 
+pub(crate) fn resolve_reply_mention_name(
+    s: &AppStore,
+    tid: &str,
+    m: &api::Message,
+) -> Option<String> {
+    if m.mine || !s.is_group_tid(tid) {
+        return None;
+    }
+    let uid = resolve_msg_owner_uid_for_protocol(s, tid, true, m)?;
+    let my_uid = if s.my_uid.trim().is_empty() {
+        s.me.uid.trim()
+    } else {
+        s.my_uid.trim()
+    };
+    if !my_uid.is_empty() && uid == my_uid {
+        return None;
+    }
+    s.effective_group_members_for_tid(tid)
+        .into_iter()
+        .find(|gm| gm.uid.trim() == uid && !api::looks_unresolved_uid_name(&gm.name, &uid))
+        .map(|gm| gm.name.trim().to_owned())
+        .or_else(|| s.mention_identity(&uid, &m.sender).map(|(name, _)| name))
+}
+
+pub(crate) fn apply_reply_auto_mention_to_draft(
+    draft: &str,
+    prev_reply_name: Option<&str>,
+    new_reply_name: Option<&str>,
+) -> String {
+    if crate::app::ai_agent::is_ai_draft(draft) {
+        return draft.to_owned();
+    }
+    let mut working = draft;
+    if let Some(old) = prev_reply_name.map(str::trim).filter(|n| !n.is_empty()) {
+        let token = format!("@{old}");
+        working = if draft.trim() == token {
+            ""
+        } else {
+            draft.strip_prefix(&format!("{token} ")).unwrap_or(draft)
+        };
+    }
+    let Some(name) = new_reply_name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return working.to_owned();
+    };
+    let token = format!("@{name}");
+    let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+    if working.match_indices(&token).any(|(at, _)| {
+        working[..at].chars().next_back().is_none_or(boundary)
+            && working[at + token.len()..]
+                .chars()
+                .next()
+                .is_none_or(boundary)
+    }) {
+        return working.to_owned();
+    }
+    format!("{token} {}", working.trim_start())
+}
+
 pub fn reply_to_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     store.update(cx, |s, cx| {
         if s.is_active_group_send_locked() {
@@ -6715,8 +7068,24 @@ pub fn reply_to_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         if m.text.trim().is_empty() && m.attachment.is_none() && m.sticker.is_none() {
             return;
         }
+        let tid_opt = s.active.clone();
+        let prev_name = tid_opt
+            .as_deref()
+            .and_then(|tid| resolve_reply_mention_name(s, tid, s.reply_to.as_ref()?));
         s.sticker_open = false;
-        s.reply_to = Some(m);
+        s.reply_to = Some(m.clone());
+        let new_name = tid_opt
+            .as_deref()
+            .and_then(|tid| resolve_reply_mention_name(s, tid, &m));
+        let next_draft =
+            apply_reply_auto_mention_to_draft(&s.draft, prev_name.as_deref(), new_name.as_deref());
+        if next_draft != s.draft {
+            let prev = std::mem::replace(&mut s.draft, next_draft.clone());
+            s.composer_fmt.sync_text_edit(&prev, &s.draft);
+            s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+            s.sync_active_draft(now_ms());
+            cx.emit(AppEvent::ComposerSetDraft(next_draft));
+        }
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
     });
@@ -8032,8 +8401,52 @@ mod pending_text_tests {
 
 #[cfg(test)]
 mod mention_tests {
-    use super::build_group_mentions_json;
+    use super::{
+        api, apply_reply_auto_mention_to_draft as apply, build_group_mentions_json,
+        resolve_reply_mention_name, AppStore,
+    };
     use crate::api::GroupMember;
+
+    #[test]
+    fn reply_prefix_respects_boundaries_retargeting_and_private_commands() {
+        assert_eq!(apply("", None, Some("An")), "@An ");
+        assert_eq!(apply("@An hello", Some("An"), Some("Lan")), "@Lan hello");
+        assert_eq!(apply("@An ", Some("An"), None), "");
+        assert_eq!(apply("hi @An!", None, Some("An")), "hi @An!");
+        assert_eq!(
+            apply("a@An @Anh @An_1", None, Some("An")),
+            "@An a@An @Anh @An_1"
+        );
+        assert_eq!(apply(" @ai help", Some("An"), Some("Lan")), " @ai help");
+    }
+
+    #[test]
+    fn reply_only_sender_resolves_for_wire_mentions_but_never_tags_self_or_dm() {
+        let mut s = AppStore::new();
+        s.active = Some("group/42".into());
+        s.group_info.id = "42".into();
+        let mut m = api::Message {
+            sender_uid: "222".into(),
+            sender: "An".into(),
+            ..Default::default()
+        };
+        s.reply_to = Some(m.clone());
+        assert_eq!(
+            resolve_reply_mention_name(&s, "42", &m).as_deref(),
+            Some("An")
+        );
+        assert_eq!(resolve_reply_mention_name(&s, "dm", &m), None);
+        let members = s.effective_group_members_for_tid("42");
+        let wire = build_group_mentions_json("@An hi", &members).unwrap();
+        assert_eq!(wire[0]["uid"], "222");
+        assert_eq!(api::parse_mentions_value(&wire).len(), 1);
+        s.my_uid = "222".into();
+        assert_eq!(resolve_reply_mention_name(&s, "42", &m), None);
+        s.my_uid.clear();
+        m.mine = true;
+        assert_eq!(resolve_reply_mention_name(&s, "42", &m), None);
+    }
+
 
     #[test]
     fn code_does_not_ping_the_group_or_shift_following_mentions() {

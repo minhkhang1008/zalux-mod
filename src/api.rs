@@ -680,6 +680,7 @@ pub async fn qr_cancel() -> Result<(), String> {
 }
 
 pub async fn logout(wipe: bool) -> Result<(), String> {
+    crate::app::bank_qr::reset_session_flags();
     core().logout(wipe).await
 }
 
@@ -1241,7 +1242,7 @@ pub fn is_thread_muted_in_db(tid: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn parse_mentions_value(raw: &Value) -> Vec<MentionSpan> {
+pub fn parse_mentions_value(raw: &Value) -> Vec<MentionSpan> {
     let owned_arr;
     let arr: &[Value] = match raw {
         Value::Array(a) => a.as_slice(),
@@ -2033,7 +2034,8 @@ pub fn message_from_row(v: &Value) -> Message {
                     kind: "bank".into(),
                     url: data_url,
                     thumb: String::new(),
-                    href: String::new(),
+                    href: params.get("bankCard").filter(|v| v.is_object())
+                        .map(Value::to_string).unwrap_or_default(),
                     title: "Tài khoản ngân hàng".into(),
                     size: 0,
                     detail: custom_msg,
@@ -2744,6 +2746,7 @@ pub fn trim_caches_for_background() {
 
 /// Also discard account-specific metadata on logout.
 pub fn clear_all_caches() {
+    crate::app::bank_qr::reset_session_flags();
     trim_caches_for_background();
     if let Ok(mut map) = user_mini_cache().lock() {
         map.clear();
@@ -3513,6 +3516,217 @@ pub async fn search_messages(tid: Option<&str>, query: &str, limit: usize) -> Ve
     .await
     .unwrap_or_default()
 }
+
+// Public entry points for the bank picker, which is wired separately.
+#[allow(dead_code)]
+mod bank_api {
+    use super::*;
+
+    #[derive(Clone, Debug, Default)]
+    pub struct SupportedBankItem {
+        pub bin: i64,
+        pub short_name: String,
+        pub name: String,
+        pub name_eng: String,
+        pub logo: String,
+        pub search_keywords: String,
+    }
+    #[derive(Clone, Debug, Default)]
+    pub struct SavedBankAccount {
+        pub account_id: i64,
+        pub id: String,
+        pub bin: i64,
+        pub bank_number: String,
+        pub holder_name: String,
+        pub is_default: bool,
+        pub bank_name: String,
+        pub short_name: String,
+        pub bank_logo: String,
+    }
+
+    fn field(row: &Value, keys: &[&str]) -> String {
+        keys.iter()
+            .find_map(|key| match &row[*key] {
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Array(a) => Some(
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn supported_banks(resp: &Value) -> Vec<SupportedBankItem> {
+        let data = resp.get("data").unwrap_or(resp);
+        data.as_array()
+            .or_else(|| {
+                [
+                    "banks",
+                    "supportedBanks",
+                    "bankList",
+                    "listBank",
+                    "listBanks",
+                    "supported_banks",
+                ]
+                .iter()
+                .find_map(|k| data[*k].as_array())
+            })
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let bin = num_of(r, "bin");
+                (100000..=999999).contains(&bin).then(|| SupportedBankItem {
+                    bin,
+                    short_name: field(r, &["short_name", "shortName"]),
+                    name: field(r, &["name", "bank_name", "bankName"]),
+                    name_eng: field(r, &["name_eng", "nameEng"]),
+                    logo: field(r, &["logo", "logoUrl", "bank_logo"]),
+                    search_keywords: field(r, &["search_keywords", "searchKeywords"]),
+                })
+            })
+            .collect()
+    }
+
+    fn saved_accounts(resp: &Value) -> Vec<SavedBankAccount> {
+        let data = resp.get("data").unwrap_or(resp);
+        let mut rows: Vec<_> = data["myBanks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let holder = field(r, &["holder_name", "holderName"]);
+                let account = SavedBankAccount {
+                    account_id: num_of(r, "account_id"),
+                    id: field(r, &["id", "account_id"]),
+                    bin: num_of(r, "bin"),
+                    bank_number: field(r, &["bank_number", "bankNumber"]),
+                    holder_name: if holder == "---" {
+                        String::new()
+                    } else {
+                        holder
+                    },
+                    is_default: bool_of(r, "is_default") || bool_of(r, "default"),
+                    bank_name: field(r, &["bank_name", "bankName", "name"]),
+                    short_name: field(r, &["short_name", "shortName"]),
+                    bank_logo: field(r, &["bank_logo", "logo", "logoUrl"]),
+                };
+                (account, num_of(r, "updated_at"))
+            })
+            .collect();
+        rows.sort_by_key(|(a, ts)| std::cmp::Reverse((a.is_default, *ts)));
+        rows.into_iter().map(|(a, _)| a).collect()
+    }
+
+    pub async fn list_supported_banks() -> Result<Vec<SupportedBankItem>, String> {
+        Ok(supported_banks(&core().transfer_list_banks().await?))
+    }
+    pub async fn list_saved_bank_accounts() -> Result<Vec<SavedBankAccount>, String> {
+        Ok(saved_accounts(&core().transfer_list_accounts().await?))
+    }
+    pub async fn create_saved_bank_account(
+        expected_uid: Option<&str>,
+        bin: i64,
+        bank_number: &str,
+        holder_name: Option<&str>,
+    ) -> Result<(), String> {
+        core()
+            .transfer_create_account(expected_uid, bin, bank_number, holder_name)
+            .await
+            .map(|_| ())
+    }
+    pub async fn update_saved_bank_account(
+        expected_uid: Option<&str>,
+        account_id: i64,
+        bin: i64,
+        bank_number: &str,
+        holder_name: Option<&str>,
+    ) -> Result<(), String> {
+        core()
+            .transfer_update_account(expected_uid, account_id, bin, bank_number, holder_name)
+            .await
+            .map(|_| ())
+    }
+    pub async fn delete_saved_bank_account(
+        expected_uid: Option<&str>,
+        account_id: i64,
+        is_default: bool,
+    ) -> Result<(), String> {
+        core()
+            .transfer_delete_account(expected_uid, account_id, is_default)
+            .await
+            .map(|_| ())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_bank_card(
+        expected_uid: Option<&str>,
+        thread_id: &str,
+        bin: i64,
+        bank_number: &str,
+        holder_name: Option<&str>,
+        short_name_hint: Option<&str>,
+        bank_name_hint: Option<&str>,
+        logo_url_hint: Option<&str>,
+    ) -> Result<(), String> {
+        core()
+            .send_bank_card(
+                expected_uid,
+                thread_id,
+                bin,
+                bank_number,
+                holder_name,
+                short_name_hint,
+                bank_name_hint,
+                logo_url_hint,
+            )
+            .await?;
+        invalidate_thread_msg_cache(thread_id.trim());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn bank_qr_account_shapes_and_order() {
+            let banks = supported_banks(
+                &json!({"data":{"banks":[{"bin":"970436","shortName":"VCB","search_keywords":["vcb","green"]}]}}),
+            );
+            assert_eq!(banks[0].bin, 970436);
+            assert_eq!(banks[0].search_keywords, "vcb green");
+            let rows = saved_accounts(
+                &json!({"myBanks":[{"account_id":1,"updated_at":2},{"account_id":"2","updated_at":"3"},{"account_id":"3","bin":"970407","default":1,"holder_name":"---","bank_number":"001"}]}),
+            );
+            assert_eq!(
+                rows.iter().map(|r| r.account_id).collect::<Vec<_>>(),
+                [3, 2, 1]
+            );
+            assert_eq!(rows[0].bin, 970407);
+            assert_eq!(rows[0].bank_number, "001");
+            assert!(rows[0].holder_name.is_empty());
+        }
+
+        #[test]
+        fn message_from_row_handles_bankcard_metadata() {
+            for card in [json!({"accountNo":"001","bin":"970436"}), json!("invalid")] {
+                let row = json!({"msg_type":"chat.webcontent","content":json!({"action":"zinstant.bankcard","params":json!({"bankCard":card}).to_string()}).to_string()});
+                let att = message_from_row(&row).attachment.unwrap();
+                assert_eq!(
+                    att.href,
+                    if card.is_object() {
+                        card.to_string()
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+        }
+    }
+}
+pub use bank_api::*;
 
 /// Gửi danh thiếp của `contact_uid` vào hội thoại `thread_id`, tuỳ chọn kèm `phone`.
 pub async fn send_contact_card(

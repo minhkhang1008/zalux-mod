@@ -109,6 +109,7 @@ pub enum IconKind {
     ListBullet,
     ListNumber,
     Logout,
+    QrCode,
     Refresh,
     Filter,
     Tag,
@@ -344,6 +345,9 @@ pub fn svg_bytes(kind: IconKind) -> &'static [u8] {
         IconKind::Logout => icon_svg!(
             r#"<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><line x1="21" y1="12" x2="9" y2="12"/>"#
         ),
+        IconKind::QrCode => icon_svg!(
+            r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M6.5 6.5h.01M17.5 6.5h.01M6.5 17.5h.01M14 14h3v3h-3v4M21 14v3M18 21h3"/>"#
+        ),
         IconKind::Refresh => icon_svg!(
             r#"<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>"#
         ),
@@ -469,6 +473,7 @@ pub const fn icon_path(kind: IconKind) -> &'static str {
         IconKind::ListBullet => "icons/list-bullet.svg",
         IconKind::ListNumber => "icons/list-number.svg",
         IconKind::Logout => "icons/logout.svg",
+        IconKind::QrCode => "icons/qr-code.svg",
         IconKind::Refresh => "icons/refresh.svg",
         IconKind::Filter => "icons/filter.svg",
         IconKind::Tag => "icons/tag.svg",
@@ -565,6 +570,7 @@ fn icon_from_path(path: &str) -> Option<IconKind> {
         "icons/list-bullet.svg" => IconKind::ListBullet,
         "icons/list-number.svg" => IconKind::ListNumber,
         "icons/logout.svg" => IconKind::Logout,
+        "icons/qr-code.svg" => IconKind::QrCode,
         "icons/refresh.svg" => IconKind::Refresh,
         "icons/filter.svg" => IconKind::Filter,
         "icons/tag.svg" => IconKind::Tag,

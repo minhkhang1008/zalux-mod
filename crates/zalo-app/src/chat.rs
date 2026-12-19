@@ -10,6 +10,400 @@ use zalo_core::context::{Context, PC_API_TYPE, PC_API_VERSION};
 
 use crate::core::AppCore;
 
+pub fn normalize_bank_holder_name(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut space = false;
+    for ch in raw.chars().flat_map(char::to_lowercase) {
+        let c = match ch {
+            '\u{300}'..='\u{36f}' => continue,
+            'đ' => 'D',
+            c if "àáạảãâầấậẩẫăằắặẳẵ".contains(c) => 'A',
+            c if "èéẹẻẽêềếệểễ".contains(c) => 'E',
+            c if "ìíịỉĩ".contains(c) => 'I',
+            c if "òóọỏõôồốộổỗơờớợởỡ".contains(c) => 'O',
+            c if "ùúụủũưừứựửữ".contains(c) => 'U',
+            c if "ỳýỵỷỹ".contains(c) => 'Y',
+            c if c.is_ascii_alphanumeric() => c.to_ascii_uppercase(),
+            _ => {
+                space = !out.is_empty();
+                continue;
+            }
+        };
+        if out.len() + usize::from(space) >= 64 {
+            break;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub fn sanitize_bank_account_number(raw: &str) -> Option<String> {
+    let clean = raw.replace([' ', '\t'], "");
+    ((1..=32).contains(&clean.len()) && clean.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(clean)
+}
+
+fn bank_details(bin: i64, number: &str) -> Result<String, String> {
+    if !(100_000..=999_999).contains(&bin) {
+        return Err("Mã ngân hàng không hợp lệ".into());
+    }
+    sanitize_bank_account_number(number).ok_or_else(|| "Số tài khoản không hợp lệ".into())
+}
+
+const DUPLICATE_ACCOUNT: &str = "Số tài khoản này đã có trong danh sách đã lưu";
+
+fn deduplicate_accounts(accounts: &mut Vec<Value>) {
+    let mut ids = std::collections::HashSet::new();
+    let mut numbers = std::collections::HashSet::new();
+    accounts.retain(|item| {
+        let id = id_text(item.get("account_id"));
+        let bin = id_text(item.get("bin"));
+        let number = id_text(item.get("bank_number"));
+        let unique_id = id.is_empty() || ids.insert(id);
+        let unique_number = bin.is_empty() || number.is_empty() || numbers.insert((bin, number));
+        unique_id && unique_number
+    });
+}
+
+fn validate_zimsg_host(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    (url.scheme() == "https"
+        && (host == "zalo.me" || host.ends_with(".zalo.me") || host.ends_with(".zadn.vn")))
+    .then(|| url.origin().ascii_serialization())
+}
+
+fn check_transfer_uid(uid: &str, expected_uid: Option<&str>) -> Result<(), String> {
+    if expected_uid.is_some_and(|expected| uid != expected) {
+        return Err("Phiên đăng nhập đã thay đổi".into());
+    }
+    Ok(())
+}
+
+impl AppCore {
+    fn zimsg_host(&self) -> String {
+        let map = self.service_map_value();
+        zalo_core::api::resolve_host(map.get("zpw_service_map_v3").unwrap_or(&map), &["zimsg"])
+            .and_then(|host| validate_zimsg_host(&host))
+            .unwrap_or_else(|| "https://zimsg.chat.zalo.me".into())
+    }
+
+    fn transfer_session(
+        &self,
+        expected_uid: Option<&str>,
+    ) -> Result<crate::core::SessionParts, String> {
+        let mut parts = self.session_parts()?;
+        check_transfer_uid(&parts.uid, expected_uid)?;
+        parts.ctx.api_type = PC_API_TYPE;
+        parts.ctx.api_version = PC_API_VERSION;
+        Ok(parts)
+    }
+
+    pub async fn transfer_list_banks(&self) -> Result<Value, String> {
+        let p = self.transfer_session(None)?;
+        let resp = zalo_core::api::pc_get_with_cookies(
+            &p.ctx,
+            &p.secret,
+            &self.zimsg_host(),
+            "/api/transfer/conf",
+            &json!({}),
+            Some(&p.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&resp, "Tải ngân hàng")?;
+        Ok(resp)
+    }
+
+    pub async fn transfer_list_accounts(&self) -> Result<Value, String> {
+        let p = self.transfer_session(None)?;
+        let guard = self.session_guard_for_uid(p.uid.clone());
+        let host = self.zimsg_host();
+        let mut accounts = Vec::new();
+        for page in 0..5 {
+            if !self.check_session_guard(&guard) {
+                return Err("Phiên đăng nhập đã thay đổi".into());
+            }
+            let resp = zalo_core::api::pc_get_with_cookies(
+                &p.ctx,
+                &p.secret,
+                &host,
+                "/api/transfer/list",
+                &json!({"page":page,"limit":50}),
+                Some(&p.cookies),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            check_zalo_ec(&resp, "Tải tài khoản ngân hàng")?;
+            let data = resp.get("data").unwrap_or(&resp);
+            let Some(items) = data["myBanks"].as_array() else {
+                break;
+            };
+            accounts.extend_from_slice(items);
+            if items.is_empty() || data["hasMore"] != true {
+                break;
+            }
+        }
+        deduplicate_accounts(&mut accounts);
+        if !self.check_session_guard(&guard) {
+            return Err("Phiên đăng nhập đã thay đổi".into());
+        }
+        Ok(json!({"myBanks": accounts}))
+    }
+
+    pub async fn transfer_create_account(
+        &self,
+        expected_uid: Option<&str>,
+        bin: i64,
+        bank_number: &str,
+        holder_name: Option<&str>,
+    ) -> Result<Value, String> {
+        self.save_bank_account(expected_uid, None, bin, bank_number, holder_name)
+            .await
+    }
+
+    pub async fn transfer_update_account(
+        &self,
+        expected_uid: Option<&str>,
+        account_id: i64,
+        bin: i64,
+        bank_number: &str,
+        holder_name: Option<&str>,
+    ) -> Result<Value, String> {
+        self.save_bank_account(
+            expected_uid,
+            Some(account_id),
+            bin,
+            bank_number,
+            holder_name,
+        )
+        .await
+    }
+
+    async fn save_bank_account(
+        &self,
+        expected_uid: Option<&str>,
+        id: Option<i64>,
+        bin: i64,
+        number: &str,
+        holder: Option<&str>,
+    ) -> Result<Value, String> {
+        let clean = bank_details(bin, number)?;
+        let p = self.transfer_session(expected_uid)?;
+        let mut body = json!({"bin":bin,"bank_number":clean,"language":p.ctx.language});
+        let path = if let Some(id) = id {
+            body["account_id"] = json!(id);
+            "/api/transfer/update"
+        } else {
+            "/api/transfer/create"
+        };
+        if let Some(name) = holder.and_then(normalize_bank_holder_name) {
+            body["holder_name"] = json!(name);
+        }
+        let resp = zalo_core::api::pc_post(
+            &p.ctx,
+            &p.secret,
+            &self.zimsg_host(),
+            path,
+            &body,
+            Some(&p.cookies),
+        )
+        .await
+        .map_err(|e| match e {
+            zalo_core::ZaloApiError::Coded { code: -263, .. } => DUPLICATE_ACCOUNT.to_owned(),
+            _ => e.to_string(),
+        })?;
+        if resp["error_code"] == -263 || resp["data"]["error_code"] == -263 {
+            return Err(DUPLICATE_ACCOUNT.into());
+        }
+        check_zalo_ec(&resp, "Lưu tài khoản ngân hàng")?;
+        Ok(resp)
+    }
+
+    pub async fn transfer_delete_account(
+        &self,
+        expected_uid: Option<&str>,
+        account_id: i64,
+        is_default: bool,
+    ) -> Result<Value, String> {
+        let p = self.transfer_session(expected_uid)?;
+        let resp = zalo_core::api::pc_post(
+            &p.ctx,
+            &p.secret,
+            &self.zimsg_host(),
+            "/api/transfer/delete",
+            &json!({"account_id":account_id,"is_default":is_default,"language":p.ctx.language}),
+            Some(&p.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&resp, "Xoá tài khoản ngân hàng")?;
+        Ok(resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_bank_card(
+        &self,
+        expected_uid: Option<&str>,
+        thread_id: &str,
+        bin: i64,
+        bank_number: &str,
+        holder_name: Option<&str>,
+        short_name_hint: Option<&str>,
+        bank_name_hint: Option<&str>,
+        logo_url_hint: Option<&str>,
+    ) -> Result<Value, String> {
+        let thread_id = thread_id.trim();
+        if thread_id.is_empty() {
+            return Err("Thiếu hội thoại nhận".into());
+        }
+        let clean = bank_details(bin, bank_number)?;
+        let holder = holder_name.and_then(normalize_bank_holder_name);
+        let parts = self.transfer_session(expected_uid)?;
+        let guard = self.session_guard_for_uid(parts.uid.clone());
+        let is_group = self.is_group(thread_id);
+        let ts_msg = now_millis();
+        let cli_msg_id = ts_msg.to_string();
+        let body = json!({
+            "binBank": bin,
+            "numAccBank": clean,
+            "nameAccBank": holder.as_deref().unwrap_or("---"),
+            "cliMsgId": cli_msg_id,
+            "tsMsg": ts_msg,
+            "destUid": thread_id,
+            "destType": if is_group { 1 } else { 0 },
+        });
+        let resp = zalo_core::api::pc_post(
+            &parts.ctx,
+            &parts.secret,
+            &self.zimsg_host(),
+            "/api/transfer/card",
+            &body,
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&resp, "Gửi mã QR ngân hàng")?;
+        if self.check_session_guard(&guard) {
+            let mid = id_text(resp.pointer("/data/msgId").or_else(|| resp.get("msgId")));
+            let short = short_name_hint.unwrap_or_default();
+            let name = bank_name_hint.unwrap_or_default();
+            let holder = holder.unwrap_or_default();
+            let label = if short.is_empty() { name } else { short };
+            let msg = format!("{label}\n{clean}\n{holder}");
+            let params = json!({
+                "customMsg": {"msg": msg.trim()},
+                "bankCard": {
+                    "bin": bin.to_string(),
+                    "accountNo": clean,
+                    "holder": holder,
+                    "bankName": name,
+                    "shortName": short,
+                    "logoUrl": logo_url_hint.unwrap_or_default()
+                }
+            });
+            let content_str =
+                json!({"action":"zinstant.bankcard","params":params.to_string()}).to_string();
+            let label = "[Tài khoản ngân hàng]";
+            self.db.cache_message(
+                thread_id,
+                "me",
+                "",
+                label,
+                ts_msg,
+                (!mid.is_empty()).then_some(mid.as_str()),
+                Some(&cli_msg_id),
+                "chat.webcontent",
+                &content_str,
+            );
+            self.db.update_conversation_last(
+                thread_id,
+                if is_group { "group" } else { "user" },
+                label,
+                "chat.webcontent",
+                ts_msg,
+                &mid,
+                &cli_msg_id,
+            );
+        }
+        Ok(resp)
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    #[test]
+    fn zimsg_host_boundaries() {
+        for host in [
+            "https://zalo.me",
+            "https://a.chat.zalo.me",
+            "https://a.zadn.vn",
+        ] {
+            assert_eq!(validate_zimsg_host(host).as_deref(), Some(host));
+        }
+        for host in [
+            "bad",
+            "http://zalo.me",
+            "https://zadn.vn",
+            "https://evilzalo.me",
+            "https://zalo.me.invalid",
+            "https://zalo.me@evil.invalid",
+        ] {
+            assert!(validate_zimsg_host(host).is_none());
+        }
+    }
+
+    #[test]
+    fn queued_transfer_requires_expected_user() {
+        assert!(check_transfer_uid("new", None).is_ok());
+        assert!(check_transfer_uid("new", Some("new")).is_ok());
+        assert_eq!(
+            check_transfer_uid("new", Some("old")).unwrap_err(),
+            "Phiên đăng nhập đã thay đổi"
+        );
+    }
+
+    #[test]
+    fn bank_inputs() {
+        assert_eq!(
+            normalize_bank_holder_name(" Đặng--Đỗ, Nguyê\u{303}n  42 ").as_deref(),
+            Some("DANG DO NGUYEN 42")
+        );
+        assert!(normalize_bank_holder_name("---").is_none());
+        assert_eq!(
+            normalize_bank_holder_name(&"a".repeat(70)).unwrap().len(),
+            64
+        );
+        assert_eq!(
+            sanitize_bank_account_number(" 00\tAb 9").as_deref(),
+            Some("00Ab9")
+        );
+        for bad in ["", "  ", "1-2", "12\n", "１２", &"1".repeat(33)] {
+            assert!(sanitize_bank_account_number(bad).is_none())
+        }
+        assert!(bank_details(99999, "1").is_err());
+    }
+    #[test]
+    fn bank_pagination_dedup() {
+        let mut rows = vec![
+            json!({"account_id":42}),
+            json!({"bin":970436,"bank_number":"001"}),
+        ];
+        rows.extend([
+            json!({"account_id":"42"}),
+            json!({"bin":"970436","bank_number":"001"}),
+            json!({"bin":970436,"bank_number":"01"}),
+        ]);
+        deduplicate_accounts(&mut rows);
+        assert_eq!(rows.len(), 3);
+    }
+}
+
 impl AppCore {
     /// Thread này là nhóm? Ưu tiên registry id nhóm lấy từ `getlg/v3` + mọi
     /// nguồn phát hiện (preload `isGroup`, sync `conv_type=2`, WS msgKey
@@ -10059,6 +10453,7 @@ fn build_send_route(
                 "qmsgType": q_type,
                 "qmsgTs": q_ts,
                 "qmsg": q_msg,
+                "ttl": 0,
                 "visibility": 0,
                 "imei": imei,
             });
@@ -10348,6 +10743,13 @@ mod tests {
         assert_eq!(path, "/api/group/mention");
         assert_eq!(p["grid"], "999");
         assert!(p["mentionInfo"].is_string());
+
+        let (_, _, path, p) =
+            build_send_route(true, "999", "@Anh hi", 15, "im", Some(&q), Some(&m));
+        assert_eq!(path, "/api/group/quote");
+        assert_eq!(p["ttl"], 0);
+        assert_eq!(p["qmsgId"], 333);
+        assert_eq!(serde_json::from_str::<Value>(p["mentionInfo"].as_str().unwrap()).unwrap(), m);
     }
 
     #[test]

@@ -430,7 +430,11 @@ impl AppCore {
 
         let _ = tokio::fs::create_dir_all(&dir).await;
 
-        let client = self.http_client()?;
+        let client = if bank_logo_host(parsed.host_str().unwrap_or("")) {
+            bank_logo_client()?
+        } else {
+            self.http_client()?
+        };
         let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("tải ảnh: HTTP {}", resp.status()));
@@ -952,7 +956,10 @@ impl AppCore {
                 "User-Agent",
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.0 Chrome/126.0.0.0 Safari/537.36",
             );
-        if !cookie_hdr.is_empty() {
+        // Public bank logo CDNs must never receive the Zalo session cookie.
+        if !cookie_hdr.is_empty() && url::Url::parse(url).ok().is_some_and(|url| {
+            url.host_str().is_some_and(|host| !bank_logo_host(host))
+        }) {
             req = req.header("Cookie", cookie_hdr);
         }
         let mut resp = req.send().await.map_err(|e| e.to_string())?;
@@ -2403,6 +2410,40 @@ fn legacy_cache_key(url: &str, width: u32) -> String {
     format!("{:016x}", h.finish())
 }
 
+fn bank_logo_redirect_allowed(target: &url::Url, hop: usize) -> bool {
+    hop <= 3 && target.scheme() == "https" && target.host_str().is_some_and(photo_host_allowed)
+}
+
+fn bank_logo_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if bank_logo_redirect_allowed(attempt.url(), attempt.previous().len()) {
+                        attempt.follow()
+                    } else {
+                        attempt.stop()
+                    }
+                }))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+}
+
+fn bank_logo_host(host: &str) -> bool {
+    ["zalopay.vn", "zalopay.com.vn", "vietqr.io"]
+        .iter()
+        .any(|domain| {
+            host == *domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+}
+
 /// Chỉ host CDN Zalo & OA chính thức (VNG/Zalo/Báo Mới); kiểm tra cả host gốc và subdomain.
 /// Thêm `zalo.me` — file Zalo nhiều khi nằm trên `*.chat.zalo.me`/
 /// `tt-files-wpa.chat.zalo.me` (asyncfile), trước đây bị chặn
@@ -2420,9 +2461,9 @@ pub fn photo_host_allowed(host: &str) -> bool {
             | "zaloapp.com"
             | "giphy.com"
             | "zalo.me"
-            | "img.vietqr.io"
             | "tile.openstreetmap.org"
-    ) || h.ends_with(".zdn.vn")
+    ) || bank_logo_host(&h)
+        || h.ends_with(".zdn.vn")
         || h.ends_with(".zadn.vn")
         || h.ends_with(".dlfl.vn")
         || h.ends_with(".dlmd.me")
@@ -3635,6 +3676,27 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
         (core, dir)
+    }
+
+    #[test]
+    fn bank_logo_redirect_targets() {
+        let allowed = |raw, hop| bank_logo_redirect_allowed(&url::Url::parse(raw).unwrap(), hop);
+        assert!(allowed("https://cdn.vietqr.io/a", 1));
+        assert!(allowed("https://cdn.zdn.vn/a", 3));
+        assert!(!allowed("https://cdn.zdn.vn/a", 4));
+        assert!(!allowed("http://cdn.zdn.vn/a", 1));
+        assert!(!allowed("https://vietqr.io.evil.invalid/a", 2));
+        assert!(!allowed("https://127.0.0.1/a", 1));
+    }
+
+    #[test]
+    fn bank_logo_host_boundaries() {
+        for domain in ["zalopay.vn", "zalopay.com.vn", "vietqr.io"] {
+            assert!(photo_host_allowed(domain));
+            assert!(photo_host_allowed(&format!("A.CDN.{}", domain.to_uppercase())));
+            assert!(!photo_host_allowed(&format!("evil{domain}")));
+            assert!(!photo_host_allowed(&format!("{domain}.example.org")));
+        }
     }
 
     #[test]

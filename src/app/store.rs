@@ -21,6 +21,12 @@ pub const GROUP_INFO_CACHE_CAP: usize = 64;
 pub const POLL_CACHE_CAP: usize = 256;
 pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
+pub fn same_group_id(a: &str, b: &str) -> bool {
+    let na = a.trim().strip_prefix("group/").unwrap_or(a.trim());
+    let nb = b.trim().strip_prefix("group/").unwrap_or(b.trim());
+    !na.is_empty() && na == nb
+}
+
 /// Tra alias theo `uid` rồi `global`.
 pub fn alias_lookup<'a>(map: &'a HashMap<String, String>, uid: &str, global: &str) -> Option<&'a str> {
     [uid, global]
@@ -109,6 +115,11 @@ pub struct AppStore {
     pub group_call_invite_open: bool,
     /// Hộp thoại "Gửi danh thiếp" đang mở.
     pub send_card_open: bool,
+    pub send_bank_open: bool,
+    pub saved_bank_accounts: Vec<api::SavedBankAccount>,
+    pub saved_bank_accounts_loading: bool,
+    pub saved_bank_accounts_saving: bool,
+    pub supported_banks: Vec<api::SupportedBankItem>,
     pub group_call_pick_open: bool,
     pub poll_detail_edit: bool,
     pub info_tab: usize,
@@ -398,6 +409,11 @@ impl AppStore {
             group_popup_members: false,
             group_call_invite_open: false,
             send_card_open: false,
+            send_bank_open: false,
+            saved_bank_accounts: Vec::new(),
+            saved_bank_accounts_loading: false,
+            saved_bank_accounts_saving: false,
+            supported_banks: Vec::new(),
             group_call_pick_open: false,
             poll_detail_edit: false,
             info_tab: 0,
@@ -876,6 +892,118 @@ impl AppStore {
         true
     }
 
+    pub fn is_group_tid(&self, tid: &str) -> bool {
+        self.threads
+            .iter()
+            .any(|t| t.group && (t.id == tid || same_group_id(&t.id, tid)))
+            || same_group_id(&self.group_info.id, tid)
+            || self
+                .group_info_cache
+                .keys()
+                .any(|key| same_group_id(key, tid))
+    }
+
+    pub(crate) fn mention_identity(&self, uid: &str, sender: &str) -> Option<(String, String)> {
+        let valid = |name: &&str| !api::looks_unresolved_uid_name(name, uid);
+        let mini = api::cached_user_mini(uid);
+        let friend = self.friends.iter().find(|f| f.uid.trim() == uid);
+        let peer = self
+            .threads
+            .iter()
+            .find(|t| !t.group && !t.cloud && t.id.trim() == uid);
+        let name = [
+            Some(sender),
+            mini.as_ref().map(|m| m.name.as_str()),
+            friend.map(|f| f.zalo_name.as_str()),
+            friend.map(|f| f.name.as_str()),
+            peer.map(|t| t.name.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(valid)?;
+        let avatar = [
+            mini.as_ref().map(|m| m.avatar.as_str()),
+            friend.map(|f| f.avatar.as_str()),
+            peer.map(|t| t.avatar.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|a| !a.is_empty())
+        .unwrap_or_default();
+        Some((name.to_owned(), avatar.to_owned()))
+    }
+
+    /// Composer-only snapshot. Message authors never enter the authoritative group roster.
+    pub fn effective_group_members_for_tid(&self, tid: &str) -> Vec<api::GroupMember> {
+        if tid.trim().is_empty() || !self.is_group_tid(tid) {
+            return Vec::new();
+        }
+        let info = if same_group_id(&self.group_info.id, tid) {
+            Some(&self.group_info)
+        } else {
+            self.group_info_cache.get(tid).or_else(|| {
+                self.group_info_cache
+                    .iter()
+                    .find(|(key, _)| same_group_id(key, tid))
+                    .map(|(_, info)| info)
+            })
+        };
+        let mut out = Vec::new();
+        // Keep the index for upgrades without scanning the roster for every message.
+        let mut indices = HashMap::new();
+        let upgrade = |gm: &mut api::GroupMember, uid: &str, sender: &str| {
+            if !api::looks_unresolved_uid_name(&gm.name, uid) {
+                return;
+            }
+            if let Some((name, avatar)) = self.mention_identity(uid, sender) {
+                gm.name = name;
+                if gm.avatar.is_empty() {
+                    gm.avatar = avatar;
+                }
+            }
+        };
+        for member in info.into_iter().flat_map(|gi| &gi.members) {
+            let uid = member.uid.trim();
+            if indices.contains_key(uid) {
+                continue;
+            }
+            let mut gm = member.clone();
+            upgrade(&mut gm, uid, "");
+            indices.insert(uid, out.len());
+            out.push(gm);
+        }
+        if self
+            .active
+            .as_deref()
+            .is_some_and(|a| a == tid || same_group_id(a, tid))
+        {
+            for msg in self
+                .reply_to
+                .iter()
+                .chain(&self.messages)
+                .filter(|m| !m.mine)
+            {
+                let uid = msg.sender_uid.trim();
+                if uid.is_empty() || uid == "0" {
+                    continue;
+                }
+                if let Some(&idx) = indices.get(uid) {
+                    upgrade(&mut out[idx], uid, &msg.sender);
+                } else if let Some((name, avatar)) = self.mention_identity(uid, &msg.sender) {
+                    indices.insert(uid, out.len());
+                    out.push(api::GroupMember {
+                        uid: uid.to_owned(),
+                        name,
+                        avatar,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// Trả về `true` nếu hội thoại nhóm `tid` đã bật khoá gửi tin nhắn (`lockSendMsg`)
     /// và tài khoản hiện tại không phải trưởng/phó nhóm.
     pub fn is_group_send_locked(&self, tid: &str) -> bool {
@@ -888,12 +1016,7 @@ impl AppStore {
         if !is_group {
             return false;
         }
-        let same_gid = |a: &str, b: &str| {
-            let na = a.trim().strip_prefix("group/").unwrap_or(a.trim());
-            let nb = b.trim().strip_prefix("group/").unwrap_or(b.trim());
-            !na.is_empty() && na == nb
-        };
-        let gi = if same_gid(&self.group_info.id, tid) {
+        let gi = if same_group_id(&self.group_info.id, tid) {
             &self.group_info
         } else if let Some(cached) = self.group_info_cache.get(tid) {
             cached
@@ -1166,6 +1289,11 @@ impl AppStore {
         self.group_popup_members = false;
         self.group_call_invite_open = false;
         self.send_card_open = false;
+        self.send_bank_open = false;
+        self.saved_bank_accounts.clear();
+        self.saved_bank_accounts_loading = false;
+        self.saved_bank_accounts_saving = false;
+        self.supported_banks.clear();
         self.group_call_pick_open = false;
         self.add_to_group_for = None;
         self.confirm_thread_act = None;
@@ -1613,6 +1741,7 @@ impl AppStore {
             || self.group_call_pick_open
             || self.group_call_invite_open
             || self.send_card_open
+            || self.send_bank_open
     }
 
     pub fn close_overlay_modals(&mut self) {
@@ -1631,6 +1760,7 @@ impl AppStore {
         self.group_popup_members = false;
         self.group_call_invite_open = false;
         self.send_card_open = false;
+        self.send_bank_open = false;
         self.group_call_pick_open = false;
         self.create_group_open = false;
         self.invite_group_open = false;
@@ -2202,5 +2332,77 @@ mod alias_tests {
         s.patch_user_alias("u1", "");
         assert_eq!(s.alias_of("u1", ""), None);
         assert!(!s.set_user_aliases(HashMap::from([("g2".into(), "Bạn thân".into())])));
+    }
+}
+
+#[cfg(test)]
+mod group_mention_tests {
+    use super::*;
+
+    #[test]
+    fn group_ids_match_threads_and_cached_rosters() {
+        assert!(same_group_id(" group/42 ", "42"));
+        assert!(!same_group_id("group/", ""));
+        assert!(!same_group_id("42", "43"));
+        let mut s = AppStore::new();
+        s.threads.push(api::Thread {
+            id: "42".into(),
+            group: true,
+            ..Default::default()
+        });
+        assert!(s.is_group_tid("group/42"));
+        assert!(!s.is_group_tid("43"));
+        s.group_info_cache.insert(
+            "group/43".into(),
+            api::GroupInfo {
+                members: vec![api::GroupMember {
+                    uid: "7".into(),
+                    name: "Lan".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(s.is_group_tid("43"));
+        assert_eq!(s.effective_group_members_for_tid("43")[0].name, "Lan");
+    }
+
+    #[test]
+    fn active_senders_only_supplement_the_snapshot() {
+        let mut s = AppStore::new();
+        s.active = Some("group/42".into());
+        s.group_info.id = "42".into();
+        s.group_info.members.push(api::GroupMember {
+            uid: "11".into(),
+            name: "11".into(),
+            ..Default::default()
+        });
+        let msg = |uid: &str, name: &str| api::Message {
+            sender_uid: uid.into(),
+            sender: name.into(),
+            ..Default::default()
+        };
+        s.reply_to = Some(msg("11", "An"));
+        s.messages = vec![
+            msg("22", "Lan"),
+            msg("22", "Lan"),
+            msg("33", "33"),
+            api::Message {
+                mine: true,
+                ..msg("44", "Me")
+            },
+        ];
+        let members = s.effective_group_members_for_tid("group/42");
+        assert_eq!(
+            members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["An", "Lan"]
+        );
+        assert_eq!(s.group_info.members.len(), 1);
+        assert_eq!(s.group_info.members[0].name, "11");
+        s.active = None;
+        assert_eq!(
+            s.effective_group_members_for_tid("42"),
+            s.group_info.members
+        );
     }
 }

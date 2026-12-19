@@ -27,6 +27,7 @@ pub mod rail;
 pub mod reaction;
 pub mod rich;
 pub mod rows;
+pub mod send_bank_modal;
 pub mod send_card_modal;
 pub mod settings;
 pub mod sidebar;
@@ -73,6 +74,7 @@ pub struct RootShell {
     invite_members_modal: Entity<contacts::InviteMembersModalView>,
     group_call_pick_modal: Entity<call::GroupCallPickModalView>,
     group_call_invite_modal: Entity<call::GroupCallInviteModalView>,
+    send_bank_modal: Entity<send_bank_modal::SendBankModalView>,
     send_card_modal: Entity<send_card_modal::SendCardModalView>,
     call_pill: Entity<call::CallPillView>,
     profile_modal: Entity<profile::ProfileModalView>,
@@ -150,6 +152,8 @@ impl RootShell {
             cx.new(|cx| call::GroupCallPickModalView::new(store.clone(), window, cx));
         let group_call_invite_modal =
             cx.new(|cx| call::GroupCallInviteModalView::new(store.clone(), window, cx));
+        let send_bank_modal =
+            cx.new(|cx| send_bank_modal::SendBankModalView::new(store.clone(), window, cx));
         let send_card_modal =
             cx.new(|cx| send_card_modal::SendCardModalView::new(store.clone(), window, cx));
         let call_pill = cx.new(|cx| call::CallPillView::new(store.clone(), cx));
@@ -299,6 +303,7 @@ impl RootShell {
             invite_members_modal,
             group_call_pick_modal,
             group_call_invite_modal,
+            send_bank_modal,
             send_card_modal,
             call_pill,
             profile_modal,
@@ -834,7 +839,8 @@ impl RootShell {
                     || s.invite_group_open
                     || s.group_call_pick_open
                     || s.group_call_invite_open
-                    || s.send_card_open;
+                    || s.send_card_open
+                    || s.send_bank_open;
                 if any {
                     s.close_overlay_modals();
                     cx.notify();
@@ -1404,7 +1410,7 @@ impl Render for RootShell {
             person_card, group_popup_open, create_group_open, invite_group_open,
             group_call_pick_open, group_call_invite_open, profile_modal_open,
             settings_open, sync_open, storage_modal_open, contact_manager_open, lightbox_open,
-            send_card_open, lang) = {
+            send_card_open, send_bank_open, lang) = {
             let s = self.store.read(cx);
             (
                 s.logged_in,
@@ -1448,6 +1454,7 @@ impl Render for RootShell {
                 s.contact_manager_open.is_some(),
                 s.lightbox.is_some(),
                 s.send_card_open,
+                s.send_bank_open,
                 s.lang(),
             )
         };
@@ -2477,6 +2484,9 @@ impl Render for RootShell {
         }
         if group_call_invite_open {
             root = root.child(self.group_call_invite_modal.clone());
+        }
+        if send_bank_open {
+            root = root.child(self.send_bank_modal.clone());
         }
         if send_card_open {
             root = root.child(self.send_card_modal.clone());

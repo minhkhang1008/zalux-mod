@@ -73,6 +73,27 @@ pub fn trailing_mention_query(draft: &str) -> Option<(usize, &str)> {
     Some((at, q))
 }
 
+pub fn mention_query_at_cursor(draft: &str, cursor_byte: usize) -> Option<(usize, &str)> {
+    let caret = crate::app::types::clamp_char_boundary(draft, cursor_byte);
+    trailing_mention_query(&draft[..caret])
+}
+
+fn committed_token_matches(draft: &str, (at, token): &(usize, String)) -> bool {
+    draft.get(*at..).is_some_and(|tail| tail.starts_with(token))
+}
+
+fn splice_accepted_mention(
+    draft: &str,
+    at: usize,
+    caret: usize,
+    chosen_name: &str,
+) -> (String, usize, String) {
+    let token = format!("@{chosen_name} ");
+    let tail = &draft[caret..];
+    let tail = tail.strip_prefix(' ').unwrap_or(tail);
+    (format!("{}{token}{tail}", &draft[..at]), at + token.len(), token)
+}
+
 /// Trích đoạn `:query` ở cuối `draft` khi người dùng đang gõ mã emoji shortcode (vd `:gri`, `:fire`, `:h`).
 /// Trả `(byte_index_of_colon, partial_after_colon)`.
 pub fn trailing_shortcode_query(draft: &str) -> Option<(usize, &str)> {
@@ -617,7 +638,7 @@ fn compute_mention_candidates(
     group_members: &[api::GroupMember],
     aliases: &std::collections::HashMap<String, String>,
 ) -> Option<(usize, String, bool, bool, Vec<api::GroupMember>)> {
-    let (at, q) = trailing_mention_query(draft)?;
+    let (at, q) = mention_query_at_cursor(draft, draft.len())?;
     let ql = q.to_lowercase();
     let q_ascii = fold_vi_ascii(q);
     // `@AI` chỉ gợi ý khi `@` đứng ở đầu tin nhắn (tránh trùng khi tag giữa câu).
@@ -676,6 +697,30 @@ fn compute_mention_candidates(
     }
 }
 
+type CursorMentionCandidates = (usize, usize, String, bool, bool, Vec<api::GroupMember>);
+type ActiveMentionContext = (String, usize, usize, String, bool, bool, Vec<api::GroupMember>);
+
+fn compute_mention_candidates_at_cursor(
+    draft: &str,
+    cursor_byte: usize,
+    is_group: bool,
+    members: &[api::GroupMember],
+    aliases: &std::collections::HashMap<String, String>,
+) -> Option<CursorMentionCandidates> {
+    let caret = crate::app::types::clamp_char_boundary(draft, cursor_byte);
+    let (at, q, ai, all, list) =
+        compute_mention_candidates(&draft[..caret], is_group, members, aliases)?;
+    // Fail-closed privacy guard: never allow replacing the leading `@` of an active `@AI ...`
+    // private prompt with `@All` or a group member when the caret moves inside `@AI`.
+    if draft[..at].trim().is_empty()
+        && crate::app::ai_agent::is_ai_draft(draft)
+        && !draft[caret..].trim().is_empty()
+    {
+        return None;
+    }
+    Some((at, caret, q, ai, all, list))
+}
+
 fn sync_editor_decorations(
     store: &Entity<AppStore>,
     input: &Entity<TextareaState>,
@@ -683,9 +728,10 @@ fn sync_editor_decorations(
 ) {
     let (fmt, theme, draft, is_group, members) = {
         let s = store.read(cx);
-        let is_group = s.active_thread().map(|t| t.group).unwrap_or(false);
-        let members = if is_group && s.active.as_deref() == Some(s.group_info.id.as_str()) {
-            s.group_info.members.clone()
+        let tid = s.active.as_deref().unwrap_or_default();
+        let is_group = s.is_group_tid(tid);
+        let members = if is_group && s.draft.contains('@') {
+            s.effective_group_members_for_tid(tid)
         } else {
             Vec::new()
         };
@@ -780,6 +826,7 @@ pub struct ComposerView {
     mention_sel_idx: usize,
     mention_last_query: String,
     mention_dismissed_at: Option<usize>,
+    mention_committed: Option<(usize, String)>,
     _subs: Vec<Subscription>,
 }
 
@@ -810,6 +857,11 @@ impl ComposerView {
         }
 
         let mut subs = Vec::new();
+        subs.push(cx.observe(&draft_input, |this, _, cx| {
+            if !this.mention_last_query.is_empty() {
+                cx.notify();
+            }
+        }));
         subs.push(cx.observe(&store, |_, _, cx| cx.notify()));
 
         // Lắng nghe sự kiện gõ & nhấn Enter từ Textarea native.
@@ -928,6 +980,12 @@ impl ComposerView {
                     cx.notify();
                 }
                 AppEvent::ComposerSetDraft(text) => {
+                    let s = store.read(cx);
+                    let members = s.effective_group_members_for_tid(s.active.as_deref().unwrap_or_default());
+                    this.sync_committed_from_draft(text, &members);
+                    this.mention_dismissed_at = None;
+                    this.mention_sel_idx = 0;
+                    this.mention_last_query.clear();
                     let next = text.clone();
                     this.suppress_change = true;
                     this.draft_input.update(cx, |s, cx| {
@@ -976,34 +1034,80 @@ impl ComposerView {
             mention_sel_idx: 0,
             mention_last_query: String::new(),
             mention_dismissed_at: None,
+            mention_committed: None,
             _subs: subs,
         }
     }
 
-    fn active_mention_context(
-        &self,
-        cx: &App,
-    ) -> Option<(String, usize, String, bool, bool, Vec<api::GroupMember>)> {
-        let draft = self.draft_input.read(cx).value().to_string();
-        let (is_group, members, aliases) = {
-            let s = self.store.read(cx);
-            let grp = s.active_thread().map(|t| t.group).unwrap_or(false);
-            (grp, s.group_info.members.clone(), s.user_aliases.clone())
-        };
-        let (at, q, include_ai, include_all, list) =
-            compute_mention_candidates(&draft, is_group, &members, &aliases)?;
-        if self.mention_dismissed_at == Some(at) {
+    fn is_committed_mention(&self, draft: &str, at: usize, caret: usize) -> bool {
+        self.mention_committed.as_ref().is_some_and(|committed| {
+            committed.0 == at
+                && caret >= at + committed.1.len()
+                && committed_token_matches(draft, committed)
+        })
+    }
+
+    fn sync_committed_from_draft(&mut self, draft: &str, members: &[api::GroupMember]) {
+        self.mention_committed = find_group_mention_byte_ranges(draft, members)
+            .into_iter()
+            .rfind(|&(_, end)| draft.as_bytes().get(end) == Some(&b' '))
+            .map(|(start, end)| (start, draft[start..=end].to_owned()));
+    }
+
+    fn draft_and_caret(&self, cx: &App) -> (String, usize) {
+        let input = self.draft_input.read(cx);
+        let draft = input.value().to_string();
+        let caret = crate::app::types::clamp_char_boundary(&draft, input.selected_range().end);
+        (draft, caret)
+    }
+
+    fn active_mention_context(&self, cx: &App) -> Option<ActiveMentionContext> {
+        let (draft, caret) = self.draft_and_caret(cx);
+        mention_query_at_cursor(&draft, caret)?;
+        let s = self.store.read(cx);
+        let tid = s.active.as_deref()?;
+        let members = s.effective_group_members_for_tid(tid);
+        let (at, caret, q, include_ai, include_all, list) = compute_mention_candidates_at_cursor(
+            &draft,
+            caret,
+            s.is_group_tid(tid),
+            &members,
+            &s.user_aliases,
+        )?;
+        if self.mention_dismissed_at == Some(at) || self.is_committed_mention(&draft, at, caret) {
             return None;
         }
-        Some((draft, at, q, include_ai, include_all, list))
+        Some((draft, at, caret, q, include_ai, include_all, list))
+    }
+
+    fn accept_mention(
+        &mut self,
+        at: usize,
+        (next, cursor, committed): (String, usize, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mention_committed = Some((at, committed));
+        self.mention_sel_idx = 0;
+        self.mention_last_query.clear();
+        self.mention_dismissed_at = None;
+        self.set_draft_with_cursor_and_focus(next, cursor, window, cx);
     }
 
     fn try_accept_active_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((draft, at, q, include_ai, include_all, members)) = self.active_mention_context(cx) else {
+        let Some((draft, at, caret, q, include_ai, include_all, members)) =
+            self.active_mention_context(cx)
+        else {
             return false;
         };
+        let prefix_count = usize::from(include_ai) + usize::from(include_all);
+        let total = prefix_count + members.len();
+        if total == 0 {
+            return false;
+        }
+        let sel = self.mention_sel_idx.min(total - 1);
         // Nếu người dùng đã gõ đủ `@AI` kèm sẵn tệp/tin Reply và bấm Enter -> gửi thẳng lệnh `@AI` thay vì chỉ thêm dấu cách.
-        if include_ai && q.eq_ignore_ascii_case("ai") {
+        if include_ai && sel == 0 && q.eq_ignore_ascii_case("ai") {
             let has_ctx = {
                 let s = self.store.read(cx);
                 !s.pending_attachments.is_empty() || s.reply_to.is_some()
@@ -1012,28 +1116,19 @@ impl ComposerView {
                 return false;
             }
         }
-        let prefix_count = usize::from(include_ai) + usize::from(include_all);
-        let total = prefix_count + members.len();
-        if total == 0 {
-            return false;
-        }
-        let sel = self.mention_sel_idx.min(total - 1);
-        let base = &draft[..at];
-        let next_draft = if include_ai && sel == 0 {
-            format!("{base}@AI ")
+        let chosen_name = if include_ai && sel == 0 {
+            "AI"
         } else if include_all && sel == usize::from(include_ai) {
-            format!("{base}@All ")
+            "All"
         } else {
-            let m_idx = sel - prefix_count;
-            let Some(m) = members.get(m_idx) else {
-                return false;
-            };
-            format!("{base}@{} ", m.name)
+            &members[sel - prefix_count].name
         };
-        self.mention_sel_idx = 0;
-        self.mention_last_query.clear();
-        self.mention_dismissed_at = None;
-        self.set_draft_and_focus(next_draft, window, cx);
+        self.accept_mention(
+            at,
+            splice_accepted_mention(&draft, at, caret, chosen_name),
+            window,
+            cx,
+        );
         true
     }
 
@@ -1139,13 +1234,26 @@ impl ComposerView {
     }
 
     fn set_draft_and_focus(&mut self, next: String, window: &mut Window, cx: &mut Context<Self>) {
+        let end = next.len();
+        self.set_draft_with_cursor_and_focus(next, end, window, cx);
+    }
+
+    fn set_draft_with_cursor_and_focus(
+        &mut self,
+        next: String,
+        cursor_byte: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.suppress_change = true;
         self.draft_input.update(cx, |s, cx| {
             if next.is_empty() {
                 s.clean(window, cx);
             } else {
                 s.set_value(next.clone(), window, cx);
-                move_cursor_to_end(s, window, cx);
+                let offset = crate::app::types::clamp_char_boundary(&next, cursor_byte);
+                let pos = s.text().offset_to_position(offset);
+                s.set_cursor_position(pos, window, cx);
             }
             s.focus(window, cx);
         });
@@ -1331,7 +1439,7 @@ impl ComposerView {
     }
 
     fn move_mention_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
-        let Some((_draft, _at, _q, include_ai, include_all, members)) = self.active_mention_context(cx) else {
+        let Some((_draft, _at, _caret, _q, include_ai, include_all, members)) = self.active_mention_context(cx) else {
             return false;
         };
         let total = usize::from(include_ai) + usize::from(include_all) + members.len();
@@ -1349,7 +1457,7 @@ impl ComposerView {
     }
 
     fn dismiss_active_mention(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((_draft, at, _q, _include_ai, _include_all, _members)) = self.active_mention_context(cx) else {
+        let Some((_draft, at, _caret, _q, _include_ai, _include_all, _members)) = self.active_mention_context(cx) else {
             return false;
         };
         self.mention_dismissed_at = Some(at);
@@ -1509,11 +1617,23 @@ impl ComposerView {
                     .hover(move |s| s.bg(pal.surface3))
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        this.store.update(cx, |s, cx| {
+                        let clear = this.store.update(cx, |s, cx| {
+                            let prev_name = s.active.as_deref().and_then(|tid| {
+                                chat_actions::resolve_reply_mention_name(s, tid, s.reply_to.as_ref()?)
+                            });
+                            let untouched = prev_name.is_some_and(|name| s.draft.trim() == format!("@{name}"));
                             s.reply_to = None;
+                            if !untouched {
+                                s.sync_active_draft(chat_actions::now_ms());
+                            }
                             cx.notify();
+                            untouched
                         });
-                        this.focus_draft(window, cx);
+                        if clear {
+                            this.set_draft_and_focus(String::new(), window, cx);
+                        } else {
+                            this.focus_draft(window, cx);
+                        }
                     }))
                     .child(icon(IconKind::Close, 14.0, pal.muted)),
             )
@@ -1693,6 +1813,7 @@ impl ComposerView {
         &self,
         draft: &str,
         at_pos: usize,
+        caret: usize,
         include_ai: bool,
         include_all: bool,
         members: &[api::GroupMember],
@@ -1701,8 +1822,10 @@ impl ComposerView {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let base = draft[..at_pos].to_string();
         let mut list = div()
+            .id("composer-mention-popup")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -1740,7 +1863,7 @@ impl ComposerView {
             );
 
         if include_ai {
-            let ai_draft = format!("{base}@AI ");
+            let ai_draft = splice_accepted_mention(draft, at_pos, caret, "AI");
             let is_sel = selected_idx == 0;
             list = list.child(
                 div()
@@ -1764,11 +1887,10 @@ impl ComposerView {
                     })
                     .cursor_pointer()
                     .hover(move |s| s.bg(if is_sel { pal.accent_soft } else { pal.surface3 }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.mention_sel_idx = 0;
-                        this.mention_dismissed_at = None;
-                        this.set_draft_and_focus(ai_draft.clone(), window, cx);
+                        this.accept_mention(at_pos, ai_draft.clone(), window, cx);
                     }))
                     .child(
                         div()
@@ -1812,7 +1934,7 @@ impl ComposerView {
         }
 
         if include_all {
-            let all_draft = format!("{base}@All ");
+            let all_draft = splice_accepted_mention(draft, at_pos, caret, "All");
             let is_sel = selected_idx == usize::from(include_ai);
             list = list.child(
                 div()
@@ -1836,11 +1958,10 @@ impl ComposerView {
                     })
                     .cursor_pointer()
                     .hover(move |s| s.bg(if is_sel { pal.accent_soft } else { pal.surface3 }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.mention_sel_idx = 0;
-                        this.mention_dismissed_at = None;
-                        this.set_draft_and_focus(all_draft.clone(), window, cx);
+                        this.accept_mention(at_pos, all_draft.clone(), window, cx);
                     }))
                     .child(
                         div()
@@ -1894,7 +2015,7 @@ impl ComposerView {
                 .read(cx)
                 .alias_of(&m.uid, &m.global)
                 .map_or_else(|| m.name.clone(), str::to_string);
-            let next_draft = format!("{base}@{mname} ");
+            let next_draft = splice_accepted_mention(draft, at_pos, caret, &mname);
             let mut row = div()
                 .id(SharedString::from(format!("mn-{idx}-{}", m.uid)))
                 .flex()
@@ -1916,11 +2037,10 @@ impl ComposerView {
                 })
                 .cursor_pointer()
                 .hover(move |s| s.bg(if is_sel { pal.accent_soft } else { pal.surface3 }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.mention_sel_idx = 0;
-                    this.mention_dismissed_at = None;
-                    this.set_draft_and_focus(next_draft.clone(), window, cx);
+                    this.accept_mention(at_pos, next_draft.clone(), window, cx);
                 }))
                 .child(render_avatar(
                     &self.store,
@@ -2658,6 +2778,7 @@ impl ComposerView {
         };
 
         let store_img = self.store.clone();
+        let store_bank = self.store.clone();
         let store_card = self.store.clone();
 
         let kbd_hint = if send_on_enter {
@@ -2771,6 +2892,15 @@ impl ComposerView {
                     chat_actions::open_send_card(store_card.clone(), cx);
                 }),
             ))
+            .child(tool_btn(
+                "tool-bank-qr",
+                t(lang, "Gửi mã QR ngân hàng", "Send bank QR"),
+                IconKind::QrCode,
+                false,
+                Box::new(move |_, cx| {
+                    chat_actions::open_send_bank(store_bank.clone(), cx);
+                }),
+            ))
             // 4. Định dạng tin nhắn Aa
             .child(
                 div()
@@ -2859,6 +2989,7 @@ impl Render for ComposerView {
             });
         }
 
+        let (ta_draft, caret) = self.draft_and_caret(cx);
         let (
             lang,
             theme_name,
@@ -2875,8 +3006,8 @@ impl Render for ComposerView {
             reply_to,
         ) = {
             let s = self.store.read(cx);
-            let active_thread = s.active_thread();
-            let grp = active_thread.map(|t| t.group).unwrap_or(false);
+            let tid = s.active.as_deref().unwrap_or_default();
+            let grp = s.is_group_tid(tid);
             (
                 s.lang(),
                 s.shell_settings.theme.clone(),
@@ -2889,7 +3020,11 @@ impl Render for ComposerView {
                 s.shell_settings.send_on_enter,
                 grp,
                 s.is_active_group_send_locked(),
-                s.group_info.members.clone(),
+                if grp && mention_query_at_cursor(&ta_draft, caret).is_some() {
+                    s.effective_group_members_for_tid(tid)
+                } else {
+                    Vec::new()
+                },
                 s.reply_to.clone(),
             )
         };
@@ -2939,19 +3074,33 @@ impl Render for ComposerView {
         }
         let can_send = !draft.trim().is_empty() || !pending_att.is_empty();
 
+        if self.mention_committed.as_ref().is_some_and(|token| !committed_token_matches(&ta_draft, token)) {
+            self.mention_committed = None;
+        }
         let mention_aliases = self.store.read(cx).user_aliases.clone();
-        let mention_ctx =
-            compute_mention_candidates(&draft, is_group, &group_members, &mention_aliases);
-        if let Some((at_pos, ref q, include_ai, include_all, ref list)) = mention_ctx {
+        let mention_ctx = compute_mention_candidates_at_cursor(
+            &ta_draft, caret, is_group, &group_members, &mention_aliases,
+        );
+        if let Some((at_pos, _, ref q, include_ai, include_all, ref list)) = mention_ctx {
             let query_key = format!("{at_pos}:{q}");
+            let total = usize::from(include_ai) + usize::from(include_all) + list.len();
             if self.mention_last_query != query_key {
                 self.mention_last_query = query_key;
-                self.mention_sel_idx = 0;
+                self.mention_sel_idx = if is_group && reply_to.is_some() && include_ai
+                    && !q.eq_ignore_ascii_case("ai")
+                {
+                    if !q.is_empty() && !list.is_empty() {
+                        usize::from(include_ai) + usize::from(include_all)
+                    } else {
+                        1.min(total.saturating_sub(1))
+                    }
+                } else {
+                    0
+                };
                 if self.mention_dismissed_at.is_some_and(|d| d != at_pos) {
                     self.mention_dismissed_at = None;
                 }
             }
-            let total = usize::from(include_ai) + usize::from(include_all) + list.len();
             if total > 0 && self.mention_sel_idx >= total {
                 self.mention_sel_idx = 0;
             }
@@ -2960,8 +3109,10 @@ impl Render for ComposerView {
             self.mention_last_query.clear();
             self.mention_dismissed_at = None;
         }
-        let mention_ctx =
-            mention_ctx.filter(|(at_pos, _, _, _, _)| self.mention_dismissed_at != Some(*at_pos));
+        let mention_ctx = mention_ctx.filter(|(at, caret, _, _, _, _)| {
+            self.mention_dismissed_at != Some(*at)
+                && !self.is_committed_mention(&ta_draft, *at, *caret)
+        });
 
         let store_paste = self.store.clone();
         let input_paste = self.draft_input.clone();
@@ -3043,10 +3194,11 @@ impl Render for ComposerView {
             }));
 
         // Gợi ý @mention / @AI (hỗ trợ cả chat 1-1 lẫn nhóm + chọn nhanh bằng ↑↓ / Tab / Enter).
-        if let Some((at_pos, _q, include_ai, include_all, members)) = mention_ctx {
+        if let Some((at_pos, caret, _q, include_ai, include_all, members)) = mention_ctx {
             root = root.child(self.render_mention_popup(
-                &draft,
+                &ta_draft,
                 at_pos,
+                caret,
                 include_ai,
                 include_all,
                 &members,
@@ -3447,6 +3599,85 @@ impl Render for ComposerView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mention_query_clamps_byte_offsets_and_ignores_suffix() {
+        assert_eq!(mention_query_at_cursor("hi @An later", 6), Some((3, "An")));
+        assert_eq!(mention_query_at_cursor("@Án", 2), Some((0, "")));
+        assert_eq!(mention_query_at_cursor("@Án", 99), Some((0, "Án")));
+        assert_eq!(mention_query_at_cursor("hi @An", 3), None);
+    }
+
+    #[test]
+    fn accepted_mention_preserves_tail_and_reuses_space() {
+        for draft in ["hi @Alater", "hi @A later"] {
+            let (next, cursor, token) = splice_accepted_mention(draft, 3, 5, "Ánh");
+            assert_eq!(next, "hi @Ánh later");
+            assert_eq!(&next[cursor..], "later");
+            assert_eq!(token, "@Ánh ");
+        }
+    }
+
+    #[test]
+    fn committed_short_name_survives_typing_but_not_backspace() {
+        let (draft, caret, token) = splice_accepted_mention("@A", 0, 2, "An");
+        let committed = (0, token);
+        let members = [api::GroupMember {
+            name: "An Nguyễn".into(),
+            ..Default::default()
+        }];
+        let candidates = |text: &str| {
+            compute_mention_candidates_at_cursor(
+                text,
+                text.len(),
+                true,
+                &members,
+                &Default::default(),
+            )
+        };
+        assert!(candidates(&draft).is_some());
+        assert!(committed_token_matches(&draft, &committed));
+        assert!(committed_token_matches("@An N", &committed));
+        let edited = &draft[..caret - 1];
+        assert!(!committed_token_matches(edited, &committed));
+        assert!(candidates(edited).is_some());
+    }
+
+    #[test]
+    fn candidates_at_caret_match_only_the_partial_name() {
+        let members = [api::GroupMember {
+            name: "An Nguyễn".into(),
+            ..Default::default()
+        }];
+        let (at, caret, query, ai, all, list) = compute_mention_candidates_at_cursor(
+            "hi @An later",
+            6,
+            true,
+            &members,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!((at, caret, query.as_str()), (3, 6, "An"));
+        assert!(!ai && !all);
+        assert_eq!(list, members);
+        // Fail-closed: moving caret inside leading `@AI` of a private prompt must not open popup.
+        assert!(compute_mention_candidates_at_cursor(
+            "@AI secret",
+            1,
+            true,
+            &members,
+            &Default::default(),
+        )
+        .is_none());
+        assert!(compute_mention_candidates_at_cursor(
+            "  @ai secret",
+            3,
+            true,
+            &members,
+            &Default::default(),
+        )
+        .is_none());
+    }
 
     #[test]
     fn trailing_mention_query_parses_valid_mentions() {
