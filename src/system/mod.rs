@@ -285,6 +285,10 @@ pub fn saved_chat_window_origin() -> Option<(f64, f64)> {
 
 #[derive(Clone, Debug, Default)]
 pub struct IncomingMessage {
+    pub msg_id: String,
+    pub sender_uid: String,
+    pub avatar: String,
+    pub session_gen: u64,
     pub thread_id: String,
     pub thread_name: String,
     pub sender: String,

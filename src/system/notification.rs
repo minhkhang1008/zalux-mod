@@ -1,4 +1,4 @@
-//! Desktop notification qua DBus (`org.freedesktop.Notifications`).
+//! Thông báo desktop qua GPUI trên macOS và dịch vụ hệ thống trên nền tảng khác.
 //!
 //! notify-rust dùng zbus thuần Rust — **không cần libnotify/notify-send** lúc
 //! chạy; desktop không có notification server thì `show()` trả Err và bị
@@ -22,10 +22,11 @@ use serde_json::json;
 use super::window_state::{self, ShellSettings};
 use super::{EventTx, IncomingMessage};
 
-/// Cửa sổ dedupe: trùng (thread, sender, body) trong khoảng này → bỏ.
+/// Cửa sổ dedupe: trùng ID trong cùng hội thoại (dự phòng bằng nội dung) trong khoảng này → bỏ.
 pub const DEDUPE_WINDOW_MS: i64 = 15_000;
-/// Cooldown mỗi thread giữa 2 notification liên tiếp.
+/// Thời gian im lặng để bắt đầu chuỗi tin mới.
 pub const THREAD_COOLDOWN_MS: i64 = 3_000;
+pub const INDIVIDUAL_BURST_ALLOWANCE: u32 = 4;
 /// Số tin tích trong cooldown để buộc phát notification tổng hợp.
 pub const BURST_LIMIT: u32 = 5;
 /// Khoảng tối thiểu giữa 2 notification tổng hợp của cùng thread.
@@ -36,7 +37,7 @@ pub struct NotificationRequest {
     pub title: String,
     pub body: String,
     pub thread_id: String,
-    /// ID DBus ổn định (FNV hash thread+body) — server thay notification
+    /// ID DBus ổn định (FNV hash thread + ID hoặc nội dung) — server thay notification
     /// cùng id thay vì xếp chồng.
     pub dbus_id: u32,
     /// true = notification tổng hợp "N tin nhắn mới".
@@ -49,11 +50,10 @@ pub struct NotificationRequest {
 
 #[derive(Default)]
 pub struct FilterState {
-    /// (thread, body-prefix) → last ts cho dedupe trùng lặp.
+    /// (thread, ID hoặc đầu nội dung) → last ts cho dedupe trùng lặp.
     seen: HashMap<(String, String), i64>,
-    /// thread → (last fire ts, số tin tích từ lần fire gần nhất).
-    thread_last_fire: HashMap<String, i64>,
-    thread_pending: HashMap<String, u32>,
+    thread_last_event: HashMap<String, i64>,
+    thread_burst_count: HashMap<String, u32>,
     /// ts gần nhất của notification **tổng hợp** theo thread.
     thread_summary_fire: HashMap<String, i64>,
 }
@@ -74,9 +74,14 @@ impl FilterState {
             return None;
         }
 
+        let id = msg.msg_id.trim();
         let key = (
             msg.thread_id.clone(),
-            body.chars().take(80).collect::<String>(),
+            if id.is_empty() {
+                format!("body:{}", body.chars().take(80).collect::<String>())
+            } else {
+                format!("id:{id}")
+            },
         );
         if let Some(&last) = self.seen.get(&key) {
             if now_ms - last < DEDUPE_WINDOW_MS {
@@ -90,23 +95,25 @@ impl FilterState {
                 .retain(|_, ts| now_ms - *ts < DEDUPE_WINDOW_MS * 4);
         }
 
-        let last_fire = self
-            .thread_last_fire
+        let last_ev = self
+            .thread_last_event
             .get(&msg.thread_id)
             .copied()
             .unwrap_or(i64::MIN / 2);
-        let pending = self
-            .thread_pending
-            .get(&msg.thread_id)
-            .copied()
-            .unwrap_or(0);
-        let since = now_ms.saturating_sub(last_fire);
-
+        let prev_burst = if now_ms.saturating_sub(last_ev) >= THREAD_COOLDOWN_MS {
+            0
+        } else {
+            self.thread_burst_count
+                .get(&msg.thread_id)
+                .copied()
+                .unwrap_or(0)
+        };
+        let burst_count = prev_burst + 1;
+        self.thread_last_event.insert(msg.thread_id.clone(), now_ms);
+        self.thread_burst_count
+            .insert(msg.thread_id.clone(), burst_count);
         let lang = crate::i18n::Lang::from_code(&cfg.lang);
-
-        if since >= THREAD_COOLDOWN_MS {
-            self.thread_last_fire.insert(msg.thread_id.clone(), now_ms);
-            self.thread_pending.insert(msg.thread_id.clone(), 0);
+        if burst_count <= INDIVIDUAL_BURST_ALLOWANCE {
             let title = notification_title_for(msg, lang);
             let shown_body = if cfg.notify_hide_preview {
                 crate::i18n::t(lang, "Bạn có tin nhắn mới", "You have a new message").to_string()
@@ -117,29 +124,26 @@ impl FilterState {
                 title,
                 body: shown_body,
                 thread_id: msg.thread_id.clone(),
-                dbus_id: dbus_id(&msg.thread_id, &body),
+                dbus_id: dbus_id(&msg.thread_id, if id.is_empty() { &body } else { id }),
                 is_summary: false,
             });
         }
 
-        // Trong cooldown: tích tin; đủ lớn và qua cooldown summary → phát gộp.
-        let n = pending + 1;
-        self.thread_pending.insert(msg.thread_id.clone(), n);
         let last_summary = self
             .thread_summary_fire
             .get(&msg.thread_id)
             .copied()
             .unwrap_or(i64::MIN / 2);
-        if n >= BURST_LIMIT && now_ms - last_summary >= SUMMARY_MIN_INTERVAL_MS {
-            self.thread_last_fire.insert(msg.thread_id.clone(), now_ms);
+        if burst_count >= BURST_LIMIT
+            && now_ms.saturating_sub(last_summary) >= SUMMARY_MIN_INTERVAL_MS
+        {
             self.thread_summary_fire
                 .insert(msg.thread_id.clone(), now_ms);
-            self.thread_pending.insert(msg.thread_id.clone(), 0);
             let title = notification_title_for(msg, lang);
             let summary_body = if lang.is_en() {
-                format!("{n} new messages")
+                format!("{burst_count} new messages")
             } else {
-                format!("{n} tin nhắn mới")
+                format!("{burst_count} tin nhắn mới")
             };
             return Some(NotificationRequest {
                 title,
@@ -343,7 +347,7 @@ pub const EMOJI_MAP: &[(&str, &str)] = &[
 static STATE: OnceLock<Mutex<FilterState>> = OnceLock::new();
 static SINK: OnceLock<Mutex<Option<EventTx>>> = OnceLock::new();
 static LAST_SOUND_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-const SOUND_DEBOUNCE_MS: i64 = 1_500;
+const SOUND_DEBOUNCE_MS: i64 = 600;
 
 fn state() -> &'static Mutex<FilterState> {
     STATE.get_or_init(|| Mutex::new(FilterState::default()))
@@ -384,7 +388,7 @@ fn now_ms() -> i64 {
 /// nghẽn event pump.
 ///
 /// Âm báo tin nhắn đến: khi bật âm thanh và hội thoại không tắt thông báo, tin nhắn mới
-/// phát tiếng (debounce 1.5s chống dội) — trừ tin thuộc đúng hội thoại đang mở trên cửa sổ
+/// phát tiếng (debounce 600ms chống dội) — trừ tin thuộc đúng hội thoại đang mở trên cửa sổ
 /// chính khi chưa bật `notify_when_focused` (#123). Popup desktop tuân thủ `notifications`
 /// & `notify_when_focused` theo trạng thái focus cửa sổ như trước.
 pub fn notify_incoming(msg: IncomingMessage) {
@@ -401,11 +405,14 @@ pub fn notify_incoming(msg: IncomingMessage) {
         st.decide(&cfg, focused, &msg, now)
     };
     let Some(req) = req else { return };
+    #[cfg(target_os = "macos")]
+    emit_desktop_toast(&req, &msg);
+    #[cfg(not(target_os = "macos"))]
     std::thread::spawn(move || show(&req));
 }
 
 /// Phát một notification hệ thống + nối callback click → `system-event`.
-/// Linux dùng DBus (`zbus` thuần Rust); Windows dùng toast, macOS dùng UserNotifications.
+/// Linux dùng DBus (`zbus` thuần Rust).
 #[cfg(target_os = "linux")]
 fn show(req: &NotificationRequest) {
     use tracing::debug;
@@ -566,9 +573,8 @@ pub fn request_notification_permission_if_needed() {
     mac::request_permission();
 }
 
-/// Sinh định danh duy nhất cho mỗi thông báo tin nhắn trên macOS (vẫn gom nhóm theo
-/// `threadIdentifier`), tránh việc `UNUserNotificationCenter` âm thầm thay thế mục cũ
-/// trong Notification Center mà không hiện banner mới khi nội dung lặp lại (vd "ok", "[Ảnh]").
+/// Định dạng ID cũ của thông báo macOS, giữ cho kiểm thử hồi quy.
+#[cfg(test)]
 fn unique_message_identifier(thread_id: &str, ts_ms: i64, seq: u64) -> String {
     format!("zalux-msg-{thread_id}-{ts_ms}-{seq}")
 }
@@ -640,141 +646,34 @@ pub fn test_and_fix_notifications(lang: crate::i18n::Lang) -> NotificationDiagRe
 
     #[cfg(target_os = "macos")]
     {
-        mac::install();
-        if !mac::bundled() {
-            return match mac::post_checked(title, body, mac::Payload::Test) {
-                Ok(()) => NotificationDiagReport {
-                    ok: true,
-                    warning: true,
-                    summary: t(
-                        lang,
-                        "Đã gửi qua AppleScript (đang chạy ngoài Zalux.app — hãy mở /Applications/Zalux.app để nhận thông báo gốc macOS).",
-                        "Sent via AppleScript (running outside Zalux.app — launch /Applications/Zalux.app for native macOS notifications).",
-                    )
-                    .to_string(),
-                    settings_patched,
-                    can_open_os_settings: true,
-                },
-                Err(err) => NotificationDiagReport {
-                    ok: false,
-                    warning: false,
-                    summary: format!(
-                        "{}: {err}",
-                        t(
-                            lang,
-                            "Không gửi được vì đang chạy ngoài Zalux.app",
-                            "Failed because app is running outside Zalux.app",
-                        )
-                    ),
-                    settings_patched,
-                    can_open_os_settings: true,
-                },
-            };
-        }
-
-        let mut status = mac::query_settings();
-        if let Some(st) = status {
-            if st.is_not_determined() {
-                match mac::request_permission_blocking() {
-                    Ok(true) => {
-                        fixes.push(t(
-                            lang,
-                            "Đã xin và được cấp quyền thông báo macOS",
-                            "Requested and obtained macOS notification permission",
-                        ));
-                        status = mac::query_settings();
-                    }
-                    Ok(false) => {
-                        return NotificationDiagReport {
-                            ok: false,
-                            warning: false,
-                            summary: t(
-                                lang,
-                                "Bạn vừa từ chối quyền thông báo của Zalux. Hãy bấm 'Mở Cài đặt hệ thống' và bật Cho phép thông báo cho Zalux.",
-                                "Notification permission was denied. Click 'OS Settings' and turn on Allow Notifications for Zalux.",
-                            )
-                            .to_string(),
-                            settings_patched,
-                            can_open_os_settings: true,
-                        };
-                    }
-                    Err(err) => {
-                        return NotificationDiagReport {
-                            ok: false,
-                            warning: false,
-                            summary: format!(
-                                "{}: {err}",
-                                t(
-                                    lang,
-                                    "Lỗi xin quyền thông báo macOS",
-                                    "macOS notification permission error",
-                                )
-                            ),
-                            settings_patched,
-                            can_open_os_settings: true,
-                        };
-                    }
+        let mut native_calls_denied = false;
+        if mac::bundled() {
+            mac::install();
+            if let Some(status) = mac::query_settings() {
+                if status.is_not_determined() {
+                    mac::request_permission();
+                } else if status.is_denied() {
+                    native_calls_denied = true;
                 }
             }
         }
-
-        if let Some(st) = status {
-            if st.is_denied() {
-                return NotificationDiagReport {
-                    ok: false,
-                    warning: false,
-                    summary: t(
-                        lang,
-                        "macOS đang tắt quyền thông báo cho Zalux. Hãy bấm 'Mở Cài đặt hệ thống' → bật Cho phép thông báo (Allow Notifications).",
-                        "macOS has notifications disabled for Zalux. Click 'OS Settings' → turn on Allow Notifications.",
-                    )
-                    .to_string(),
-                    settings_patched,
-                    can_open_os_settings: true,
-                };
-            }
-            if st.banners_disabled() {
-                return NotificationDiagReport {
-                    ok: false,
-                    warning: true,
-                    summary: t(
-                        lang,
-                        "Zalux đã có quyền nhưng kiểu thông báo trên macOS đang đặt là 'Không' (None). Hãy bấm 'Mở Cài đặt hệ thống' và chọn Biểu ngữ (Banners).",
-                        "Zalux is authorized, but macOS alert style is set to 'None'. Click 'OS Settings' and select Banners.",
-                    )
-                    .to_string(),
-                    settings_patched,
-                    can_open_os_settings: true,
-                };
-            }
+        if !has_event_sink() {
+            return NotificationDiagReport {
+                ok: false,
+                warning: false,
+                summary: t(
+                    lang,
+                    "Giao diện thông báo chưa sẵn sàng.",
+                    "The notification interface is not ready.",
+                )
+                .into(),
+                settings_patched,
+                can_open_os_settings: native_calls_denied,
+            };
         }
-
-        if let Err(first_err) = mac::post_checked(title, body, mac::Payload::Test) {
-            // Thử tự sửa 1 lần bằng cách xin lại quyền (hay gặp sau khi build lại Zalux.app).
-            let _ = mac::request_permission_blocking();
-            if let Err(err) = mac::post_checked(title, body, mac::Payload::Test) {
-                return NotificationDiagReport {
-                    ok: false,
-                    warning: false,
-                    summary: format!(
-                        "{}: {err} ({first_err})",
-                        t(
-                            lang,
-                            "macOS từ chối gửi thông báo",
-                            "macOS rejected notification delivery",
-                        )
-                    ),
-                    settings_patched,
-                    can_open_os_settings: true,
-                };
-            }
-            fixes.push(t(
-                lang,
-                "Đã làm mới đăng ký thông báo macOS",
-                "Refreshed macOS notification registration",
-            ));
-        }
-
+        emit_system_event(json!({
+            "action": "desktop-toast", "thread_id": "", "title": title, "body": body, "test": true
+        }));
         let mut parts: Vec<String> = Vec::new();
         if !fixes.is_empty() {
             parts.push(fixes.join(" · "));
@@ -787,8 +686,8 @@ pub fn test_and_fix_notifications(lang: crate::i18n::Lang) -> NotificationDiagRe
             )
             .to_string(),
         );
-        let warning = !cfg.notify_when_focused;
-        if warning {
+        let mut warning = !cfg.notify_when_focused;
+        if !cfg.notify_when_focused {
             parts.push(
                 t(
                     lang,
@@ -798,13 +697,24 @@ pub fn test_and_fix_notifications(lang: crate::i18n::Lang) -> NotificationDiagRe
                 .to_string(),
             );
         }
-        return NotificationDiagReport {
+        if native_calls_denied {
+            warning = true;
+            parts.push(
+                t(
+                    lang,
+                    "Quyền thông báo hệ thống macOS đang tắt — hãy mở Cài đặt hệ thống để bật lại cho thông báo cuộc gọi đến.",
+                    "macOS system notification permission is denied — open OS Settings to re-enable native incoming call alerts.",
+                )
+                .to_string(),
+            );
+        }
+        NotificationDiagReport {
             ok: true,
             warning,
             summary: parts.join(" "),
             settings_patched,
-            can_open_os_settings: false,
-        };
+            can_open_os_settings: native_calls_denied,
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -865,10 +775,20 @@ pub fn test_and_fix_notifications(lang: crate::i18n::Lang) -> NotificationDiagRe
 }
 
 #[cfg(target_os = "macos")]
-fn show(req: &NotificationRequest) {
-    if let Err(err) = mac::post_checked(&req.title, &req.body, mac::Payload::Message(req)) {
-        tracing::warn!("[shell] macOS notification failed: {err}");
-    }
+fn has_event_sink() -> bool {
+    SINK.get()
+        .and_then(|s| s.lock().ok())
+        .is_some_and(|s| s.as_ref().is_some_and(|tx| !tx.is_closed()))
+}
+
+#[cfg(target_os = "macos")]
+fn emit_desktop_toast(req: &NotificationRequest, msg: &IncomingMessage) {
+    emit_system_event(json!({
+        "action": "desktop-toast", "thread_id": req.thread_id, "title": req.title,
+        "body": req.body, "sender_uid": msg.sender_uid, "avatar": msg.avatar,
+        "session_gen": msg.session_gen,
+        "is_group": msg.is_group, "is_summary": req.is_summary, "test": false
+    }));
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -882,7 +802,7 @@ fn show(req: &NotificationRequest) {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{emit_system_event, json, now_ms, unique_message_identifier, NotificationRequest, OnceLock};
+    use super::{emit_system_event, json, OnceLock};
     use crate::system::tray;
     use block2::{DynBlock, RcBlock};
     use objc2::{
@@ -901,7 +821,6 @@ mod mac {
 
     const CALL_ID: &str = "zalux-incoming-call";
     const CATEGORY: &str = "ZALUX_INCOMING_CALL";
-    static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
     static CALL_GEN: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn bundled() -> bool {
@@ -911,8 +830,6 @@ mod mac {
     #[derive(Clone, Copy, Debug)]
     pub(super) struct MacNotifStatus {
         pub auth: UNAuthorizationStatus,
-        pub alert_setting: UNNotificationSetting,
-        pub alert_style: UNAlertStyle,
     }
 
     impl MacNotifStatus {
@@ -921,10 +838,6 @@ mod mac {
         }
         pub(super) fn is_denied(self) -> bool {
             self.auth == UNAuthorizationStatus::Denied
-        }
-        pub(super) fn banners_disabled(self) -> bool {
-            self.alert_setting == UNNotificationSetting::Disabled
-                || self.alert_style == UNAlertStyle::None
         }
     }
 
@@ -954,43 +867,12 @@ mod mac {
                     let s = unsafe { settings.as_ref() };
                     let _ = tx.try_send(MacNotifStatus {
                         auth: s.authorizationStatus(),
-                        alert_setting: s.alertSetting(),
-                        alert_style: s.alertStyle(),
                     });
                 });
             });
             UNUserNotificationCenter::currentNotificationCenter()
                 .getNotificationSettingsWithCompletionHandler(&done);
             rx.recv_timeout(Duration::from_secs(3)).ok()
-        })
-    }
-
-    pub(super) fn request_permission_blocking() -> Result<bool, String> {
-        autoreleasepool(|_| {
-            if !bundled() {
-                return Ok(false);
-            }
-            install();
-            let (tx, rx) = mpsc::sync_channel(1);
-            let done = RcBlock::new(move |granted: Bool, error: *mut NSError| {
-                autoreleasepool(|_| {
-                    let res = if !error.is_null() {
-                        Err(format_nserror(error))
-                    } else {
-                        Ok(granted.as_bool())
-                    };
-                    let _ = tx.try_send(res);
-                });
-            });
-            UNUserNotificationCenter::currentNotificationCenter()
-                .requestAuthorizationWithOptions_completionHandler(
-                    UNAuthorizationOptions::Alert
-                        | UNAuthorizationOptions::Sound
-                        | UNAuthorizationOptions::Badge,
-                    &done,
-                );
-            rx.recv_timeout(Duration::from_secs(15))
-                .unwrap_or_else(|_| Err("Hết thời gian chờ hộp thoại cấp quyền macOS".into()))
         })
     }
 
@@ -1105,9 +987,7 @@ mod mac {
     }
 
     pub(super) enum Payload<'a> {
-        Message(&'a NotificationRequest),
         Call(&'a str, bool),
-        Test,
     }
 
     pub(super) fn post(title: &str, body: &str, payload: Payload<'_>) {
@@ -1144,34 +1024,13 @@ mod mac {
                 });
             }
             install();
-            let call_gen_snapshot = matches!(payload, Payload::Call(_, _))
-                .then(|| CALL_GEN.load(Ordering::SeqCst));
-            // Không chặn thông báo cuộc gọi đến tới 15s để hỏi quyền; chỉ tự xin quyền cho tin nhắn/test.
-            if !matches!(payload, Payload::Call(_, _)) {
-                if let Some(st) = query_settings() {
-                    if st.is_not_determined() {
-                        let _ = request_permission_blocking();
-                    }
-                }
-            }
+            let call_gen_snapshot = CALL_GEN.load(Ordering::SeqCst);
             let content = UNMutableNotificationContent::new();
             content.setTitle(&NSString::from_str(title));
             content.setBody(&NSString::from_str(body));
             // Leave sound nil. Zalux owns sound playback and mute preferences.
             let center = UNUserNotificationCenter::currentNotificationCenter();
             let (id, info) = match payload {
-                Payload::Message(req) => {
-                    let thread = NSString::from_str(&req.thread_id);
-                    content.setThreadIdentifier(&thread);
-                    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-                    (
-                        unique_message_identifier(&req.thread_id, now_ms(), seq),
-                        NSDictionary::<NSString, NSString>::from_slices::<NSString>(
-                            &[&NSString::from_str("thread_id")],
-                            &[&thread],
-                        ),
-                    )
-                }
                 Payload::Call(call_id, group) => {
                     // Dọn banner cuộc gọi cũ trước khi bắn cuộc gọi mới để macOS luôn hiện banner mới.
                     let ids = NSArray::from_retained_slice(&[NSString::from_str(CALL_ID)]);
@@ -1186,16 +1045,6 @@ mod mac {
                                 &NSString::from_str(call_id),
                                 &NSString::from_str(if group { "1" } else { "0" }),
                             ],
-                        ),
-                    )
-                }
-                Payload::Test => {
-                    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-                    (
-                        format!("zalux-test-{}-{seq}", now_ms()),
-                        NSDictionary::<NSString, NSString>::from_slices::<NSString>(
-                            &[&NSString::from_str("test_noti")],
-                            &[&NSString::from_str("1")],
                         ),
                     )
                 }
@@ -1221,10 +1070,8 @@ mod mac {
                     let _ = tx.try_send(res);
                 });
             });
-            if let Some(gen) = call_gen_snapshot {
-                if CALL_GEN.load(Ordering::SeqCst) != gen {
-                    return Ok(());
-                }
+            if CALL_GEN.load(Ordering::SeqCst) != call_gen_snapshot {
+                return Ok(());
             }
             center.addNotificationRequest_withCompletionHandler(&request, Some(&done));
             rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| {
@@ -1462,6 +1309,7 @@ mod tests {
             mine: false,
             muted: false,
             active_thread: false,
+            ..Default::default()
         }
     }
 
@@ -1477,6 +1325,7 @@ mod tests {
             mine: false,
             muted: false,
             active_thread: false,
+            ..Default::default()
         };
         let req = st
             .decide(&cfg(), false, &gm, 1_000_000)
@@ -1505,6 +1354,7 @@ mod tests {
             mine: false,
             muted: false,
             active_thread: false,
+            ..Default::default()
         };
         let req = st
             .decide(&cfg(), false, &gm, 2_000_000)
@@ -1593,60 +1443,69 @@ mod tests {
     }
 
     #[test]
-    fn thread_cooldown_suppresses_fast_burst() {
+    fn allows_three_and_four_rapid_messages_individually() {
         let mut st = FilterState::default();
-        let r = st
-            .decide(&cfg(), false, &msg("t", "A", "tin 1"), 0)
-            .is_some();
-        assert!(r);
-        for i in 2..4u32 {
-            let body = format!("tin {i}");
+        for now in [0, 400, 900, 1200] {
             assert!(
-                st.decide(&cfg(), false, &msg("t", "A", &body), 1_000)
-                    .is_none(),
-                "tin {i} phải bị cooldown 3s chặn"
+                !st.decide(&cfg(), false, &msg("t", "A", &now.to_string()), now)
+                    .unwrap()
+                    .is_summary
             );
         }
     }
 
     #[test]
-    fn burst_collapses_into_summary() {
+    fn three_identical_photo_previews_with_distinct_msg_ids_all_notify() {
         let mut st = FilterState::default();
-        // fire đầu tiên tại ts=0
-        assert!(st.decide(&cfg(), false, &msg("t", "A", "m0"), 0).is_some());
-        // 4 tin dồn trong cooldown (pending=4)
-        for i in 1..BURST_LIMIT {
-            let body = format!("m{i}");
-            assert!(st
-                .decide(&cfg(), false, &msg("t", "A", &body), 400 + 300 * i as i64)
-                .is_none());
+        let mut photo = msg("t", "A", "[Hình ảnh]");
+        for (now, id) in [(0, "m1"), (400, "m2"), (900, "m3")] {
+            photo.msg_id = id.into();
+            let req = st.decide(&cfg(), false, &photo, now).unwrap();
+            assert!(!req.is_summary);
+            assert_eq!(req.dbus_id, dbus_id("t", id));
         }
-        // tin thứ 5 (pending=5) → summary "5 tin nhắn mới"
-        let r = st
-            .decide(&cfg(), false, &msg("t", "A", "m5"), 1_700)
-            .unwrap();
-        assert!(r.is_summary);
-        assert_eq!(r.body, "5 tin nhắn mới");
-        // Flood tiếp diễn: pending tích lại tới 5 lần nữa nhưng SUMMARY gate
-        // (>=20s) chặn summary thứ hai, cooldown (3s) chưa qua → im lặng.
-        for i in 6..11u32 {
-            let body = format!("m{i}");
-            assert!(
-                st.decide(&cfg(), false, &msg("t", "A", &body), 1_800 + 20 * i as i64)
-                    .is_none(),
-                "m{i} phải bị chặn (cooldown + interval summary)"
-            );
+        photo.msg_id = " m1 ".into();
+        assert!(st.decide(&cfg(), false, &photo, 1000).is_none());
+    }
+
+    fn assert_burst(c: &ShellSettings, summary: &str) {
+        let mut st = FilterState::default();
+        for i in 1..=10 {
+            let req = st.decide(c, false, &msg("t", "A", &format!("m{i}")), i * 900);
+            match i {
+                1..=4 => assert!(!req.unwrap().is_summary),
+                5 => {
+                    let req = req.unwrap();
+                    assert!(req.is_summary);
+                    assert_eq!(req.body, summary);
+                }
+                _ => assert!(req.is_none()),
+            }
         }
-        // Hết cooldown, tin mới được phát lại bình thường (không summary).
-        let r = st
-            .decide(
-                &cfg(),
-                false,
-                &msg("t", "A", "m12"),
-                1_700 + THREAD_COOLDOWN_MS,
-            )
-            .expect("qua cooldown 3s phải phát thường");
-        assert!(!r.is_summary);
+        assert!(
+            !st.decide(c, false, &msg("t", "A", "next"), 9000 + THREAD_COOLDOWN_MS)
+                .unwrap()
+                .is_summary
+        );
+    }
+
+    #[test]
+    fn burst_collapses_into_summary() {
+        assert_burst(&cfg(), "5 tin nhắn mới");
+    }
+
+    #[test]
+    fn continuous_burst_repeats_summary_only_after_interval() {
+        let mut st = FilterState::default();
+        let c = cfg();
+        for i in 1..=25 {
+            let req = st.decide(&c, false, &msg("t", "A", &format!("m{i}")), i * 1000);
+            match i {
+                1..=4 => assert!(!req.unwrap().is_summary),
+                5 | 25 => assert_eq!(req.unwrap().body, format!("{i} tin nhắn mới")),
+                _ => assert!(req.is_none()),
+            }
+        }
     }
 
     #[test]
@@ -1720,17 +1579,7 @@ mod tests {
         let r2 = st.decide(&c, false, &empty, 0).unwrap();
         assert_eq!(r2.body, "(new message)");
 
-        for i in 1..BURST_LIMIT {
-            let body = format!("m{i}");
-            assert!(st
-                .decide(&c, false, &msg("t2", "Bob", &body), 200 * i as i64)
-                .is_none());
-        }
-        let r3 = st
-            .decide(&c, false, &msg("t2", "Bob", "m5"), 1_200)
-            .unwrap();
-        assert!(r3.is_summary);
-        assert_eq!(r3.body, "5 new messages");
+        assert_burst(&c, "5 new messages");
     }
 
     #[test]
@@ -1741,10 +1590,10 @@ mod tests {
         c.notify_when_focused = false;
         let m = msg("t1", "Lan", "hi");
         assert!(should_play_incoming_sound(&c, &m, 10_000));
-        // Trong cửa sổ debounce 1.5s không phát chồng
-        assert!(!should_play_incoming_sound(&c, &m, 10_800));
-        // Sau 1.5s phát lại bình thường
-        assert!(should_play_incoming_sound(&c, &m, 12_000));
+        // Trong cửa sổ debounce 600ms không phát chồng
+        assert!(!should_play_incoming_sound(&c, &m, 10_300));
+        // Sau 600ms phát lại bình thường
+        assert!(should_play_incoming_sound(&c, &m, 10_700));
         // Tin của mình hoặc hội thoại mute hoặc tắt sound -> im lặng
         let mut mine = m.clone();
         mine.mine = true;

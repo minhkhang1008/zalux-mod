@@ -898,6 +898,7 @@ fn main() {
         let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
         let reopening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
         let hidden_by_tray = Rc::new(Cell::new(false));
+        let bg_entered = Rc::new(Cell::new(false));
         let incoming_win: Rc<RefCell<Option<WindowHandle<ui::call_window::IncomingCallWindowView>>>> =
             Rc::new(RefCell::new(None));
         let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
@@ -941,6 +942,7 @@ fn main() {
             let main_win_sub = main_win.clone();
             let reopening_sub = reopening_main.clone();
             let hidden_sub = hidden_by_tray.clone();
+            let bg_sub = bg_entered.clone();
             let incoming_win_sub = incoming_win.clone();
             let active_win_sub = active_win.clone();
             let boot_win_sub = boot_win.clone();
@@ -949,6 +951,9 @@ fn main() {
                 app::AppEvent::FocusMainWindow
                 | app::AppEvent::TrayUnavailable
                 | app::AppEvent::LoggedInChanged(false) => {
+                    if matches!(ev, app::AppEvent::LoggedInChanged(false)) {
+                        ui::notification_popup::close_all(cx);
+                    }
                     let existing = *main_win_sub.borrow();
                     if system::is_quitting() || *reopening_sub.borrow() {
                         return;
@@ -958,6 +963,7 @@ fn main() {
                     {
                         return;
                     }
+                    bg_sub.set(false);
                     hidden_sub.set(false);
                     if let Some(h) = existing {
                         let is_active = h
@@ -1022,6 +1028,7 @@ fn main() {
                     }
                 }
                 app::AppEvent::QuitApp => {
+                    ui::notification_popup::close_all(cx);
                     if let Some(h) = *main_win_sub.borrow() {
                         let logged_in = store.read(cx).logged_in;
                         let _ = h.update(cx, |_, window, _| {
@@ -1092,6 +1099,7 @@ fn main() {
             let main_win_closed = main_win.clone();
             let reopening_closed = reopening_main.clone();
             let hidden_closed = hidden_by_tray.clone();
+            let bg_closed = bg_entered.clone();
             let store_closed = store.clone();
             cx.on_window_closed(move |cx, win_id| {
                 let mut guard = main_win_closed.borrow_mut();
@@ -1129,7 +1137,16 @@ fn main() {
                     }
                 } else if !system::is_quitting() && keep_in_tray {
                     if cx.windows().is_empty() {
-                        enter_background_mode(&store_closed, cx);
+                        if !bg_closed.replace(true) {
+                            enter_background_mode(&store_closed, cx);
+                        } else {
+                            let _ = app::media_cache::flush_dropped_images(cx);
+                            #[cfg(target_os = "macos")]
+                            if !selftest::is_headless_self_test() {
+                                cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
+                                system::tray::deactivate_macos_app();
+                            }
+                        }
                     } else if was_main {
                         // Cửa sổ chính đã đóng trong khi vẫn còn cửa sổ cuộc gọi: giải phóng ngay state chat nặng;
                         // khi cuộc gọi kết thúc (`cx.windows().is_empty()`), app tự chuyển sang Accessory & xả sạch cache.
@@ -1146,6 +1163,7 @@ fn main() {
         if start_minimized && boot_win.has_saved_session {
             system::SystemManager::set_window_focused(false);
             hidden_by_tray.set(true);
+            bg_entered.set(true);
             store.update(cx, |s, _| s.hibernate_for_background());
             // DBus và Shell_NotifyIcon đăng ký bất đồng bộ. Không chặn luồng giao diện.
             cx.spawn(async move |cx: &mut AsyncApp| {
@@ -1174,6 +1192,7 @@ fn main() {
             })
             .detach();
         } else {
+            bg_entered.set(false);
             open_main_window(
                 store.clone(),
                 &boot_win,

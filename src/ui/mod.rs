@@ -21,6 +21,7 @@ pub mod media;
 pub mod menu;
 pub mod mobile_dock;
 pub mod modals;
+pub mod notification_popup;
 pub mod picker;
 pub mod profile;
 pub mod rail;

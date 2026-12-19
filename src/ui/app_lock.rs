@@ -63,6 +63,7 @@ pub fn lock(store: &Entity<AppStore>, cx: &mut App) {
             return;
         }
         l.enter(Mode::Unlock);
+        super::notification_popup::close_all(cx);
         s.emit_incoming_call_window(cx);
         cx.notify();
     });
@@ -111,6 +112,7 @@ pub fn track(root: Stateful<Div>, store: &Entity<AppStore>, cx: &App) -> Statefu
             keys.update(cx, |s, cx| {
                 s.app_lock.shortcut();
                 if s.app_lock.locked() {
+                    super::notification_popup::close_all(cx);
                     s.emit_incoming_call_window(cx);
                 }
                 cx.notify();

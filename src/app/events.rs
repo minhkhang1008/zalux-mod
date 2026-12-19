@@ -1819,9 +1819,10 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     .get("is_group")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let (found_thread, sender) = {
+                let (found_thread, sender, avatar, session_gen) = {
                     let s = store.read(cx);
-                    let ft = s.threads.iter().find(|t| t.id == tid).map(|t| {
+                    let thread = s.threads.iter().find(|t| t.id == tid);
+                    let ft = thread.map(|t| {
                         let display_tname = if !t.group && !t.alias.trim().is_empty() {
                             t.alias.trim().to_string()
                         } else {
@@ -1847,50 +1848,44 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                             is_group,
                         )
                     });
-                    (ft, resolved_sender)
+                    let avatar = notification_avatar(s, thread, &tid, &m.sender_uid, is_group, "");
+                    (ft, resolved_sender, avatar, s.session_gen)
                 };
-                let preview = api::preview_text(&m);
-                let tid_noti = tid.clone();
-                match found_thread {
-                    Some((tname, muted, t_group)) if !tname.trim().is_empty() => {
-                        if !muted {
-                            system::notify_incoming(system::IncomingMessage {
-                                thread_id: tid_noti,
-                                thread_name: tname,
-                                sender,
-                                text: preview,
-                                is_group: t_group || payload_is_group,
-                                mine: false,
-                                muted: false,
-                                active_thread: active,
-                            });
-                        }
-                    }
-                    other => {
+                let mut incoming = system::IncomingMessage {
+                    thread_id: tid.clone(),
+                    msg_id: if m.id.trim().is_empty() {
+                        m.cli_id.clone()
+                    } else {
+                        m.id.clone()
+                    },
+                    sender_uid: m.sender_uid.clone(),
+                    avatar,
+                    session_gen,
+                    sender,
+                    text: api::preview_text(&m),
+                    is_group: payload_is_group,
+                    active_thread: active,
+                    ..Default::default()
+                };
+                let missing = found_thread.is_none();
+                if let Some((name, muted, group)) = found_thread {
+                    incoming.thread_name = name;
+                    incoming.muted = muted;
+                    incoming.is_group |= group;
+                }
+                if !incoming.muted {
+                    if incoming.thread_name.trim().is_empty() {
                         // Tra DB tên/mute trên worker pool để không bao giờ chặn UI thread.
                         spawn_bg(async move {
-                            let (mut tname, muted, t_group) = match other {
-                                Some(v) => v,
-                                None => {
-                                    (String::new(), api::is_thread_muted_in_db(&tid_noti), false)
-                                }
-                            };
-                            if tname.trim().is_empty() {
-                                tname = api::thread_name_from_db(&tid_noti).unwrap_or_default();
+                            if missing && api::is_thread_muted_in_db(&incoming.thread_id) {
+                                return;
                             }
-                            if !muted {
-                                system::notify_incoming(system::IncomingMessage {
-                                    thread_id: tid_noti,
-                                    thread_name: tname,
-                                    sender,
-                                    text: preview,
-                                    is_group: t_group || payload_is_group,
-                                    mine: false,
-                                    muted: false,
-                                    active_thread: active,
-                                });
-                            }
+                            incoming.thread_name =
+                                api::thread_name_from_db(&incoming.thread_id).unwrap_or_default();
+                            system::notify_incoming(incoming);
                         });
+                    } else {
+                        system::notify_incoming(incoming);
                     }
                 }
             }
@@ -2743,8 +2738,103 @@ pub fn update_thread_from_message(
 // Sự kiện từ hệ điều hành / khay hệ thống / thông báo / cửa sổ cuộc gọi (`system-event`)
 // ---------------------------------------------------------------------------
 
+fn notification_avatar(
+    s: &AppStore,
+    thread: Option<&api::Thread>,
+    tid: &str,
+    sender_uid: &str,
+    is_group: bool,
+    fallback: &str,
+) -> String {
+    let usable = |url: &&str| !url.trim().is_empty() && !url.trim().ends_with("/default");
+    if let Some(url) = thread
+        .map(|t| t.avatar.as_str())
+        .filter(usable)
+        .or_else(|| Some(fallback).filter(usable))
+    {
+        return url.to_owned();
+    }
+    if !is_group {
+        if let Some(friend) = s
+            .friends
+            .iter()
+            .find(|f| f.uid == tid || (!sender_uid.is_empty() && f.uid == sender_uid))
+        {
+            return friend.avatar.clone();
+        }
+    }
+    String::new()
+}
+
+fn desktop_toast(store: &Entity<AppStore>, payload: &Value, cx: &mut App) {
+    let s = store.read(cx);
+    let test = payload["test"] == true;
+    if s.app_lock.locked()
+        || crate::selftest::is_headless_self_test()
+        || system::is_quitting()
+        || (!test && (!s.logged_in || payload["session_gen"].as_u64() != Some(s.session_gen)))
+    {
+        return;
+    }
+    let field = |key: &str| payload[key].as_str().unwrap_or_default();
+    let tid = field("thread_id");
+    let thread = if test {
+        s.active
+            .as_ref()
+            .and_then(|id| s.threads.iter().find(|t| &t.id == id))
+            .or_else(|| s.threads.iter().find(|t| !t.hidden))
+    } else {
+        s.threads.iter().find(|t| t.id == tid)
+    };
+    let is_group = thread.map_or(payload["is_group"] == true, |t| t.group);
+    let title = field("title");
+    let (avatar, avatar_name) = if test && thread.is_none() {
+        (s.me.avatar.clone(), s.me.name.clone())
+    } else {
+        let avatar = notification_avatar(
+            s,
+            thread,
+            thread.map_or(tid, |t| &t.id),
+            field("sender_uid"),
+            is_group,
+            field("avatar"),
+        );
+        let name = thread
+            .map(|t| t.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(title);
+        let name = if is_group {
+            name.strip_prefix("[Nhóm] ")
+                .or_else(|| name.strip_prefix("[Group] "))
+                .unwrap_or(name)
+        } else {
+            name
+        };
+        (avatar, name.to_owned())
+    };
+    let toast = crate::ui::notification_popup::DesktopToastPayload {
+        thread_id: tid.to_owned(),
+        title: title.to_owned(),
+        body: field("body").to_owned(),
+        avatar,
+        avatar_name,
+        member_avatars: thread.map(|t| t.member_avatars.clone()).unwrap_or_default(),
+        member_count: thread.map_or(0, |t| t.member),
+        is_group,
+        is_cloud: thread.is_some_and(|t| t.cloud),
+        is_summary: payload["is_summary"] == true,
+    };
+    if thread.is_none() && s.logged_in {
+        chat_actions::load_threads(store.clone(), cx);
+    }
+    crate::ui::notification_popup::push_toast(store.clone(), toast, cx);
+}
+
 pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     let action = payload.get("action").and_then(|x| x.as_str()).unwrap_or("");
+    if action == "desktop-toast" {
+        return desktop_toast(store, &payload, cx);
+    }
     if store.read(cx).app_lock.locked() && action != "quit" {
         store.update(cx, |_, cx| cx.emit(AppEvent::FocusMainWindow));
         return;
