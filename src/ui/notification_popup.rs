@@ -34,53 +34,89 @@ const MAX_VISIBLE_TOASTS: usize = 4;
 const TOAST_TTL_MS: u64 = 5_000;
 const TICK_MS: u64 = 75;
 
-#[cfg(target_os = "macos")]
-const MACOS_PANEL_TAG: &str = "__zalux_notification_popup__";
+const MACOS_PANEL_TAG_PREFIX: &str = "__zalux_notification_popup_";
 
-#[cfg(target_os = "macos")]
+fn macos_panel_tag(seq: u64) -> String {
+    format!("{MACOS_PANEL_TAG_PREFIX}{seq}__")
+}
+
 thread_local! {
-    /// Cached `NSPanel` pointer verified against `[NSApp windows]` on every access so lookups
-    /// remain reliable even if AppKit clears `[win title]` after `setStyleMask: Borderless`.
-    static MACOS_PANEL_PTR: Cell<usize> = const { Cell::new(0) };
+    static NEXT_PANEL_SEQ: Cell<u64> = const { Cell::new(1) };
+    static ACTIVE_PANEL_SEQ: Cell<u64> = const { Cell::new(0) };
+    #[cfg(target_os = "macos")]
+    static ACTIVE_PANEL_CACHE: Cell<(u64, usize)> = const { Cell::new((0, 0)) };
+}
+
+fn next_panel_seq() -> u64 {
+    NEXT_PANEL_SEQ.with(|cell| {
+        let seq = cell.get();
+        let next = seq.wrapping_add(1).max(1);
+        cell.set(next);
+        seq
+    })
+}
+
+fn panel_seq_is_active(expected_seq: u64) -> bool {
+    expected_seq != 0 && ACTIVE_PANEL_SEQ.get() == expected_seq
 }
 
 #[cfg(target_os = "macos")]
-fn with_macos_panel(f: impl FnOnce(*mut objc2::runtime::AnyObject)) -> bool {
+unsafe fn is_live_gpui_panel(win: *mut objc2::runtime::AnyObject) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    // `MacWindow::drop` synchronously sets `[native_window setDelegate: nil]` before deferring
+    // `[window close]`. A dropped GPUI panel therefore always has a null delegate.
+    let delegate: *mut AnyObject = unsafe { msg_send![win, delegate] };
+    !delegate.is_null()
+}
+
+#[cfg(target_os = "macos")]
+fn with_macos_panel(expected_seq: u64, f: impl FnOnce(*mut objc2::runtime::AnyObject)) -> bool {
     use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::AnyObject;
     use objc2::{msg_send, MainThreadMarker};
     use objc2_app_kit::NSApplication;
     use objc2_foundation::{NSArray, NSString};
 
+    if !panel_seq_is_active(expected_seq) {
+        return false;
+    }
+
     autoreleasepool(|_| {
         let Some(mtm) = MainThreadMarker::new() else {
             return false;
         };
         let app = NSApplication::sharedApplication(mtm);
-        let saved_ptr = MACOS_PANEL_PTR.get();
-        let target = NSString::from_str(MACOS_PANEL_TAG);
+        let (cached_seq, cached_ptr) = ACTIVE_PANEL_CACHE.get();
+        let target = NSString::from_str(&macos_panel_tag(expected_seq));
         // SAFETY: MainThreadMarker guarantees AppKit main thread; `windows` returns an NSArray of
         // NSWindow/NSPanel instances owned by NSApplication.
         unsafe {
             let windows: Retained<NSArray<AnyObject>> = msg_send![&*app, windows];
-            if saved_ptr != 0 {
-                for i in 0..windows.count() {
+            if cached_seq == expected_seq && cached_ptr != 0 {
+                for i in (0..windows.count()).rev() {
                     let win = windows.objectAtIndex(i);
                     let ptr = Retained::as_ptr(&win) as usize;
-                    if ptr == saved_ptr {
-                        f(ptr as *mut AnyObject);
-                        return true;
+                    if ptr == cached_ptr {
+                        if is_live_gpui_panel(ptr as *mut AnyObject) {
+                            f(ptr as *mut AnyObject);
+                            return true;
+                        }
+                        break;
                     }
                 }
-                MACOS_PANEL_PTR.set(0);
+                ACTIVE_PANEL_CACHE.set((0, 0));
             }
-            for i in 0..windows.count() {
+            for i in (0..windows.count()).rev() {
                 let win = windows.objectAtIndex(i);
+                let ptr = Retained::as_ptr(&win) as *mut AnyObject;
+                if !is_live_gpui_panel(ptr) {
+                    continue;
+                }
                 let title: Option<Retained<NSString>> = msg_send![&*win, title];
                 if title.as_deref().is_some_and(|t| t.isEqualToString(&target)) {
-                    let ptr = Retained::as_ptr(&win) as usize;
-                    MACOS_PANEL_PTR.set(ptr);
-                    f(ptr as *mut AnyObject);
+                    ACTIVE_PANEL_CACHE.set((expected_seq, ptr as usize));
+                    f(ptr);
                     return true;
                 }
             }
@@ -89,25 +125,119 @@ fn with_macos_panel(f: impl FnOnce(*mut objc2::runtime::AnyObject)) -> bool {
     })
 }
 
+/// Synchronously clears the panel tag and orders the panel off-screen before GPUI drops the window
+/// so no deferred task or subsequent toast can ever match or resurrect a closing `NSPanel`.
+#[cfg(target_os = "macos")]
+fn retire_macos_panel(seq: u64) {
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::AnyObject;
+    use objc2::{msg_send, MainThreadMarker};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::{NSArray, NSString};
+
+    if ACTIVE_PANEL_SEQ.get() == seq {
+        ACTIVE_PANEL_SEQ.set(0);
+    }
+    let (cached_seq, cached_ptr) = ACTIVE_PANEL_CACHE.get();
+    if cached_seq == seq {
+        ACTIVE_PANEL_CACHE.set((0, 0));
+    }
+
+    autoreleasepool(|_| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let target = NSString::from_str(&macos_panel_tag(seq));
+        let empty = NSString::from_str("");
+        let null_sender: *mut AnyObject = std::ptr::null_mut();
+        unsafe {
+            let windows: Retained<NSArray<AnyObject>> = msg_send![&*app, windows];
+            for i in (0..windows.count()).rev() {
+                let win = windows.objectAtIndex(i);
+                let ptr = Retained::as_ptr(&win) as *mut AnyObject;
+                let matches_ptr = cached_seq == seq && cached_ptr != 0 && ptr as usize == cached_ptr;
+                let matches_title = if matches_ptr {
+                    true
+                } else {
+                    let title: Option<Retained<NSString>> = msg_send![&*win, title];
+                    title.as_deref().is_some_and(|t| t.isEqualToString(&target))
+                };
+                if matches_title {
+                    let _: () = msg_send![ptr, setTitle: &*empty];
+                    let _: () = msg_send![ptr, orderOut: null_sender];
+                }
+            }
+        }
+    });
+}
+
+/// Defensive sweep that hides any orphaned notification `NSPanel` whose GPUI `MacWindow` has
+/// already been dropped (`delegate == nil`), preventing zombie overlays under any race condition.
+#[cfg(target_os = "macos")]
+fn sweep_dead_macos_panels() {
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send, MainThreadMarker};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::{NSArray, NSString};
+
+    autoreleasepool(|_| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let prefix = NSString::from_str(MACOS_PANEL_TAG_PREFIX);
+        let empty = NSString::from_str("");
+        let null_sender: *mut AnyObject = std::ptr::null_mut();
+        unsafe {
+            let windows: Retained<NSArray<AnyObject>> = msg_send![&*app, windows];
+            for i in 0..windows.count() {
+                let win = windows.objectAtIndex(i);
+                let ptr = Retained::as_ptr(&win) as *mut AnyObject;
+                // Only ever sweep dropped `NSPanel` instances (`delegate == nil`); never touch
+                // live GPUI windows or non-panel windows (e.g., Main / Lightbox windows).
+                let is_panel: Bool = msg_send![ptr, isKindOfClass: class!(NSPanel)];
+                if !is_panel.as_bool() || is_live_gpui_panel(ptr) {
+                    continue;
+                }
+                let title: Option<Retained<NSString>> = msg_send![&*win, title];
+                let has_tag = title.as_deref().is_some_and(|t| {
+                    let matched: Bool = msg_send![t, hasPrefix: &*prefix];
+                    matched.as_bool()
+                });
+                if has_tag {
+                    let _: () = msg_send![ptr, setTitle: &*empty];
+                    let _: () = msg_send![ptr, orderOut: null_sender];
+                }
+            }
+        }
+    });
+}
+
 /// Applies borderless non-activating `NSPanel` styling and pins the top-right corner when resizing.
 ///
 /// MUST run outside `Window::update` (via `cx.spawn`) so AppKit's synchronous `GPUIView::setFrameSize:`
 /// -> `resize_callback` can mutably borrow GPUI's `Window` to update `viewport_size` for newly added cards.
 #[cfg(target_os = "macos")]
-fn sync_macos_panel_frame(new_size: gpui::Size<Pixels>) -> bool {
+fn sync_macos_panel_frame(expected_seq: u64, new_size: gpui::Size<Pixels>) -> bool {
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     const NONACTIVATING_BORDERLESS: usize = 1 << 7; // NSWindowStyleMask::Borderless | NonactivatingPanel
+    const NS_WINDOW_ANIMATION_BEHAVIOR_NONE: isize = 2;
 
     let new_w = f32::from(new_size.width) as f64;
     let new_h = f32::from(new_size.height) as f64;
-    with_macos_panel(|win| unsafe {
+    let margin_x = f32::from(px(SCREEN_MARGIN_X)) as f64;
+    let margin_y = f32::from(px(SCREEN_MARGIN_Y)) as f64;
+    with_macos_panel(expected_seq, |win| unsafe {
         let mask: usize = msg_send![win, styleMask];
         if mask != NONACTIVATING_BORDERLESS {
             let _: () = msg_send![win, setStyleMask: NONACTIVATING_BORDERLESS];
         }
+        let _: () = msg_send![win, setAnimationBehavior: NS_WINDOW_ANIMATION_BEHAVIOR_NONE];
         let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
         let _: () = msg_send![win, setOpaque: Bool::NO];
         let _: () = msg_send![win, setBackgroundColor: clear];
@@ -116,16 +246,50 @@ fn sync_macos_panel_frame(new_size: gpui::Size<Pixels>) -> bool {
         let _: () = msg_send![win, setCanHide: Bool::NO];
         let _: () = msg_send![win, setHidesOnDeactivate: Bool::NO];
 
-        let old: NSRect = msg_send![win, frame];
-        let top = old.origin.y + old.size.height;
-        let right = old.origin.x + old.size.width;
-        let frame = NSRect::new(
-            NSPoint::new(right - new_w, top - new_h),
-            NSSize::new(new_w, new_h),
-        );
+        let mut screen: *mut AnyObject = msg_send![win, screen];
+        if screen.is_null() {
+            screen = msg_send![class!(NSScreen), mainScreen];
+        }
+        let frame = if !screen.is_null() {
+            let vis: NSRect = msg_send![screen, visibleFrame];
+            NSRect::new(
+                NSPoint::new(
+                    vis.origin.x + vis.size.width - new_w - margin_x,
+                    vis.origin.y + vis.size.height - new_h - margin_y,
+                ),
+                NSSize::new(new_w, new_h),
+            )
+        } else {
+            let old: NSRect = msg_send![win, frame];
+            let top = old.origin.y + old.size.height;
+            let right = old.origin.x + old.size.width;
+            NSRect::new(
+                NSPoint::new(right - new_w, top - new_h),
+                NSSize::new(new_w, new_h),
+            )
+        };
         let _: () = msg_send![win, setFrame: frame, display: Bool::YES];
         let _: () = msg_send![win, orderFrontRegardless];
     })
+}
+
+/// Checks whether the global macOS pointer is currently inside the popup panel's screen frame.
+/// Prevents `hovered` from latching `true` if `mouseExited:` is missed on menu bar / Space switches.
+#[cfg(target_os = "macos")]
+fn is_macos_panel_cursor_inside(expected_seq: u64) -> bool {
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSPoint, NSRect};
+
+    let mut inside = false;
+    let found = with_macos_panel(expected_seq, |win| unsafe {
+        let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        let frame: NSRect = msg_send![win, frame];
+        inside = mouse.x >= frame.origin.x
+            && mouse.x <= frame.origin.x + frame.size.width
+            && mouse.y >= frame.origin.y
+            && mouse.y <= frame.origin.y + frame.size.height;
+    });
+    found && inside
 }
 
 #[derive(Clone, Debug)]
@@ -279,6 +443,9 @@ fn popup_window_bounds_for_size(size: gpui::Size<Pixels>, cx: &App) -> Bounds<Pi
 }
 
 pub fn push_toast(store: Entity<AppStore>, toast: DesktopToastPayload, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    sweep_dead_macos_panels();
+
     let entry = Entry {
         id: NEXT_TOAST_ID.with(|id| id.replace(id.get().wrapping_add(1))),
         payload: toast,
@@ -289,8 +456,9 @@ pub fn push_toast(store: Entity<AppStore>, toast: DesktopToastPayload, cx: &mut 
         return;
     }
     POPUP_WIN.set(None);
+    ACTIVE_PANEL_SEQ.set(0);
     #[cfg(target_os = "macos")]
-    MACOS_PANEL_PTR.set(0);
+    ACTIVE_PANEL_CACHE.set((0, 0));
     PENDING_TOASTS.with_borrow_mut(|queue| append(queue, entry));
     if POPUP_OPENING.replace(true) {
         return;
@@ -301,7 +469,9 @@ pub fn push_toast(store: Entity<AppStore>, toast: DesktopToastPayload, cx: &mut 
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
         focus: false,
-        show: true,
+        // Keep the macOS NSPanel off-screen until `sync_macos_panel_frame` strips `Titled`
+        // so macOS never composites the translucent glass window rim behind the toast card.
+        show: !cfg!(target_os = "macos"),
         kind: WindowKind::PopUp,
         is_movable: false,
         is_resizable: false,
@@ -323,10 +493,11 @@ pub fn push_toast(store: Entity<AppStore>, toast: DesktopToastPayload, cx: &mut 
                 let _ = handle.update(cx, |view, window, cx| {
                     // Lock/logout can clear the queue before open_window completes.
                     if pending.is_empty() {
-                        window.remove_window();
+                        view.retire(window);
                         return;
                     }
                     POPUP_WIN.set(Some(handle));
+                    ACTIVE_PANEL_SEQ.set(view.panel_seq);
                     view.entries = pending;
                     view.sync_window(window, cx);
                 });
@@ -339,15 +510,25 @@ pub fn push_toast(store: Entity<AppStore>, toast: DesktopToastPayload, cx: &mut 
 
 pub fn close_all(cx: &mut App) {
     PENDING_TOASTS.take();
-    #[cfg(target_os = "macos")]
-    MACOS_PANEL_PTR.set(0);
     if let Some(handle) = POPUP_WIN.take() {
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        let updated = handle.update(cx, |view, window, _| view.retire(window));
+        if updated.is_err() {
+            ACTIVE_PANEL_SEQ.set(0);
+            #[cfg(target_os = "macos")]
+            ACTIVE_PANEL_CACHE.set((0, 0));
+        }
+    } else {
+        ACTIVE_PANEL_SEQ.set(0);
+        #[cfg(target_os = "macos")]
+        ACTIVE_PANEL_CACHE.set((0, 0));
     }
+    #[cfg(target_os = "macos")]
+    sweep_dead_macos_panels();
 }
 
 struct NotificationPopupView {
     store: Entity<AppStore>,
+    panel_seq: u64,
     entries: Vec<Entry>,
     hovered: bool,
     ticker_running: bool,
@@ -355,8 +536,13 @@ struct NotificationPopupView {
 
 impl NotificationPopupView {
     fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let panel_seq = next_panel_seq();
+        ACTIVE_PANEL_SEQ.set(panel_seq);
         #[cfg(target_os = "macos")]
-        window.set_window_title(MACOS_PANEL_TAG);
+        {
+            ACTIVE_PANEL_CACHE.set((0, 0));
+            window.set_window_title(&macos_panel_tag(panel_seq));
+        }
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&store, window, |this, _, event, window, cx| {
             if matches!(event, AppEvent::ZoomChanged) && !this.entries.is_empty() {
@@ -367,10 +553,23 @@ impl NotificationPopupView {
         .detach();
         Self {
             store,
+            panel_seq,
             entries: Vec::new(),
             hovered: false,
             ticker_running: false,
         }
+    }
+
+    fn retire(&mut self, window: &mut Window) {
+        self.ticker_running = false;
+        self.entries.clear();
+        if ACTIVE_PANEL_SEQ.get() == self.panel_seq {
+            POPUP_WIN.set(None);
+            ACTIVE_PANEL_SEQ.set(0);
+        }
+        #[cfg(target_os = "macos")]
+        retire_macos_panel(self.panel_seq);
+        window.remove_window();
     }
 
     fn schedule_window_resize(
@@ -382,21 +581,39 @@ impl NotificationPopupView {
         #[cfg(target_os = "macos")]
         {
             let _ = window;
+            let panel_seq = self.panel_seq;
             cx.spawn(async move |_, cx: &mut AsyncApp| {
                 // Run BEFORE `cx.update` so neither GPUI `App` nor `Window` is borrowed when
                 // AppKit synchronously fires `GPUIView::setFrameSize:` -> `resize_callback`.
-                let synced = sync_macos_panel_frame(new_size);
+                if !panel_seq_is_active(panel_seq) {
+                    return;
+                }
+                let synced = sync_macos_panel_frame(panel_seq, new_size);
+                let mut needs_retry = false;
                 let _ = cx.update(|cx| {
+                    if !panel_seq_is_active(panel_seq) {
+                        return;
+                    }
                     if let Some(handle) = POPUP_WIN.get() {
-                        let _ = handle.update(cx, |_, window, cx| {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            if view.panel_seq != panel_seq || view.entries.is_empty() {
+                                return;
+                            }
                             if !synced {
+                                // Re-tag the window in case AppKit had not committed the initial
+                                // title yet, then retry borderless ordering outside the borrow.
+                                window.set_window_title(&macos_panel_tag(panel_seq));
                                 window.resize(new_size);
+                                needs_retry = true;
                             }
                             window.refresh();
                             cx.notify();
                         });
                     }
                 });
+                if needs_retry && panel_seq_is_active(panel_seq) {
+                    let _ = sync_macos_panel_frame(panel_seq, new_size);
+                }
             })
             .detach();
         }
@@ -421,6 +638,10 @@ impl NotificationPopupView {
                 let elapsed = last.elapsed().as_millis() as u64;
                 last = Instant::now();
                 let tick = weak.update_in(cx, |this, window, cx| {
+                    #[cfg(target_os = "macos")]
+                    if this.hovered && !is_macos_panel_cursor_inside(this.panel_seq) {
+                        this.hovered = false;
+                    }
                     if !this.hovered {
                         let before = this.entries.len();
                         this.entries.retain_mut(|entry| {
@@ -456,11 +677,7 @@ impl NotificationPopupView {
 
     fn sync_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.entries.is_empty() {
-            self.ticker_running = false;
-            POPUP_WIN.set(None);
-            #[cfg(target_os = "macos")]
-            MACOS_PANEL_PTR.set(0);
-            window.remove_window();
+            self.retire(window);
         } else {
             self.schedule_window_resize(window, popup_size_for_entries(&self.entries), cx);
             self.ensure_ticker(window, cx);
@@ -933,5 +1150,30 @@ mod tests {
             f32::from(popup_size_for_entries(&mixed).height),
             SHADOW_PAD_Y * 2.0 + CARD_H_SINGLE + CARD_GAP + CARD_H_MULTI
         );
+    }
+
+    #[test]
+    fn panel_tags_are_unique_and_retired_seq_is_rejected() {
+        let s1 = next_panel_seq();
+        let s2 = next_panel_seq();
+        assert_ne!(s1, s2);
+        let t1 = macos_panel_tag(s1);
+        let t2 = macos_panel_tag(s2);
+        assert_ne!(t1, t2);
+        assert!(t1.starts_with(MACOS_PANEL_TAG_PREFIX));
+        assert!(t2.starts_with(MACOS_PANEL_TAG_PREFIX));
+
+        ACTIVE_PANEL_SEQ.set(s1);
+        assert!(panel_seq_is_active(s1));
+        assert!(!panel_seq_is_active(s2));
+        assert!(!panel_seq_is_active(0));
+
+        ACTIVE_PANEL_SEQ.set(0);
+        assert!(!panel_seq_is_active(s1));
+
+        ACTIVE_PANEL_SEQ.set(s2);
+        assert!(!panel_seq_is_active(s1));
+        assert!(panel_seq_is_active(s2));
+        ACTIVE_PANEL_SEQ.set(0);
     }
 }
