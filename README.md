@@ -1,11 +1,28 @@
-# Zalux (`zalux-r`)
+# Zalux Mod (`zalux-mod`)
 
 > **Ứng dụng nhắn tin & gọi điện máy tính viết thuần Rust trên GPUI.**  
 > Không Electron · Không WebView · Một tệp thực thi gọn nhẹ cho **Windows · macOS · Linux**.
 
-[**Trang giới thiệu**](https://todo-laterx.github.io/zalux-r/) · [**Tải về bản mới nhất**](https://github.com/todo-laterx/zalux-r/releases/latest) · [**Ghi chú phát hành**](https://github.com/todo-laterx/zalux-r/releases) · [**Lộ trình (Roadmap)**](ROADMAP.md) · [**Triết lý UI/UX**](docs/DESIGN_PHILOSOPHY.md)
+> [!NOTE]
+> **Ghi nhận nguồn gốc & Bản quyền:** Đây là bản **fork/mod cộng đồng** của [`@minhkhang1008`](https://github.com/minhkhang1008) phát triển dựa trên mã nguồn gốc [**Zalux (`todo-laterx/zalux-r`)**](https://github.com/todo-laterx/zalux-r) theo giấy phép **GNU GPL v3.0 (`GPL-3.0-only`)**. Đây **không phải** bản phát hành chính thức của dự án Zalux gốc. Nếu bạn đóng gói và phân phối các tệp cài đặt nhị phân công khai từ bản mod này, vui lòng tuân thủ [TRADEMARK.md](TRADEMARK.md) (đổi tên hiển thị ứng dụng, `app_id` và biểu tượng riêng).
+
+[**Dự án gốc (`todo-laterx/zalux-r`)**](https://github.com/todo-laterx/zalux-r) · [**Tải về bản Mod**](https://github.com/minhkhang1008/zalux-mod/releases/latest) · [**Ghi chú phát hành**](https://github.com/minhkhang1008/zalux-mod/releases) · [**Lộ trình (Roadmap)**](ROADMAP.md) · [**Triết lý UI/UX**](docs/DESIGN_PHILOSOPHY.md)
 
 Zalux được xây dựng từ gốc bằng **Rust** và **GPUI** (engine dựng giao diện GPU của Zed), biên dịch thẳng xuống API đồ họa gốc của từng hệ điều hành (**DirectX** trên Windows, **Metal** trên macOS, **Vulkan** trên Linux) để giữ giao diện mượt mà, đầy đủ tính năng làm việc hằng ngày mà không gánh thêm lớp trình duyệt nhúng cồng kềnh.
+
+---
+
+## Điểm mới trên bản Mod (`zalux-mod`)
+
+Bản mod này xây dựng trên nền **`v1.3.1`** của `todo-laterx/zalux-r` và bổ sung các mở rộng sau:
+
+- **Trợ lý `@AI` trực tiếp trong khung chat:** Gọi `@AI` ngay trong hội thoại kèm bong bóng trả lời riêng (`ai_bubble`), hệ thống công cụ hỗ trợ theo ngữ cảnh (`ai_agent` / `ai_tools`) và tuỳ chỉnh trong Cài đặt.
+- **Trích xuất văn bản từ ảnh (OCR) & Lightbox cải tiến:** Nhận diện chữ trực tiếp trên ảnh (`system/ocr`); nhấn `Esc` đóng Lightbox tự động giữ và chuyển nội dung đang gõ về khung soạn tin nhắn.
+- **Thông báo nổi *Obsidian Prism HUD* thích ứng màu Avatar:** Xếp chồng tối đa 4 tin nhắn liên tiếp kèm avatar người gửi/nhóm (tự gộp khi có 5+ tin dồn dập trong 3 giây), trích xuất màu chủ đạo từ avatar/logo để nhuộm hiệu ứng kính, viền sáng và thanh đếm ngược 5 giây, tự co chiều cao gọn cho tin 1 dòng / 2 dòng, nổi trên ứng dụng nền (macOS borderless `NSPanel`) mà không kéo cửa sổ chính lên trước, kèm nút *Gửi thử thông báo* trong Cài đặt.
+- **Bong bóng Markdown đầy đủ & `@mention` theo con trỏ:** Render Markdown chi tiết trong bong bóng chat (`bubbles/markdown`), menu gợi ý `@mention` bám theo toạ độ con trỏ soạn thảo và nút xác nhận rõ ràng khi bình chọn Poll.
+- **Tạo & gửi nhanh mã chuyển khoản VietQR:** Modal chọn ngân hàng, nhập số tài khoản/số tiền và sinh mã QR chuyển khoản ngay trong hội thoại (`bank_qr` / `send_bank_modal`).
+- **Bộ âm báo & nhạc chuông mở rộng:** Thêm âm thông báo và nhạc chuông quen thuộc (macOS Glass, iMessage, iOS Note/Rebound/Tritone, Discord, Telegram, Messenger, Slack, Teams, WhatsApp, Windows 11, FaceTime, Zalo…).
+- **Kênh kiểm tra cập nhật tách biệt:** Tự động kiểm tra bản phát hành từ `minhkhang1008/zalux-mod` thay vì ghi đè bằng bản gốc.
 
 ---
 
@@ -34,7 +51,7 @@ Zalux được xây dựng từ gốc bằng **Rust** và **GPUI** (engine dựn
 
 ## Tải về đa nền tảng
 
-Tải trực tiếp tại trang [**GitHub Releases**](https://github.com/todo-laterx/zalux-r/releases/latest) hoặc trên [**trang chủ Zalux**](https://todo-laterx.github.io/zalux-r/#download):
+Tải bản Mod tại [**GitHub Releases (`minhkhang1008/zalux-mod`)**](https://github.com/minhkhang1008/zalux-mod/releases) hoặc xem bản chính thức tại [**`todo-laterx/zalux-r`**](https://github.com/todo-laterx/zalux-r/releases/latest):
 
 | Hệ điều hành | Đồ họa GPU | Gói cài đặt | Tự động cập nhật |
 |---|---|---|---|

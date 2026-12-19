@@ -10,7 +10,7 @@ description: Security, at-rest encryption, auto-updater integrity, GPL-3.0-only 
 - Keep hidden-conversation PIN verification off the UI thread (Argon2id) and fail closed on invalid/missing state.
 
 ## 2. Auto-Updater Integrity (`src/system/updater.rs`)
-- Allow downloads **strictly over HTTPS** from `https://github.com/todo-laterx/zalux-r/releases/` and GitHub's official release asset hosts.
+- Allow downloads **strictly over HTTPS** from `https://github.com/minhkhang1008/zalux-mod/releases/` (this fork's release channel; upstream: `todo-laterx/zalux-r`) and GitHub's official release asset hosts.
 - Verify `SHA-256` checksums on every downloaded package, and enforce `Ed25519` signature verification via `ring` whenever `ZALUX_UPDATER_PUBKEY` is embedded at build time.
 - Perform atomic replacement only for user-writable installs (AppImage, portable binary, macOS `.app`); never attempt unprivileged writes to system package paths (`/usr/bin`, `/opt`, `/nix`).
 

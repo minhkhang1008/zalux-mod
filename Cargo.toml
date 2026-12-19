@@ -15,7 +15,7 @@ edition = "2021"
 description = "Zalux Rush - native desktop client for Zalo"
 license = "GPL-3.0-only"
 authors = ["Zalux Contributors"]
-repository = "https://github.com/todo-laterx/zalux-r"
+repository = "https://github.com/minhkhang1008/zalux-mod"
 
 [dependencies]
 quick-xml = "0.41"
