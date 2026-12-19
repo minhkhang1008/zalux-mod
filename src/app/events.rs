@@ -2812,9 +2812,27 @@ fn desktop_toast(store: &Entity<AppStore>, payload: &Value, cx: &mut App) {
         };
         (avatar, name.to_owned())
     };
+    let effective_title = if test {
+        if let Some(t) = thread {
+            let display = if !t.group && !t.alias.trim().is_empty() {
+                t.alias.trim()
+            } else {
+                t.name.trim()
+            };
+            if display.is_empty() {
+                title.to_owned()
+            } else {
+                display.to_owned()
+            }
+        } else {
+            title.to_owned()
+        }
+    } else {
+        title.to_owned()
+    };
     let toast = crate::ui::notification_popup::DesktopToastPayload {
         thread_id: tid.to_owned(),
-        title: title.to_owned(),
+        title: effective_title,
         body: field("body").to_owned(),
         avatar,
         avatar_name,
@@ -2823,6 +2841,7 @@ fn desktop_toast(store: &Entity<AppStore>, payload: &Value, cx: &mut App) {
         is_group,
         is_cloud: thread.is_some_and(|t| t.cloud),
         is_summary: payload["is_summary"] == true,
+        is_test: test,
     };
     if thread.is_none() && s.logged_in {
         chat_actions::load_threads(store.clone(), cx);
