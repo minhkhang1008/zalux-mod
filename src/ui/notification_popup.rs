@@ -11,10 +11,13 @@ use gpui::{
     WindowHandle, WindowKind, WindowOptions,
 };
 
-use super::common::{render_avatar, render_group_avatar};
+use super::common::{avatar_seed_rgb, render_avatar, render_group_avatar};
 use super::icons::{icon, IconKind};
-use super::theme::{current_ui_font_family, emoji_font_fallbacks, hex, hexa, mix_rgb, palette};
-use crate::app::{chat_actions, events::resume_from_background, AppEvent, AppStore};
+use super::theme::{
+    current_ui_font_family, emoji_font_fallbacks, hex, hexa, mix_rgb, palette,
+    readable_accent_fg_rgb, rgb_to_hsv,
+};
+use crate::app::{chat_actions, events::resume_from_background, media_cache, AppEvent, AppStore};
 use crate::ui::zoom::px;
 
 const CARD_W: f32 = 360.0;
@@ -127,6 +130,61 @@ struct Entry {
     id: u64,
     payload: DesktopToastPayload,
     remaining_ms: u64,
+}
+
+fn usable_avatar_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    !trimmed.is_empty() && !trimmed.ends_with("/default")
+}
+
+/// Trả về cặp màu `(primary, secondary)` trích từ logo cuộc trò chuyện (ảnh đại diện 1-1,
+/// ảnh nhóm riêng, cụm avatar thành viên nhóm, hoặc màu chữ cái mặc định).
+fn resolve_card_accent_rgb(item: &DesktopToastPayload, fallback_accent: u32) -> (u32, u32) {
+    if item.is_cloud {
+        return (fallback_accent, fallback_accent);
+    }
+    if usable_avatar_url(&item.avatar) {
+        return match media_cache::avatar_dominant_rgb(&item.avatar, 128) {
+            Some(rgb) => (rgb, rgb),
+            None => (fallback_accent, fallback_accent),
+        };
+    }
+    if item.is_group {
+        let usable_members: Vec<&str> = item
+            .member_avatars
+            .iter()
+            .map(String::as_str)
+            .filter(|u| usable_avatar_url(u))
+            .take(3)
+            .collect();
+        if !usable_members.is_empty() {
+            let mut loaded: Vec<(f32, u32)> = usable_members
+                .iter()
+                .filter_map(|u| media_cache::avatar_dominant_rgb(u, 128))
+                .map(|rgb| {
+                    let (_, s, v) = rgb_to_hsv(rgb);
+                    (s * (0.4 + 0.6 * v), rgb)
+                })
+                .collect();
+            if loaded.is_empty() {
+                return (fallback_accent, fallback_accent);
+            }
+            loaded.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let primary = loaded[0].1;
+            let secondary = loaded
+                .get(1)
+                .map(|(_, c2)| mix_rgb(primary, *c2, 0.35))
+                .unwrap_or(primary);
+            return (primary, secondary);
+        }
+    }
+    let seed = if item.avatar_name.trim().is_empty() {
+        &item.title
+    } else {
+        &item.avatar_name
+    };
+    let c = avatar_seed_rgb(seed);
+    (c, c)
 }
 
 fn append(entries: &mut Vec<Entry>, entry: Entry) {
@@ -359,42 +417,19 @@ impl NotificationPopupView {
         let id = entry.id;
         let progress = (entry.remaining_ms as f32 / TOAST_TTL_MS as f32).clamp(0.0, 1.0);
 
-        let accent = pal.accent_rgb;
-        let accent_hi = mix_rgb(accent, 0xffffff, 0.36);
-        let grad_start = if pal.is_dark {
-            hexa(mix_rgb(0x131d33, accent, 0.20), 0.96)
-        } else {
-            hexa(mix_rgb(0xffffff, accent, 0.08), 0.98)
-        };
-        let grad_end = if pal.is_dark {
-            hexa(0x090e1a, 0.95)
-        } else {
-            hexa(0xf4f7fd, 0.97)
-        };
         let avatar_ring_cut = if pal.is_dark {
             hex(0x10192b)
         } else {
             hex(0xf6f9fe)
         };
-        let rim_idle = hexa(
-            mix_rgb(0x94a3b8, accent, 0.52),
-            if pal.is_dark { 0.32 } else { 0.22 },
-        );
-        let rim_hover = hexa(accent, if pal.is_dark { 0.66 } else { 0.55 });
-        let top_sheen_left = hexa(
-            mix_rgb(0xffffff, accent, 0.35),
-            if pal.is_dark { 0.44 } else { 0.90 },
-        );
-        let top_sheen_right = hexa(0xffffff, 0.02);
-
         let avatar_inner = if item.is_cloud {
             div()
                 .size(px(44.0))
                 .rounded_full()
                 .bg(linear_gradient(
                     135.0,
-                    linear_color_stop(hexa(accent, 0.28), 0.0),
-                    linear_color_stop(hexa(accent, 0.12), 1.0),
+                    linear_color_stop(hexa(pal.accent_rgb, 0.28), 0.0),
+                    linear_color_stop(hexa(pal.accent_rgb, 0.12), 1.0),
                 ))
                 .flex()
                 .items_center()
@@ -425,14 +460,40 @@ impl NotificationPopupView {
             )
         };
 
+        // Gọi sau `render_avatar`/`render_group_avatar` để nếu ảnh là `data:image/` hoặc đã sẵn cache
+        // thì trích màu ngay ở frame đầu, còn ảnh mạng sẽ tự cập nhật qua `cx.observe(&store)`.
+        let (accent, accent_2) = resolve_card_accent_rgb(item, pal.accent_rgb);
+        let accent_hi = mix_rgb(accent, 0xffffff, 0.36);
+        let accent_fg = hex(readable_accent_fg_rgb(accent, pal.is_dark));
+        let grad_start = if pal.is_dark {
+            hexa(mix_rgb(0x111829, accent, 0.30), 0.96)
+        } else {
+            hexa(mix_rgb(0xffffff, accent, 0.14), 0.98)
+        };
+        let grad_end = if pal.is_dark {
+            hexa(mix_rgb(0x080c16, accent_2, 0.10), 0.95)
+        } else {
+            hexa(mix_rgb(0xf4f7fd, accent_2, 0.05), 0.97)
+        };
+        let rim_idle = hexa(
+            mix_rgb(0x94a3b8, accent, 0.56),
+            if pal.is_dark { 0.34 } else { 0.24 },
+        );
+        let rim_hover = hexa(accent, if pal.is_dark { 0.70 } else { 0.58 });
+        let top_sheen_left = hexa(
+            mix_rgb(0xffffff, accent, 0.42),
+            if pal.is_dark { 0.48 } else { 0.90 },
+        );
+        let top_sheen_right = hexa(0xffffff, 0.02);
+
         let avatar_pod = div()
             .size(px(50.0))
             .flex_none()
             .rounded_full()
             .p(px(2.0))
-            .bg(hexa(accent, if pal.is_dark { 0.16 } else { 0.10 }))
+            .bg(hexa(accent, if pal.is_dark { 0.20 } else { 0.12 }))
             .border_1()
-            .border_color(hexa(accent_hi, if pal.is_dark { 0.36 } else { 0.28 }))
+            .border_color(hexa(accent_hi, if pal.is_dark { 0.44 } else { 0.32 }))
             .flex()
             .items_center()
             .justify_center()
@@ -508,7 +569,7 @@ impl NotificationPopupView {
                     .border_color(hexa(accent, if pal.is_dark { 0.36 } else { 0.24 }))
                     .text_size(px(10.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(pal.accent_fg)
+                    .text_color(accent_fg)
                     .child(badge),
             );
         }
@@ -556,8 +617,16 @@ impl NotificationPopupView {
             .bg(linear_gradient(
                 180.0,
                 linear_color_stop(hex(accent_hi), 0.0),
-                linear_color_stop(hex(accent), 1.0),
+                linear_color_stop(hex(accent_2), 1.0),
             ));
+
+        let avatar_aura = div()
+            .absolute()
+            .left(px(-16.0))
+            .top(px(-6.0))
+            .size(px(100.0))
+            .rounded_full()
+            .bg(hexa(accent, if pal.is_dark { 0.15 } else { 0.09 }));
 
         let top_sheen = div()
             .absolute()
@@ -623,6 +692,7 @@ impl NotificationPopupView {
             .pr(px(12.0))
             .gap(px(10.0))
             .cursor_pointer()
+            .child(avatar_aura)
             .child(top_sheen)
             .child(left_spine)
             .child(avatar_pod)
@@ -723,5 +793,28 @@ mod tests {
             }
         }
         assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), [3, 5, 6]);
+    }
+
+    #[test]
+    fn resolve_card_accent_uses_seed_without_photo_and_fallback_for_cloud() {
+        let base = DesktopToastPayload {
+            thread_id: "t1".into(),
+            title: "Minh Khang".into(),
+            body: "hello".into(),
+            avatar: String::new(),
+            avatar_name: "Minh Khang".into(),
+            member_avatars: Vec::new(),
+            member_count: 0,
+            is_group: false,
+            is_cloud: false,
+            is_summary: false,
+            is_test: false,
+        };
+        let expected = avatar_seed_rgb("Minh Khang");
+        assert_eq!(resolve_card_accent_rgb(&base, 0x0b7cff), (expected, expected));
+
+        let mut cloud = base.clone();
+        cloud.is_cloud = true;
+        assert_eq!(resolve_card_accent_rgb(&cloud, 0x0b7cff), (0x0b7cff, 0x0b7cff));
     }
 }

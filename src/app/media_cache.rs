@@ -219,6 +219,7 @@ impl CacheInner {
 }
 
 static CACHE: OnceLock<Mutex<CacheInner>> = OnceLock::new();
+static AVATAR_ACCENTS: OnceLock<Mutex<HashMap<String, (usize, u32)>>> = OnceLock::new();
 static PENDING_DROPS: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
 static LOGO_IMG: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
 static TICK: AtomicU64 = AtomicU64::new(1);
@@ -423,6 +424,11 @@ pub fn purge_for_background() {
 
 fn clear_pools(include_emojis: bool) {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
+    if let Some(accents) = AVATAR_ACCENTS.get() {
+        if let Ok(mut g) = accents.lock() {
+            g.clear();
+        }
+    }
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.avatars.clear(&mut dropped);
@@ -771,6 +777,125 @@ pub fn get_cached(src: &str, width: u32, rotate_deg: u32) -> Option<Arc<RenderIm
 /// Tra nhanh ảnh đại diện (đã cắt vuông 1:1) trong RAM cache.
 pub fn get_cached_avatar(src: &str, width: u32) -> Option<Arc<RenderImage>> {
     get_cached_inner(src, width, 0, true)
+}
+
+/// Màu nhấn mặc định (titanium-slate) khi ảnh đại diện thuần đen trắng / đơn sắc.
+pub const MONOCHROME_AVATAR_ACCENT_RGB: u32 = 0x7c93b6;
+
+/// Trích màu chủ đạo rực rỡ nhất (0x00RRGGBB) từ buffer BGRA8 của ảnh đại diện.
+/// Dùng histogram 24 cung màu (15°/cung) có trọng số độ bão hoà & độ sáng để bỏ qua
+/// nền đen/trắng, sau đó hiệu chỉnh HSV trong dải sang trọng dễ đọc cho HUD thông báo.
+pub fn extract_vibrant_rgb_from_bgra(bgra: &[u8]) -> u32 {
+    let total_px = bgra.len() / 4;
+    if total_px == 0 {
+        return MONOCHROME_AVATAR_ACCENT_RGB;
+    }
+    let step = (total_px / 320).max(1);
+    #[derive(Clone, Copy, Default)]
+    struct Bin {
+        w: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+    }
+    let mut bins = [Bin::default(); 24];
+    let mut chromatic_w = 0.0f32;
+    let mut valid_count = 0u32;
+
+    let mut idx = 0usize;
+    while idx < total_px {
+        let off = idx * 4;
+        let b = bgra[off];
+        let g = bgra[off + 1];
+        let r = bgra[off + 2];
+        let a = bgra[off + 3];
+        idx += step;
+        if a < 128 {
+            continue;
+        }
+        valid_count += 1;
+        let rgb = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        let (h, s, v) = crate::ui::theme::rgb_to_hsv(rgb);
+        if v < 0.14 || (v > 0.96 && s < 0.10) {
+            continue;
+        }
+        if s < 0.10 {
+            continue;
+        }
+        let bin = ((h / 15.0) as usize).min(23);
+        let v_weight = (1.0 - (v - 0.62).abs() * 0.65).max(0.25);
+        let w = s.powf(1.2) * v_weight;
+        bins[bin].w += w;
+        bins[bin].r += (r as f32) * w;
+        bins[bin].g += (g as f32) * w;
+        bins[bin].b += (b as f32) * w;
+        chromatic_w += w;
+    }
+
+    if valid_count == 0 || chromatic_w < (valid_count as f32) * 0.035 {
+        return MONOCHROME_AVATAR_ACCENT_RGB;
+    }
+
+    let mut best = 0usize;
+    let mut best_score = -1.0f32;
+    for i in 0..24 {
+        let prev = bins[(i + 23) % 24].w;
+        let next = bins[(i + 1) % 24].w;
+        let score = bins[i].w + 0.25 * (prev + next);
+        if score > best_score {
+            best_score = score;
+            best = i;
+        }
+    }
+
+    let prev_i = (best + 23) % 24;
+    let next_i = (best + 1) % 24;
+    let total_w = bins[best].w + 0.35 * (bins[prev_i].w + bins[next_i].w);
+    if total_w <= 1e-6 {
+        return MONOCHROME_AVATAR_ACCENT_RGB;
+    }
+    let avg_r = ((bins[best].r + 0.35 * (bins[prev_i].r + bins[next_i].r)) / total_w)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let avg_g = ((bins[best].g + 0.35 * (bins[prev_i].g + bins[next_i].g)) / total_w)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let avg_b = ((bins[best].b + 0.35 * (bins[prev_i].b + bins[next_i].b)) / total_w)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let (h, s, v) = crate::ui::theme::rgb_to_hsv((avg_r << 16) | (avg_g << 8) | avg_b);
+    crate::ui::theme::hsv_to_rgb(h, s.clamp(0.46, 0.86), v.clamp(0.72, 0.94))
+}
+
+/// Tra màu chủ đạo đã trích xuất (gắn chặt vòng đời với `Arc<RenderImage>` trong avatar LRU).
+pub fn avatar_dominant_rgb(src: &str, width_hint: u32) -> Option<u32> {
+    let clean = src.trim();
+    if clean.is_empty() || clean.ends_with("/default") {
+        return None;
+    }
+    let img = get_cached_avatar(clean, width_hint)?;
+    let img_ptr = Arc::as_ptr(&img) as usize;
+    if clean.starts_with("data:image/") {
+        return img.as_bytes(0).map(extract_vibrant_rgb_from_bgra);
+    }
+    let key = make_key(clean, width_hint, 0, true);
+    let accent_map = AVATAR_ACCENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = accent_map.lock() {
+        if let Some(&(cached_ptr, rgb)) = g.get(&key) {
+            if cached_ptr == img_ptr {
+                return Some(rgb);
+            }
+        }
+    }
+    let bytes = img.as_bytes(0)?;
+    let rgb = extract_vibrant_rgb_from_bgra(bytes);
+    if let Ok(mut g) = accent_map.lock() {
+        if g.len() >= MAX_AVATAR_ENTRIES {
+            g.clear();
+        }
+        g.insert(key, (img_ptr, rgb));
+    }
+    Some(rgb)
 }
 
 fn decode_base64_lenient(raw: &str) -> Option<Vec<u8>> {
@@ -1536,6 +1661,36 @@ mod tests {
         assert!(g.stickers.is_empty() && g.hover_gif.is_none());
         assert_eq!(g.stickers_bytes, 0);
         assert!(g.inflight.is_empty() && g.failed.is_empty());
+    }
+
+    #[test]
+    fn extract_vibrant_rgb_picks_dominant_hue_over_dark_and_white_background() {
+        // 60% nền trắng/đen + 40% vùng xanh ngọc lục bảo (#10b981 -> BGRA: [0x81, 0xb9, 0x10, 0xff])
+        let mut bgra = Vec::with_capacity(400 * 4);
+        for i in 0..400 {
+            if i % 5 < 2 {
+                bgra.extend_from_slice(&[0x81, 0xb9, 0x10, 0xff]);
+            } else if i % 2 == 0 {
+                bgra.extend_from_slice(&[0x08, 0x08, 0x08, 0xff]);
+            } else {
+                bgra.extend_from_slice(&[0xfc, 0xfc, 0xfc, 0xff]);
+            }
+        }
+        let rgb = extract_vibrant_rgb_from_bgra(&bgra);
+        let (h, s, v) = crate::ui::theme::rgb_to_hsv(rgb);
+        // Emerald hue nằm quanh ~160°
+        assert!((140.0..=180.0).contains(&h), "unexpected hue {h}");
+        assert!((0.45..=0.87).contains(&s), "unexpected sat {s}");
+        assert!((0.71..=0.95).contains(&v), "unexpected val {v}");
+    }
+
+    #[test]
+    fn extract_vibrant_rgb_handles_monochrome_avatar_gracefully() {
+        let mut bgra = Vec::with_capacity(200 * 4);
+        for i in 0..200u8 {
+            bgra.extend_from_slice(&[i, i, i, 255]);
+        }
+        assert_eq!(extract_vibrant_rgb_from_bgra(&bgra), MONOCHROME_AVATAR_ACCENT_RGB);
     }
 
     #[test]

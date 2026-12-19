@@ -271,8 +271,8 @@ pub fn avatar_fallback_text(name: &str, oa: bool) -> String {
     }
 }
 
-/// Màu nền avatar xác định theo `seed` (tên / uid), đảm bảo tương phản tốt với chữ trắng.
-pub fn avatar_bg(seed: &str) -> Hsla {
+/// Mã RGB 24-bit xác định theo `seed` (tên / uid) cho avatar mặc định chữ cái.
+pub fn avatar_seed_rgb(seed: &str) -> u32 {
     const PALETTE: &[u32] = &[
         0x2563eb, // xanh dương Zalo
         0x0891b2, // xanh ngọc đậm
@@ -290,7 +290,12 @@ pub fn avatar_bg(seed: &str) -> Hsla {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    hex(PALETTE[(h as usize) % PALETTE.len()])
+    PALETTE[(h as usize) % PALETTE.len()]
+}
+
+/// Màu nền avatar xác định theo `seed` (tên / uid), đảm bảo tương phản tốt với chữ trắng.
+pub fn avatar_bg(seed: &str) -> Hsla {
+    hex(avatar_seed_rgb(seed))
 }
 
 /// Nhãn sĩ số hiển thị ở ô thứ 4 của avatar nhóm xếp chồng (`stack-4`).
