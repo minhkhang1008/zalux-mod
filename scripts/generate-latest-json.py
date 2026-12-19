@@ -80,7 +80,15 @@ def main() -> None:
     parser.add_argument("--repo", default="minhkhang1008/zalux-mod")
     parser.add_argument("--assets-dir", required=True)
     parser.add_argument("--notes", default="")
+    parser.add_argument("--notes-file", default="")
     args = parser.parse_args()
+
+    notes_text = args.notes
+    if args.notes_file:
+        notes_path = Path(args.notes_file)
+        if not notes_path.is_file():
+            raise SystemExit(f"Notes file not found: {notes_path}")
+        notes_text = notes_path.read_text(encoding="utf-8")
 
     version = args.version.lstrip("vV")
     tag = f"v{version}"
@@ -117,7 +125,7 @@ def main() -> None:
 
     manifest = {
         "version": version,
-        "notes": args.notes.strip(),
+        "notes": notes_text.strip(),
         "pub_date": datetime.datetime.now(datetime.timezone.utc)
         .replace(microsecond=0)
         .isoformat()

@@ -513,7 +513,7 @@ jobs:
       # PyPI không đọc được khoá ký updater. Ghim phiên bản để build tái lập được.
       - name: Install signing dependency
         run: python3 -m pip install --break-system-packages "cryptography==51.0.1"
-      - name: Generate latest.json & SHA256SUMS.txt
+      - name: Extract release notes & generate latest.json + SHA256SUMS.txt
         env:
           UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
           DRAFT_TAG: ${{ inputs.draft_release_tag }}
@@ -523,14 +523,22 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          python3 scripts/extract-release-notes.py \
+            --version "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --changelog CHANGELOG.md \
+            --out release-notes.md
           python3 scripts/generate-latest-json.py \
             --version "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --assets-dir release-assets
+            --assets-dir release-assets \
+            --notes-file release-notes.md
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ inputs.draft_release_tag != '' && inputs.draft_release_tag || github.ref_name }}
+          name: Zalux Mod ${{ inputs.draft_release_tag != '' && inputs.draft_release_tag || github.ref_name }}
           draft: ${{ inputs.draft_release_tag != '' }}
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
           files: release-assets/*

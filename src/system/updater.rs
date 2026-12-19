@@ -37,7 +37,7 @@ pub const LATEST_MANIFEST_URL: &str =
 pub const LATEST_API_URL: &str =
     "https://api.github.com/repos/minhkhang1008/zalux-mod/releases/latest";
 pub const RELEASES_API_URL: &str =
-    "https://api.github.com/repos/minhkhang1008/zalux-mod/releases?per_page=15";
+    "https://api.github.com/repos/minhkhang1008/zalux-mod/releases?per_page=30";
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
