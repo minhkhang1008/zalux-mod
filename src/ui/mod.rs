@@ -135,6 +135,47 @@ pub struct RootShell {
     _subs: Vec<Subscription>,
 }
 
+fn escape_closes_overlay(s: &AppStore) -> bool {
+    s.lightbox.is_some()
+        || s.msg_menu.is_some()
+        || s.thread_menu.is_some()
+        || s.side_ctx.is_some()
+        || s.side_filter_open
+        || s.react_for.is_some()
+        || s.chat_menu
+        || s.sticker_open
+        || s.settings_open
+        || s.sync_open
+        || s.storage_modal_open
+        || s.contact_manager_open.is_some()
+        || s.label_manager_open
+        || s.profile_modal_open
+        || s.person_card.is_some()
+        || s.group_popup_open
+        || s.forward_for.is_some()
+        || s.forward_batch.is_some()
+        || s.forward_media.is_some()
+        || s.poll_modal_open
+        || s.reminder_modal_open
+        || s.todo_modal_open
+        || s.poll_detail_modal.is_some()
+        || s.hide_conv_for.is_some()
+        || s.confirm_thread_act.is_some()
+        || s.add_to_group_for.is_some()
+        || s.reminder_detail.is_some()
+        || s.sticker_preview_pack.is_some()
+        || s.msg_preview_modal.is_some()
+        || s.logout_confirm
+        || s.react_detail.is_some()
+        || s.msg_detail.is_some()
+        || s.create_group_open
+        || s.invite_group_open
+        || s.group_call_pick_open
+        || s.group_call_invite_open
+        || s.send_card_open
+        || s.send_bank_open
+}
+
 impl RootShell {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
@@ -804,45 +845,7 @@ impl RootShell {
                     s.playing_voice_started_at = None;
                     cx.notify();
                 }
-                let any = s.lightbox.is_some()
-                    || s.msg_menu.is_some()
-                    || s.thread_menu.is_some()
-                    || s.side_ctx.is_some()
-                    || s.side_filter_open
-                    || s.react_for.is_some()
-                    || s.chat_menu
-                    || s.sticker_open
-                    || s.settings_open
-                    || s.sync_open
-                    || s.storage_modal_open
-                    || s.contact_manager_open.is_some()
-                    || s.label_manager_open
-                    || s.profile_modal_open
-                    || s.person_card.is_some()
-                    || s.group_popup_open
-                    || s.forward_for.is_some()
-                    || s.forward_batch.is_some()
-                    || s.forward_media.is_some()
-                    || s.poll_modal_open
-                    || s.reminder_modal_open
-                    || s.todo_modal_open
-                    || s.poll_detail_modal.is_some()
-                    || s.hide_conv_for.is_some()
-                    || s.confirm_thread_act.is_some()
-                    || s.add_to_group_for.is_some()
-                    || s.reminder_detail.is_some()
-                    || s.sticker_preview_pack.is_some()
-                    || s.msg_preview_modal.is_some()
-                    || s.logout_confirm
-                    || s.react_detail.is_some()
-                    || s.msg_detail.is_some()
-                    || s.create_group_open
-                    || s.invite_group_open
-                    || s.group_call_pick_open
-                    || s.group_call_invite_open
-                    || s.send_card_open
-                    || s.send_bank_open;
-                if any {
+                if escape_closes_overlay(s) {
                     s.close_overlay_modals();
                     cx.notify();
                     return true;
@@ -871,6 +874,18 @@ impl RootShell {
                     cx.notify();
                     return true;
                 }
+                false
+            });
+            if had_modal_or_popover {
+                cx.stop_propagation();
+                return;
+            }
+            if chat_actions::cancel_reply_and_auto_mention(self.store.clone(), cx) {
+                self.store.update(cx, |_, cx| cx.emit(AppEvent::FocusComposer));
+                cx.stop_propagation();
+                return;
+            }
+            let closed_panel = self.store.update(cx, |s, cx| {
                 if s.show_info {
                     s.show_info = false;
                     cx.notify();
@@ -883,7 +898,7 @@ impl RootShell {
                 }
                 false
             });
-            if !had_modal_or_popover {
+            if !closed_panel {
                 if self.mobile_dock.update(cx, |d, cx| d.close_avatar_menu(cx)) {
                     cx.stop_propagation();
                     return;
@@ -903,7 +918,7 @@ impl RootShell {
                     return;
                 }
             }
-            if had_modal_or_popover {
+            if closed_panel {
                 cx.stop_propagation();
             }
             return;

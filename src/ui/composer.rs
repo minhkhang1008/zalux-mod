@@ -1001,7 +1001,7 @@ impl ComposerView {
                     let s = store.read(cx);
                     let eff = s.effective_group_members_for_tid(s.active.as_deref().unwrap_or_default());
                     let members = crate::app::store::members_with_alias_names(&eff, &s.user_aliases);
-                    this.sync_committed_from_draft(text, &members);
+                    this.sync_committed_from_draft(text, &members, s.reply_auto_mention.as_deref());
                     this.mention_dismissed_at = None;
                     this.mention_sel_idx = 0;
                     this.mention_last_query.clear();
@@ -1068,11 +1068,24 @@ impl ComposerView {
         })
     }
 
-    fn sync_committed_from_draft(&mut self, draft: &str, members: &[api::GroupMember]) {
+    fn sync_committed_from_draft(
+        &mut self,
+        draft: &str,
+        members: &[api::GroupMember],
+        auto_mention: Option<&str>,
+    ) {
         self.mention_committed = find_group_mention_byte_ranges(draft, members)
             .into_iter()
             .rfind(|&(_, end)| draft.as_bytes().get(end) == Some(&b' '))
             .map(|(start, end)| (start, draft[start..=end].to_owned()));
+        if self.mention_committed.is_none() {
+            if let Some(name) = auto_mention.map(str::trim).filter(|name| !name.is_empty()) {
+                let prefix = format!("@{name} ");
+                if draft.starts_with(&prefix) {
+                    self.mention_committed = Some((0, prefix));
+                }
+            }
+        }
     }
 
     fn draft_and_caret(&self, cx: &App) -> (String, usize) {
@@ -1555,6 +1568,19 @@ impl ComposerView {
                 cx.stop_propagation();
                 return;
             }
+            // Let the root handle overlays, selection and search before cancelling a reply.
+            let s = self.store.read(cx);
+            if super::escape_closes_overlay(s) || s.select_mode || s.chat_search_open || s.search_open {
+                return;
+            }
+            if !self.in_lightbox_window
+                && chat_actions::cancel_reply_and_auto_mention(self.store.clone(), cx)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                self.focus_draft(window, cx);
+                return;
+            }
         }
 
         if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("m") {
@@ -1661,28 +1687,8 @@ impl ComposerView {
                             chat_actions::clear_reply_and_draft(this.store.clone(), cx);
                             this.focus_draft(window, cx);
                         } else {
-                            let clear = this.store.update(cx, |s, cx| {
-                                let prev_name = s.active.as_deref().and_then(|tid| {
-                                    chat_actions::resolve_reply_mention_name(
-                                        s,
-                                        tid,
-                                        s.reply_to.as_ref()?,
-                                    )
-                                });
-                                let untouched = prev_name
-                                    .is_some_and(|name| s.draft.trim() == format!("@{name}"));
-                                s.reply_to = None;
-                                if !untouched {
-                                    s.sync_active_draft(chat_actions::now_ms());
-                                }
-                                cx.notify();
-                                untouched
-                            });
-                            if clear {
-                                this.set_draft_and_focus(String::new(), window, cx);
-                            } else {
-                                this.focus_draft(window, cx);
-                            }
+                            chat_actions::cancel_reply_and_auto_mention(this.store.clone(), cx);
+                            this.focus_draft(window, cx);
                         }
                     }))
                     .child(icon(IconKind::Close, 14.0, pal.muted)),

@@ -180,6 +180,7 @@ pub struct ThreadDraft {
     pub composer_fmt: ComposerFmt,
     pub rich_styles_json: Option<Value>,
     pub reply_to: Option<api::Message>,
+    pub reply_auto_mention: Option<String>,
     /// Dấu thời gian chỉnh sửa bản nháp gần nhất (ms) để đẩy hội thoại đang thao tác dở lên đầu danh sách.
     pub updated_at: i64,
 }

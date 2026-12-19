@@ -2866,6 +2866,22 @@ pub fn render_message_row(
                             .flex_shrink_0()
                             .when(is_selected, |el| el.child(icon(IconKind::Check, 12.0, pal.accent_ink))),
                     );
+            } else if can_show_toolbar && !is_masked_hidden {
+                let st_dbl = store.clone();
+                let reply_m = msg.clone();
+                outer = outer.on_click(move |ev, _, cx| {
+                    if ev.click_count() == 2 {
+                        cx.stop_propagation();
+                        if rail_compact {
+                            st_dbl.update(cx, |s, cx| {
+                                s.reply_to = Some(reply_m.clone());
+                                cx.notify();
+                            });
+                        } else {
+                            chat_actions::reply_to_msg(st_dbl.clone(), msg_idx, cx);
+                        }
+                    }
+                });
             }
 
             let mut content_row = div()

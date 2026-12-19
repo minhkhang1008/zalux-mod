@@ -249,6 +249,7 @@ pub struct AppStore {
     pub forward_media: Option<ForwardMediaTarget>,
     pub forward_search: String,
     pub reply_to: Option<api::Message>,
+    pub reply_auto_mention: Option<String>,
     pub logout_confirm: bool,
     pub logout_wipe: bool,
     pub settings_open: bool,
@@ -547,6 +548,7 @@ impl AppStore {
             forward_media: None,
             forward_search: String::new(),
             reply_to: None,
+            reply_auto_mention: None,
             logout_confirm: false,
             logout_wipe: false,
             settings_open: false,
@@ -928,6 +930,7 @@ impl AppStore {
         if self.is_active_group_send_locked() {
             self.sticker_open = false;
             self.reply_to = None;
+            self.reply_auto_mention = None;
         }
     }
 
@@ -1310,6 +1313,7 @@ impl AppStore {
         self.thread_drafts.clear();
         self.typing_until = 0;
         self.reply_to = None;
+        self.reply_auto_mention = None;
 
         self.chat_menu = false;
         self.call_state = None;
@@ -1486,6 +1490,7 @@ impl AppStore {
                 composer_fmt: self.composer_fmt.clone(),
                 rich_styles_json: self.rich_styles_json.clone(),
                 reply_to: self.reply_to.clone(),
+                reply_auto_mention: self.reply_auto_mention.clone(),
                 updated_at: next_ts,
             },
         );
@@ -1513,6 +1518,7 @@ impl AppStore {
                         composer_fmt: self.composer_fmt.clone(),
                         rich_styles_json: self.rich_styles_json.clone(),
                         reply_to: self.reply_to.clone(),
+                        reply_auto_mention: self.reply_auto_mention.clone(),
                         updated_at,
                     },
                 );
@@ -1537,6 +1543,7 @@ impl AppStore {
             self.composer_fmt = saved.composer_fmt;
             self.rich_styles_json = saved.rich_styles_json;
             self.reply_to = saved.reply_to;
+            self.reply_auto_mention = saved.reply_auto_mention;
         } else {
             self.thread_drafts.remove(new_tid);
             self.draft.clear();
@@ -1544,6 +1551,7 @@ impl AppStore {
             self.composer_fmt.clear_content();
             self.rich_styles_json = None;
             self.reply_to = None;
+            self.reply_auto_mention = None;
         }
     }
 
@@ -1552,6 +1560,7 @@ impl AppStore {
         if let Some(tid) = self.active.as_deref() {
             self.thread_drafts.remove(tid);
         }
+        self.reply_auto_mention = None;
         self.draft.clear();
         self.pending_attachments.clear();
         self.composer_fmt.clear_content();

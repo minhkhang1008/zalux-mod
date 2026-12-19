@@ -405,6 +405,7 @@ pub fn handle_ai_command(
             s.ai_active_cancel = Some(cancel_flag.clone());
         }
         s.reply_to = None;
+        s.reply_auto_mention = None;
         s.pending_attachments.clear();
         s.clear_active_draft();
         s.shell_settings.ai_hide_cards = false;

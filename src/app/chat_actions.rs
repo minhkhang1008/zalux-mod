@@ -2491,6 +2491,7 @@ pub fn typing_ping(store: Entity<AppStore>, cx: &mut App) {
 pub fn cancel_reply_only(store: Entity<AppStore>, cx: &mut App) {
     store.update(cx, |s, cx| {
         s.reply_to = None;
+        s.reply_auto_mention = None;
         cx.notify();
     });
 }
@@ -2501,6 +2502,7 @@ pub fn cancel_reply_only(store: Entity<AppStore>, cx: &mut App) {
 pub fn clear_reply_and_draft(store: Entity<AppStore>, cx: &mut App) {
     store.update(cx, |s, cx| {
         s.reply_to = None;
+        s.reply_auto_mention = None;
         s.clear_active_draft();
         cx.emit(AppEvent::ComposerSetDraft(String::new()));
         cx.notify();
@@ -3095,6 +3097,7 @@ pub fn send_text_payload(
             Vec::new()
         };
         let reply = s.reply_to.take();
+        s.reply_auto_mention = None;
 
         let quote = reply.map(|m| {
             let from_uid = resolve_msg_owner_uid_for_protocol(s, &tid, is_group, &m)
@@ -7179,7 +7182,10 @@ pub(crate) fn apply_reply_auto_mention_to_draft(
         working = if draft.trim() == token {
             ""
         } else {
-            draft.strip_prefix(&format!("{token} ")).unwrap_or(draft)
+            draft
+                .strip_prefix(&format!("{token} "))
+                .or_else(|| draft.strip_prefix(&format!("{token}\n")))
+                .unwrap_or(draft)
         };
     }
     let Some(name) = new_reply_name.map(str::trim).filter(|n| !n.is_empty()) else {
@@ -7199,6 +7205,41 @@ pub(crate) fn apply_reply_auto_mention_to_draft(
     format!("{token} {}", working.trim_start())
 }
 
+fn sync_reply_draft(s: &mut AppStore, next_draft: String, cx: &mut Context<AppStore>) {
+    let changed = next_draft != s.draft;
+    if changed {
+        let prev = std::mem::replace(&mut s.draft, next_draft.clone());
+        s.composer_fmt.sync_text_edit(&prev, &s.draft);
+        s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+    }
+    s.sync_active_draft(now_ms());
+    if changed {
+        cx.emit(AppEvent::ComposerSetDraft(next_draft));
+    }
+}
+
+fn take_reply_and_strip_mention(s: &mut AppStore) -> Option<String> {
+    let stored_name = s.reply_auto_mention.take();
+    let prev_reply = s.reply_to.take()?;
+    let prev_name = stored_name.or_else(|| {
+        s.active
+            .as_deref()
+            .and_then(|tid| resolve_reply_mention_name(s, tid, &prev_reply))
+    });
+    Some(apply_reply_auto_mention_to_draft(&s.draft, prev_name.as_deref(), None))
+}
+
+pub fn cancel_reply_and_auto_mention(store: Entity<AppStore>, cx: &mut App) -> bool {
+    store.update(cx, |s, cx| {
+        let Some(next_draft) = take_reply_and_strip_mention(s) else {
+            return false;
+        };
+        sync_reply_draft(s, next_draft, cx);
+        cx.notify();
+        true
+    })
+}
+
 pub fn reply_to_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     store.update(cx, |s, cx| {
         if s.is_active_group_send_locked() {
@@ -7209,23 +7250,20 @@ pub fn reply_to_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             return;
         }
         let tid_opt = s.active.clone();
-        let prev_name = tid_opt
-            .as_deref()
-            .and_then(|tid| resolve_reply_mention_name(s, tid, s.reply_to.as_ref()?));
+        let prev_name = s.reply_auto_mention.take().or_else(|| {
+            tid_opt
+                .as_deref()
+                .and_then(|tid| resolve_reply_mention_name(s, tid, s.reply_to.as_ref()?))
+        });
         s.sticker_open = false;
         s.reply_to = Some(m.clone());
         let new_name = tid_opt
             .as_deref()
             .and_then(|tid| resolve_reply_mention_name(s, tid, &m));
+        s.reply_auto_mention = new_name.clone();
         let next_draft =
             apply_reply_auto_mention_to_draft(&s.draft, prev_name.as_deref(), new_name.as_deref());
-        if next_draft != s.draft {
-            let prev = std::mem::replace(&mut s.draft, next_draft.clone());
-            s.composer_fmt.sync_text_edit(&prev, &s.draft);
-            s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
-            s.sync_active_draft(now_ms());
-            cx.emit(AppEvent::ComposerSetDraft(next_draft));
-        }
+        sync_reply_draft(s, next_draft, cx);
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
     });
@@ -8609,6 +8647,50 @@ mod mention_tests {
             "@An a@An @Anh @An_1"
         );
         assert_eq!(apply(" @ai help", Some("An"), Some("Lan")), " @ai help");
+    }
+
+    #[test]
+    fn cancel_reply_strips_only_the_leading_complete_mention() {
+        for (draft, expected) in [
+            ("@An ", ""),
+            ("@An", ""),
+            ("@An xin chào", "xin chào"),
+            ("@An\nxin chào", "xin chào"),
+            ("@Anh xin chào", "@Anh xin chào"),
+            ("@An_1 xin chào", "@An_1 xin chào"),
+            ("xin chào @An", "xin chào @An"),
+            ("@AI hỏi thử", "@AI hỏi thử"),
+        ] {
+            assert_eq!(apply(draft, Some("An"), None), expected, "{draft:?}");
+        }
+    }
+
+    #[test]
+    fn cancel_reply_prefers_saved_name_and_falls_back_to_current_sender() {
+        let mut s = AppStore::new();
+        s.active = Some("42".into());
+        for (group_id, stored, prefix) in [
+            ("", Some("An"), "An"),
+            ("42", Some("An"), "An"),
+            ("42", None, "Lan"),
+        ] {
+            s.group_info.id = group_id.into();
+            s.reply_to = Some(api::Message {
+                sender_uid: "222".into(),
+                sender: "Lan".into(),
+                ..Default::default()
+            });
+            s.reply_auto_mention = stored.map(str::to_owned);
+            s.draft = format!("@{prefix} xin chào");
+            assert_eq!(
+                super::take_reply_and_strip_mention(&mut s).as_deref(),
+                Some("xin chào")
+            );
+            assert!(s.reply_to.is_none() && s.reply_auto_mention.is_none());
+        }
+        s.reply_auto_mention = Some("An".into());
+        assert_eq!(super::take_reply_and_strip_mention(&mut s), None);
+        assert!(s.reply_auto_mention.is_none());
     }
 
     #[test]
