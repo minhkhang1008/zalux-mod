@@ -1160,6 +1160,53 @@ pub fn rich_from_content(msg_type: &str, content: &str) -> Option<RichMessage> {
         }
     }
 
+    // `bundle_data.mainContent` (template ZInstant/OA dạng {imgUrl, title, description, buttons}):
+    // nội dung thật nằm ở description trong khi `customMsg.msg` thường chỉ là dòng fallback
+    // chung chung ("Bạn có một tin nhắn mới") — thay đoạn fallback bằng mô tả thật, điền
+    // title/banner còn thiếu và đọc nút bấm ngay trong mainContent.
+    if !is_action_list && !parsed_zns_sections {
+        if let Some(mc) = field_val(&[&bundle], "mainContent") {
+            let mc_title = field(&[mc], &["title"]).unwrap_or_default();
+            if rich.title.is_empty() && !mc_title.trim().is_empty() {
+                rich.title = collapse_ws(&mc_title);
+            }
+            if rich.banner.is_empty() {
+                if let Some(img) = field(&[mc], &["imgUrl", "img", "imageUrl", "image"])
+                    .and_then(|v| sanitize_url(&v))
+                {
+                    rich.banner = img;
+                }
+            }
+            let desc = field(&[mc], &["description", "desc"]).unwrap_or_default();
+            if !desc.trim().is_empty() {
+                let current_plain: String = rich
+                    .blocks
+                    .iter()
+                    .map(|b| match b {
+                        RichBlock::Paragraph(i) | RichBlock::Heading(i) => i.plain().to_string(),
+                        _ => String::new(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let generic = matches!(
+                    current_plain.trim(),
+                    "" | "Bạn có một tin nhắn mới" | "You have a new message"
+                );
+                if generic {
+                    rich.blocks = vec![RichBlock::Paragraph(RichInline::from_text(desc))];
+                    // Đã có thân nội dung thật từ bundle: không để đường HTML data_url ghi đè
+                    // bằng bản hydrate (vỏ template trống + tiêu đề fallback) — như nhánh sections.
+                    rich.data_url.clear();
+                }
+            }
+            if let Some(btns) = mc.get("buttons").and_then(Value::as_array) {
+                for entry in btns {
+                    push_action_button(entry, &mut rich.blocks);
+                }
+            }
+        }
+    }
+
     // Thẻ OA / ZNS có cấu trúc `elements[]`, `components[]`, `table` / `rows` / `fields` (xác nhận lịch hẹn,
     // giao dịch, khuyến mãi như Long Châu, MBBank...): đọc trước các nút hành động để giữ thứ tự tự nhiên.
     if !is_action_list && !parsed_zns_sections {
@@ -3765,7 +3812,7 @@ pub async fn fetch_zinstant_payload(url: &str, cache_dir: &Path) -> Result<Strin
     if let Some(body) = read_cached(cache_dir, &url, CACHE_TTL_SECS) {
         return Ok(body);
     }
-    let client = reqwest::Client::builder()
+    let client = zalo_core::proxy::client_builder()
         .timeout(FETCH_TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()

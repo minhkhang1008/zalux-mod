@@ -3,7 +3,7 @@
 //!
 //! Thiết kế tách biệt 3 kho LRU độc lập để không bao giờ đuổi lẫn nhau:
 //! - `AVATARS` (1024 mục): avatar hội thoại & thành viên
-//! - `EMOJIS` (2560 mục): toàn bộ ô emoji Zalo cắt từ `emoji-sprite.webp` theo đúng `parse_pos_pct`
+//! - `EMOJIS` (2400 mục): toàn bộ ô emoji Zalo + Google Noto bổ sung cắt từ sprite sheet
 //! - `MEDIA` (512 mục): ảnh chat, thumbnail video, GIF, sticker tĩnh & động (multi-frame)
 //!
 //! Có khử trùng inflight (waiter fan-out) và backoff lỗi hợp lý, không chặn luồng UI GPUI.
@@ -25,8 +25,9 @@ const MAX_MEDIA_ENTRIES: usize = 128;
 const MAX_MEDIA_BYTES: usize = 48 * 1024 * 1024; // 48 MB (ảnh chat + lưới GIF thumb không tự đuổi)
 const MAX_LIGHTBOX_ENTRIES: usize = 3;
 const MAX_LIGHTBOX_BYTES: usize = 48 * 1024 * 1024; // 48 MB (đúng 3 ảnh: hiện tại ± 1)
-const MAX_EMOJI_ENTRIES: usize = 1600;
-const MAX_EMOJI_BYTES: usize = 20 * 1024 * 1024; // 20 MB (đủ trọn 1.440 ô emoji Zalo 48px = ~12.7 MB)
+const MAX_EMOJI_ENTRIES: usize = 2400;
+const MAX_EMOJI_BYTES: usize = 24 * 1024 * 1024; // 24 MB (đủ trọn ~1.800 ô emoji Zalo + Noto 48px = ~16.5 MB, tránh LRU thrashing)
+const MAX_CONCURRENT_EMOJI_DECODES: usize = 6;
 const MAX_STICKER_ENTRIES: usize = 40;
 const MAX_STICKER_BYTES: usize = 24 * 1024 * 1024; // 24 MB sticker động/tĩnh
 const FAIL_BACKOFF_SECS: u64 = 10;
@@ -1011,6 +1012,9 @@ pub fn request_emoji_cell(
     }
     let key_bg = key.clone();
     super::spawn_bg(async move {
+        static EMOJI_SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+        let sem = EMOJI_SEM.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_EMOJI_DECODES));
+        let _permit = sem.acquire().await.ok();
         let decoded = tokio::task::spawn_blocking(move || {
             let png = api::emoji_cell_png_for_pos(&pos)?;
             decode_bytes_to_render_image_sized(&png, 48, 0)
@@ -1018,6 +1022,7 @@ pub fn request_emoji_cell(
         .await
         .ok()
         .flatten();
+        drop(_permit);
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
             let Some(ws) = g.inflight.remove(&key_bg) else { return };

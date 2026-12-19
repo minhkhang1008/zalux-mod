@@ -2779,6 +2779,203 @@ impl GlobalModalsView {
     }
 
     // -----------------------------------------------------------------------
+    // Xem trước nhóm từ link mời `zalo.me/g/...` (#122)
+    // -----------------------------------------------------------------------
+    fn render_group_link_preview_modal(
+        &self,
+        st: crate::app::types::GroupLinkPreviewState,
+        lang: Lang,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let st_close = self.store.clone();
+        let st_close2 = self.store.clone();
+        let st_backdrop = self.store.clone();
+        let st_join = self.store.clone();
+        let st_copy = self.store.clone();
+        let link_copy = st.link.clone();
+        let can_join = st.info.is_some() && !st.loading && !st.joining;
+
+        let body: AnyElement = if st.loading && st.info.is_none() {
+            div()
+                .text_size(px(13.0))
+                .text_color(pal.text2)
+                .child(t(lang, "Đang tải thông tin nhóm…", "Loading group info…"))
+                .into_any_element()
+        } else if let Some(info) = &st.info {
+            let members = if lang.is_en() {
+                format!("{} members", info.total_member)
+            } else {
+                format!("{} thành viên", info.total_member)
+            };
+            let avatar_src = if !info.full_avatar.trim().is_empty() {
+                info.full_avatar.clone()
+            } else {
+                info.avatar.clone()
+            };
+            let mut col = div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(render_avatar(
+                            &self.store,
+                            &avatar_src,
+                            &info.name,
+                            56.0,
+                            false,
+                            pal,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text)
+                                        .truncate()
+                                        .child(info.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.muted)
+                                        .child(members),
+                                ),
+                        ),
+                );
+            if !info.desc.trim().is_empty() {
+                col = col.child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(pal.text2)
+                        .child(info.desc.clone()),
+                );
+            }
+            col.into_any_element()
+        } else {
+            div()
+                .text_size(px(13.0))
+                .text_color(pal.danger)
+                .child(t(
+                    lang,
+                    "Không tải được thông tin nhóm. Link có thể đã hết hạn hoặc bị tắt.",
+                    "Couldn't load group info. The link may have expired or been disabled.",
+                ))
+                .into_any_element()
+        };
+
+        let card = div()
+            .w(px(420.0))
+            .rounded(px(14.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(modal_header(
+                t(lang, "Tham gia nhóm", "Join group"),
+                pal,
+                move |_, cx| {
+                    st_close.update(cx, |s, cx| {
+                        s.group_link_preview = None;
+                        cx.notify();
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(body)
+                    .child(
+                        div()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(action_btn(
+                                "group-link-copy",
+                                t(lang, "Sao chép link", "Copy link"),
+                                false,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    let copied = crate::app::copy_to_clipboard(&link_copy);
+                                    let msg = t(
+                                        lang,
+                                        if copied { "Đã sao chép link" } else { "Không sao chép được link" },
+                                        if copied { "Link copied" } else { "Couldn't copy link" },
+                                    )
+                                    .to_string();
+                                    st_copy.update(cx, |s, cx| {
+                                        s.show_toast(msg, !copied, cx);
+                                    });
+                                },
+                            ))
+                            .child(action_btn(
+                                "group-link-close",
+                                t(lang, "Đóng", "Close"),
+                                false,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    st_close2.update(cx, |s, cx| {
+                                        s.group_link_preview = None;
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(action_btn(
+                                "group-link-join",
+                                if st.joining {
+                                    t(lang, "Đang tham gia…", "Joining…")
+                                } else {
+                                    t(lang, "Tham gia nhóm", "Join group")
+                                },
+                                true,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    if can_join {
+                                        crate::app::social_actions::join_group_link_now(st_join.clone(), cx);
+                                    }
+                                },
+                            )),
+                    ),
+            );
+
+        modal_backdrop(
+            "group-link-backdrop",
+            pal,
+            move |_, cx| {
+                st_backdrop.update(cx, |s, cx| {
+                    s.group_link_preview = None;
+                    cx.notify();
+                });
+            },
+            card,
+        )
+    }
+
+    // -----------------------------------------------------------------------
     // 6. AddToGroupModal
     // -----------------------------------------------------------------------
     fn render_add_to_group_modal(
@@ -4701,6 +4898,7 @@ impl Render for GlobalModalsView {
             logout_confirm,
             logout_wipe,
             label_manager_open,
+            group_link_preview,
         ) = {
             let s = self.store.read(cx);
             let fwd = if let Some(b) = s.forward_batch.as_ref().filter(|v| !v.is_empty()) {
@@ -4728,6 +4926,7 @@ impl Render for GlobalModalsView {
                 s.logout_confirm,
                 s.logout_wipe,
                 s.label_manager_open,
+                s.group_link_preview.clone(),
             )
         };
 
@@ -4850,6 +5049,9 @@ impl Render for GlobalModalsView {
         }
         if let Some((tid, act, name)) = confirm_thread_act {
             layers.push(self.render_confirm_thread_modal(tid, act, name, lang, pal));
+        }
+        if let Some(glp) = group_link_preview {
+            layers.push(self.render_group_link_preview_modal(glp, lang, pal, cx));
         }
         if let Some(uid) = add_to_group_for {
             layers.push(self.render_add_to_group_modal(uid, lang, pal, window, cx));

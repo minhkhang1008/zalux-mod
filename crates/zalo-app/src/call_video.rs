@@ -1090,8 +1090,10 @@ pub(crate) fn extract_annexb_param_sets(annexb: &[u8], hevc: bool) -> Vec<u8> {
 
 /// Tham số `ffmpeg` giải mã luồng Annex-B (`h264` hoặc `hevc`) ra luồng JPEG nối tiếp độ trễ thấp,
 /// tương thích cả FFmpeg 6, 7, 8, 9 trên Windows/macOS/Linux.
-/// Dùng `setpts=N` + `-fps_mode vfr` thay vì `-fps_mode passthrough` vì luồng Annex-B thô không có
-/// timestamp container — FFmpeg 7/8 sẽ báo `[mjpeg] Invalid pts (0) <= last (0)` và thoát sau khung 1 (#109).
+/// Dùng `setpts=N/(25*TB)` + `-enc_time_base 1/1000` + `-fps_mode vfr` thay vì `-fps_mode passthrough`
+/// vì luồng Annex-B thô (timebase `1/1200000`) không có timestamp container — thiếu scale theo `TB` và
+/// `enc_time_base` sẽ làm mọi PTS tròn về `0` trên encoder MJPEG (`Invalid pts (0) <= last (0)` hoặc
+/// giữ khung tới tận EOF trên FFmpeg 7/8/9, #109/#147).
 pub(crate) fn ffmpeg_mjpeg_decode_args(hevc: bool, max_dim: u32) -> Vec<String> {
     let codec_fmt = if hevc { "hevc" } else { "h264" };
     let mut args: Vec<String> = vec![
@@ -1116,13 +1118,15 @@ pub(crate) fn ffmpeg_mjpeg_decode_args(hevc: bool, max_dim: u32) -> Vec<String> 
     if max_dim > 0 {
         args.push("-vf".into());
         args.push(format!(
-            "setpts=N,scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease,format=yuvj420p"
+            "setpts=N/(25*TB),scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease,format=yuvj420p"
         ));
     } else {
         args.push("-vf".into());
-        args.push("setpts=N,format=yuvj420p".into());
+        args.push("setpts=N/(25*TB),format=yuvj420p".into());
     }
     args.extend([
+        "-enc_time_base".into(),
+        "1/1000".into(),
         "-strict".into(),
         "-1".into(),
         "-f".into(),
@@ -1313,6 +1317,29 @@ fn spawn_ffmpeg_mjpeg_worker(
     Some((stdin, worker_stop))
 }
 
+/// Xác định có cần respawn worker `ffmpeg` không:
+/// - Chưa có worker, hoặc đổi codec (`h264` ↔ `hevc`), hoặc
+/// - Gặp keyframe hợp lệ có `SPS/PPS` (hoặc `VPS/SPS/PPS`) khác với bộ tham số đang chạy
+///   (xoay màn hình 360x640 ↔ 640x360, ABR đổi 240p → 720p, bật/tắt chia sẻ màn hình) để tránh
+///   FFmpeg tái cấu hình filter graph làm `vf_setpts` reset `N = 0` và drop toàn bộ khung mới.
+pub(crate) fn should_respawn_ffmpeg_worker(
+    active: Option<(bool, &[u8])>,
+    hevc: bool,
+    frame_params: &[u8],
+    is_decodable_key: bool,
+) -> bool {
+    let Some((cur_hevc, cur_params)) = active else {
+        return true;
+    };
+    if cur_hevc != hevc {
+        return true;
+    }
+    is_decodable_key
+        && !frame_params.is_empty()
+        && !cur_params.is_empty()
+        && cur_params != frame_params
+}
+
 fn start_ffmpeg_mjpeg_pipe(
     core: Arc<AppCore>,
     call_id: u64,
@@ -1323,7 +1350,7 @@ fn start_ffmpeg_mjpeg_pipe(
 ) -> Option<SyncSender<(Vec<u8>, bool)>> {
     let (tx, rx) = sync_channel::<(Vec<u8>, bool)>(24);
     std::thread::spawn(move || {
-        let mut active: Option<(bool, std::process::ChildStdin, Arc<AtomicBool>)> = None;
+        let mut active: Option<(bool, Vec<u8>, std::process::ChildStdin, Arc<AtomicBool>)> = None;
         let mut skipped_pre_key: u32 = 0;
         let mut last_spawn_fail: Option<Instant> = None;
         let mut last_param_sets: Option<(bool, Vec<u8>)> = None;
@@ -1337,24 +1364,29 @@ fn start_ffmpeg_mjpeg_pipe(
             if !frame_params.is_empty() {
                 last_param_sets = Some((hevc, frame_params.clone()));
             }
-            let need_spawn = match active.as_ref() {
-                Some((cur_hevc, _, _)) => *cur_hevc != hevc,
-                None => true,
-            };
+            let is_decodable_key = annexb_has_decodable_keyframe(&data, hevc);
+            let need_spawn = should_respawn_ffmpeg_worker(
+                active
+                    .as_ref()
+                    .map(|(cur_hevc, cur_ps, _, _)| (*cur_hevc, cur_ps.as_slice())),
+                hevc,
+                &frame_params,
+                is_decodable_key,
+            );
             let mut prepend_params = false;
             if need_spawn {
                 // Chờ đúng keyframe (SPS+PPS+IDR hoặc VPS+SPS+PPS+IRAP) trước khi khởi động `ffmpeg`
                 // để tránh bơm P-frame rác làm `ffmpeg -probesize 4096` lỗi hoặc kẹt đầu luồng.
                 // Nếu quá 30 khung vẫn không thấy keyframe (vd nguồn intra-refresh), vẫn thử mở
                 // và bơm lại SPS/PPS đã lưu để tránh lỗi `non-existing PPS 0 referenced` (#109).
-                if !annexb_has_decodable_keyframe(&data, hevc) && skipped_pre_key < 30 {
+                if !is_decodable_key && skipped_pre_key < 30 {
                     skipped_pre_key += 1;
                     continue;
                 }
                 if last_spawn_fail.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
                     continue;
                 }
-                if let Some((_, old_stdin, old_stop)) = active.take() {
+                if let Some((_, _, old_stdin, old_stop)) = active.take() {
                     old_stop.store(true, Ordering::Relaxed);
                     drop(old_stdin);
                 }
@@ -1370,14 +1402,28 @@ fn start_ffmpeg_mjpeg_pipe(
                     skipped_pre_key = 0;
                     last_spawn_fail = None;
                     prepend_params = frame_params.is_empty();
-                    active = Some((hevc, stdin, wstop));
+                    let active_params = if !frame_params.is_empty() {
+                        frame_params.clone()
+                    } else if let Some((ps_hevc, ps_bytes)) = last_param_sets.as_ref() {
+                        if *ps_hevc == hevc {
+                            ps_bytes.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    active = Some((hevc, active_params, stdin, wstop));
                 } else {
                     // Không thoát vĩnh viễn luồng decode — giãn 3s để thử hồi phục nếu có keyframe mới.
                     last_spawn_fail = Some(Instant::now());
                     continue;
                 }
             }
-            if let Some((_, stdin, wstop)) = active.as_mut() {
+            if let Some((_, active_params, stdin, wstop)) = active.as_mut() {
+                if active_params.is_empty() && !frame_params.is_empty() {
+                    *active_params = frame_params;
+                }
                 let mut write_ok = true;
                 if prepend_params {
                     if let Some((ps_hevc, ps_bytes)) = last_param_sets.as_ref() {
@@ -1400,7 +1446,7 @@ fn start_ffmpeg_mjpeg_pipe(
                 }
             }
         }
-        if let Some((_, old_stdin, old_stop)) = active.take() {
+        if let Some((_, _, old_stdin, old_stop)) = active.take() {
             old_stop.store(true, Ordering::Relaxed);
             drop(old_stdin);
         }
@@ -2069,16 +2115,23 @@ mod tests {
         assert!(h264.windows(2).any(|w| w == ["-f", "h264"]));
         assert!(h264.windows(2).any(|w| w == ["-strict", "-1"]));
         assert!(h264.windows(2).any(|w| w == ["-fps_mode", "vfr"]));
+        assert!(h264.windows(2).any(|w| w == ["-enc_time_base", "1/1000"]));
         assert!(h264.windows(2).any(|w| w == ["-flush_packets", "1"]));
-        assert!(h264.iter().any(|a| a.contains("setpts=N") && a.contains("yuvj420p")));
+        assert!(h264
+            .iter()
+            .any(|a| a.contains("setpts=N/(25*TB)") && a.contains("yuvj420p")));
         assert!(!h264.iter().any(|a| a == "nobuffer"));
 
         let h264_unscaled = ffmpeg_mjpeg_decode_args(false, 0);
-        assert!(h264_unscaled.iter().any(|a| a == "setpts=N,format=yuvj420p"));
+        assert!(h264_unscaled
+            .iter()
+            .any(|a| a == "setpts=N/(25*TB),format=yuvj420p"));
 
         let hevc = ffmpeg_mjpeg_decode_args(true, 960);
         assert!(hevc.windows(2).any(|w| w == ["-f", "hevc"]));
-        assert!(hevc.iter().any(|a| a.contains("setpts=N") && a.contains("min(960,iw)")));
+        assert!(hevc
+            .iter()
+            .any(|a| a.contains("setpts=N/(25*TB)") && a.contains("min(960,iw)")));
     }
 
     #[test]
@@ -2128,5 +2181,108 @@ mod tests {
             0, 0, 0, 1, 19 << 1, 0x01, 0x00,
         ];
         assert!(annexb_has_decodable_keyframe(&hevc_key, true));
+    }
+
+    #[test]
+    fn ffmpeg_worker_respawns_when_param_sets_change_on_keyframe() {
+        let sps_360p = [0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80];
+        let sps_720p = [0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80];
+
+        // Chưa có worker → cần spawn.
+        assert!(should_respawn_ffmpeg_worker(None, false, &sps_360p, true));
+        // Cùng codec + cùng SPS/PPS → giữ nguyên worker.
+        assert!(!should_respawn_ffmpeg_worker(Some((false, &sps_360p)), false, &sps_360p, true));
+        // P-frame không có param sets → giữ nguyên worker.
+        assert!(!should_respawn_ffmpeg_worker(Some((false, &sps_360p)), false, &[], false));
+        // Đổi SPS/PPS trên keyframe hợp lệ (xoay màn hình / đổi ABR) → respawn sạch.
+        assert!(should_respawn_ffmpeg_worker(Some((false, &sps_360p)), false, &sps_720p, true));
+        // Đổi SPS/PPS nhưng chưa có IDR/keyframe → không respawn giữa chừng.
+        assert!(!should_respawn_ffmpeg_worker(Some((false, &sps_360p)), false, &sps_720p, false));
+        // Đổi codec H.264 -> HEVC → respawn.
+        assert!(should_respawn_ffmpeg_worker(Some((false, &sps_360p)), true, &[], false));
+    }
+
+    #[test]
+    fn ffmpeg_mjpeg_decode_emits_jpeg_before_stdin_eof() {
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join("zalux-call-video-pts-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let h264_path = dir.join("raw_notiming.h264");
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=15",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "h264",
+            ])
+            .arg(&h264_path)
+            .status()
+            .expect("generate sample h264");
+        assert!(st.success());
+        let h264_bytes = std::fs::read(&h264_path).expect("read sample h264");
+        let _ = std::fs::remove_file(&h264_path);
+
+        let mut child = std::process::Command::new("ffmpeg")
+            .args(ffmpeg_mjpeg_decode_args(false, 0))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ffmpeg decoder");
+
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = std::io::Read::read(&mut stdout, &mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(soi) = buf.windows(2).position(|w| w == [0xFF, 0xD8]) {
+                    if let Some(eoi_rel) = buf[soi + 2..].windows(2).position(|w| w == [0xFF, 0xD9])
+                    {
+                        let end = soi + 2 + eoi_rel + 2;
+                        let _ = tx.send(buf[soi..end].to_vec());
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Ghi toàn bộ luồng H.264 nhưng GIỮ MỞ `stdin` (không đóng EOF) để kiểm chứng
+        // FFmpeg xuất khung JPEG tức thì khi đang gọi (chặn regression màn hình đen #147).
+        stdin.write_all(&h264_bytes).expect("write h264");
+        stdin.flush().expect("flush h264");
+
+        let jpeg = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ffmpeg phải xuất khung JPEG trước khi đóng stdin (trước EOF)");
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
     }
 }

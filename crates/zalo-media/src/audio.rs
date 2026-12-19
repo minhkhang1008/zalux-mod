@@ -519,6 +519,35 @@ fn find_cpal_output_device(name: &str) -> Option<cpal::Device> {
     host.default_output_device()
 }
 
+/// Lỗi non-fatal từ `cpal` (vd WASAPI `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` -> `Xrun`,
+/// `DeviceChanged` tự chuyển route, `RealtimeDenied`): stream vẫn sống và tiếp tục đẩy mẫu,
+/// tuyệt đối không huỷ/mở lại thiết bị (tránh vòng lặp reopen 200ms/khung trên Windows).
+#[allow(dead_code)]
+fn is_non_fatal_cpal_stream_error(err: &cpal::Error) -> bool {
+    matches!(
+        err.kind(),
+        cpal::ErrorKind::Xrun
+            | cpal::ErrorKind::DeviceChanged
+            | cpal::ErrorKind::RealtimeDenied
+    )
+}
+
+/// Giới hạn tần suất ghi log lỗi non-fatal từ `cpal`: ghi lần đầu tiên và mỗi 100 lần
+/// để vừa có dấu vết chẩn đoán nếu thiết bị bị bão `Xrun`, vừa không spam `app.log`.
+#[allow(dead_code)]
+fn should_log_non_fatal_cpal_error(counter: &AtomicU64) -> Option<u64> {
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n % 100 == 0 {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// Ngưỡng watchdog phát hiện driver capture treo im lặng (ngừng đẩy callback mà không báo lỗi fatal).
+#[allow(dead_code)]
+const CPAL_CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(2_500);
+
 #[allow(dead_code)]
 fn build_input_for_sample<T>(
     device: &cpal::Device,
@@ -533,6 +562,7 @@ where
     f32: cpal::FromSample<T>,
 {
     let mut ds = StreamingDownsampler::new(src_rate, SAMPLE_RATE);
+    let non_fatal_cnt = AtomicU64::new(0);
     device.build_input_stream(
         stream_cfg,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
@@ -546,6 +576,12 @@ where
             });
         },
         move |err: cpal::Error| {
+            if is_non_fatal_cpal_stream_error(&err) {
+                if let Some(n) = should_log_non_fatal_cpal_error(&non_fatal_cnt) {
+                    eprintln!("[audio] cpal input non-fatal error (#{n}): {err}");
+                }
+                return;
+            }
             eprintln!("[audio] cpal input stream error: {err}");
             alive_err.store(false, Ordering::Relaxed);
         },
@@ -565,6 +601,7 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32> + Send + 'static,
 {
     let zero = <T as cpal::FromSample<f32>>::from_sample_(0.0);
+    let non_fatal_cnt = AtomicU64::new(0);
     device.build_output_stream(
         stream_cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
@@ -578,6 +615,12 @@ where
             }
         },
         move |err: cpal::Error| {
+            if is_non_fatal_cpal_stream_error(&err) {
+                if let Some(n) = should_log_non_fatal_cpal_error(&non_fatal_cnt) {
+                    eprintln!("[audio] cpal output non-fatal error (#{n}): {err}");
+                }
+                return;
+            }
             eprintln!("[audio] cpal output stream error: {err}");
             alive_err.store(false, Ordering::Relaxed);
         },
@@ -704,13 +747,20 @@ impl CpalCapture {
     }
 
     fn recv_frame(&self, stop: &AtomicBool, reload: &AtomicBool) -> Option<Vec<i16>> {
+        let wait_started = Instant::now();
         while !stop.load(Ordering::Relaxed)
             && !reload.load(Ordering::Relaxed)
             && self.alive.load(Ordering::Relaxed)
         {
             match self.rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(frame) => return Some(frame),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if wait_started.elapsed() >= CPAL_CAPTURE_STALL_TIMEOUT {
+                        eprintln!("[audio] cpal capture stalled -> reopening");
+                        return None;
+                    }
+                    continue;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
             }
         }
@@ -2425,5 +2475,32 @@ mod tests {
             assert_eq!(f.len(), FRAME_SAMPLES);
             assert!(frame_rms(f) > 5_000, "phải giữ nguyên năng lượng sóng sin 440Hz");
         }
+    }
+
+    #[test]
+    fn cpal_non_fatal_stream_errors_do_not_teardown_stream() {
+        assert!(is_non_fatal_cpal_stream_error(&cpal::Error::from(
+            cpal::ErrorKind::Xrun
+        )));
+        assert!(is_non_fatal_cpal_stream_error(&cpal::Error::from(
+            cpal::ErrorKind::DeviceChanged
+        )));
+        assert!(is_non_fatal_cpal_stream_error(&cpal::Error::from(
+            cpal::ErrorKind::RealtimeDenied
+        )));
+        assert!(!is_non_fatal_cpal_stream_error(&cpal::Error::from(
+            cpal::ErrorKind::DeviceNotAvailable
+        )));
+        assert!(!is_non_fatal_cpal_stream_error(&cpal::Error::from(
+            cpal::ErrorKind::StreamInvalidated
+        )));
+
+        let cnt = AtomicU64::new(0);
+        assert_eq!(should_log_non_fatal_cpal_error(&cnt), Some(1));
+        for _ in 2..100 {
+            assert_eq!(should_log_non_fatal_cpal_error(&cnt), None);
+        }
+        assert_eq!(should_log_non_fatal_cpal_error(&cnt), Some(100));
+        assert_eq!(should_log_non_fatal_cpal_error(&cnt), None);
     }
 }

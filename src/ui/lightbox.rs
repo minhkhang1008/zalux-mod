@@ -1,9 +1,10 @@
 //! Lightbox toàn màn hình thuần GPUI để xem ảnh và phát video trực tiếp.
 //!
 //! Tính năng:
-//! - Thanh công cụ trên: bộ đếm `index+1 / total`, Thu nhỏ / Đặt lại 100% / Phóng to (`0.5x..3.0x`),
-//!   Xoay 90° có lưu đĩa (`chat_actions::media_rot_store`), Lưu vào Cloud (`save_url_to_cloud_now`),
-//!   Tải về máy (`open_or_download_file`), Mở ngoài (`open_external`), Đóng (`×`).
+//! - Sân khấu tràn màn hình (ảnh fit toàn cửa sổ trừ rail phải); thanh trên/dưới là overlay.
+//! - Thanh công cụ trên (gọn): bộ đếm `index+1 / total`, Thu nhỏ / Đặt lại 100% / Phóng to
+//!   (`0.5x..3.0x`), Xoay 90°, Đóng (`×`). Các thao tác còn lại (sao chép, lưu Cloud, tải xuống,
+//!   mở ngoài, chuyển tiếp, trả lời) nằm ở menu chuột phải trên ảnh và dock cảm xúc dưới sân khấu.
 //! - Sân khấu chính:
 //!   - Ảnh tải bất đồng bộ qua `media_cache::request_image` với xoay 0/90/180/270° và thu phóng,
 //!     hỗ trợ kéo pan khi đang phóng to, cuộn chuột để zoom, bấm nền đen để đóng.
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
+use gpui::AnimationExt as _;
 use crate::ui::zoom::{logical, px};
 use gpui::{
     AnyElement, App, AsyncApp, Context, Entity, FocusHandle, Focusable, FontWeight, ImageSource,
@@ -25,6 +27,10 @@ use gpui::{
     relative,
 };
 use gpui_component::tooltip::Tooltip;
+
+use crate::ui::common::{
+    day_of, fmt_time, render_async_img, render_avatar, render_inline_preview_text,
+};
 
 use crate::api;
 use crate::app::{
@@ -114,6 +120,8 @@ pub struct LightboxView {
     pan_y: f64,
     pan_drag: Option<(f64, f64, f64, f64)>,
     down_on_media: bool,
+    /// Đã kéo pan quá ngưỡng trong lượt nhấn hiện tại (click sau drag không toggle play/zoom).
+    drag_moved: bool,
     backdrop_down_pos: Option<(f64, f64)>,
     last_slide_key: String,
     was_open: bool,
@@ -123,6 +131,41 @@ pub struct LightboxView {
     video_fullscreen: bool,
     close_reclaim_seq: u64,
     cached_matched_msg_idx: Option<(String, Option<usize>)>,
+    /// Ô nhập trả lời nhanh ngay trong lightbox (dùng chung luồng quote/gửi với khung chat).
+    /// Composer thật dùng chung với khung chat chính (quote bar + ô nhập + nút gửi giống 100%).
+    composer: Option<Entity<crate::ui::composer::ComposerView>>,
+    /// Picker Sticker/Emoji/GIF dùng chung, vẽ trong cửa sổ lightbox phía trên composer trả lời.
+    picker: Option<Entity<crate::ui::picker::PickerView>>,
+    reply_open: bool,
+    /// Chuột đang hover trên chrome (thanh trên/dock/thanh chuyển ảnh) — giữ chrome rõ dù đang zoom.
+    chrome_hover: bool,
+    /// Tin đích đang trích dẫn trong thanh trả lời (mặc định: tin ảnh hiện tại).
+    reply_target: Option<api::Message>,
+    /// Khóa tin đích đã tiêu thụ từ `store.reply_to` (tránh mở lại thanh sau khi gửi/đóng).
+    reply_seen_key: String,
+    /// Chuỗi debounce lưu hình học cửa sổ lightbox (mẫu như cửa sổ chính ở `ui/mod.rs`).
+    geom_seq: u64,
+    pending_geom: Option<(f32, f32, f32, f32, bool)>,
+    /// Các tin đã quote/trả lời ảnh hiện tại (tải từ DB khi chuyển slide).
+    related: Vec<api::Message>,
+    related_for: String,
+    related_loading: bool,
+    /// Rail phản hồi liên quan đang bung (hover vào chip cạnh nút Bình luận).
+    rail_expanded: bool,
+    /// Click vào chip/panel để ghim mở, không tự tắt khi rời chuột.
+    rail_pinned: bool,
+    /// Chuột đang trên chip / trên panel (panel chỉ đóng khi rời cả hai, trễ 140ms).
+    rail_hover_chip: bool,
+    rail_hover_panel: bool,
+    /// Chuỗi chống nháy khi di chuột từ chip sang panel (đóng trễ 140ms).
+    rail_close_seq: u64,
+    /// Chữ ký dữ liệu hội thoại để tự nạp lại phản hồi liên quan realtime.
+    related_sig: String,
+    related_refresh_seq: u64,
+    /// Bitmask vùng mép đang hover khi zoom/kéo: 1=trên, 2=trái, 4=phải, 8=dưới.
+    mouse_edges: u8,
+    /// Chiều cao vùng chrome đáy (để tính vùng hover mép dưới).
+    edge_bottom_h: f32,
     _subs: Vec<Subscription>,
 }
 
@@ -133,21 +176,50 @@ impl Focusable for LightboxView {
 }
 
 impl LightboxView {
-    pub fn new(store: Entity<AppStore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>, separate_window: bool) -> Self {
         let focus_handle = cx.focus_handle();
         let sub = cx.observe(&store, |this, store, cx| {
             let open = store.read(cx).lightbox.is_some();
             if !open {
                 let was = this.was_open;
+                let had_reply = this.reply_open || this.reply_target.is_some();
                 this.was_open = false;
                 this.zoom = 1.0;
                 this.pan_x = 0.0;
                 this.pan_y = 0.0;
                 this.pan_drag = None;
                 this.down_on_media = false;
+                this.drag_moved = false;
                 this.backdrop_down_pos = None;
                 this.last_slide_key.clear();
                 this.cached_matched_msg_idx = None;
+                this.reply_open = false;
+                this.reply_target = None;
+                this.reply_seen_key.clear();
+                if had_reply {
+                    chat_actions::clear_reply_and_draft(this.store.clone(), cx);
+                }
+                // Chỉ dọn picker khi chính view này vừa đóng lightbox VÀ picker thuộc về
+                // lightbox. Entity overlay trong cửa sổ chính (was luôn false) không được
+                // đóng picker của khung chat chính mỗi khi store thay đổi.
+                if was && store.read(cx).picker_in_lightbox {
+                    store.update(cx, |s, cx| {
+                        s.sticker_open = false;
+                        s.sticker_keep_open = false;
+                        s.picker_in_lightbox = false;
+                        cx.notify();
+                    });
+                }
+                this.related.clear();
+                this.related_for.clear();
+                this.related_loading = false;
+                this.rail_expanded = false;
+                this.rail_pinned = false;
+                this.rail_hover_chip = false;
+                this.rail_hover_panel = false;
+                this.rail_close_seq = 0;
+                this.related_sig.clear();
+                this.mouse_edges = 0;
                 this.video_fullscreen = false;
                 this.stop_video();
                 if was {
@@ -155,9 +227,131 @@ impl LightboxView {
                     let _ = media_cache::flush_dropped_images(cx);
                     this.schedule_post_close_reclaim(cx);
                 }
+            } else {
+                // Realtime: mỗi khi hội thoại của ảnh có tin mới / đổi preview thì nạp lại
+                // danh sách phản hồi liên quan (debounce 220ms) để chip đếm số và panel
+                // cập nhật ngay cả khi đang hover/mở.
+                let info = {
+                    let s = store.read(cx);
+                    if let Some(it) = s.lightbox.as_ref().and_then(|lb| lb.current()) {
+                        let tid = it.thread_id.clone();
+                        let mid = it.msg_id.clone();
+                        let cid = it.cli_id.clone();
+                        let mut sig = String::new();
+                        if let Some(th) = s.threads.iter().find(|t| t.id == tid) {
+                            sig.push_str(&format!("t:{}:{}:{};", th.last_ts, th.last, th.unread));
+                        }
+                        if s.active.as_deref() == Some(tid.as_str()) {
+                            if let Some(last) = s.messages.last() {
+                                sig.push_str(&format!(
+                                    "m:{}:{}:{}:{};",
+                                    s.messages.len(),
+                                    last.id,
+                                    last.cli_id,
+                                    last.ts
+                                ));
+                            }
+                        }
+                        Some((tid, mid, cid, sig))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((tid, mid, cid, sig)) = info {
+                    if !tid.is_empty()
+                        && (!mid.is_empty() || !cid.is_empty())
+                        && this.related_sig != sig
+                    {
+                        this.related_sig = sig;
+                        this.related_refresh_seq = this.related_refresh_seq.wrapping_add(1);
+                        let seq = this.related_refresh_seq;
+                        let slide_key_now = this.last_slide_key.clone();
+                        cx.spawn(async move |weak, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(220))
+                                .await;
+                            let still_same = weak
+                                .update(cx, |this, _cx| {
+                                    this.related_refresh_seq == seq
+                                        && this.last_slide_key == slide_key_now
+                                })
+                                .unwrap_or(false);
+                            if !still_same {
+                                return;
+                            }
+                            let rows = spawn_bg(async move {
+                                api::related_replies(&tid, &mid, &cid)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.related_refresh_seq == seq
+                                    && this.last_slide_key == slide_key_now
+                                {
+                                    this.related = rows;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
             }
             cx.notify();
         });
+        // Lưu hình học cửa sổ liên tục (debounce 400ms) như cửa sổ chính: chỉ lần đóng
+        // cuối là chưa đủ vì `window_bounds()` lúc đóng trên Wayland có thể chưa kịp
+        // phản ánh lần resize/move cuối — và tuyệt đối bỏ qua khung < mức tối thiểu
+        // để không ghi đè kích thước tốt bằng khung 1×1 lúc cửa sổ chưa configure xong.
+        // Chỉ entity thuộc cửa sổ lightbox riêng mới được lưu hình học: entity overlay
+        // trong cửa sổ chính (separate_window=false) đăng ký observer sẽ ghi hình học
+        // cửa sổ chính vào setting lightbox mỗi khi cửa sổ chính thay đổi kích thước.
+        let bounds_sub = if separate_window {
+            cx.observe_window_bounds(window, |this, window, cx| {
+            if !this.store.read(cx).lightbox_in_window {
+                return;
+            }
+            let b = window.window_bounds().get_bounds();
+            let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+            if w < 640.0 || h < 420.0 {
+                return;
+            }
+            let geom = (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                w,
+                h,
+                window.is_maximized(),
+            );
+            this.pending_geom = Some(geom);
+            this.geom_seq = this.geom_seq.wrapping_add(1);
+            let seq = this.geom_seq;
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let to_save = weak
+                    .update(cx, |this, _cx| {
+                        if this.geom_seq == seq {
+                            this.pending_geom.take()
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                if let Some((x, y, w, h, mx)) = to_save {
+                    let _ = crate::app::spawn_bg(async move {
+                        crate::api::save_lightbox_window_bounds(x, y, w, h, mx);
+                    })
+                    .await;
+                }
+            })
+            .detach();
+            })
+        } else {
+            cx.observe(&store, |_, _, _| {})
+        };
         Self {
             store,
             focus_handle,
@@ -166,6 +360,7 @@ impl LightboxView {
             pan_y: 0.0,
             pan_drag: None,
             down_on_media: false,
+            drag_moved: false,
             backdrop_down_pos: None,
             last_slide_key: String::new(),
             was_open: false,
@@ -175,7 +370,27 @@ impl LightboxView {
             video_fullscreen: false,
             close_reclaim_seq: 0,
             cached_matched_msg_idx: None,
-            _subs: vec![sub],
+            composer: None,
+            picker: None,
+            reply_open: false,
+            chrome_hover: false,
+            reply_target: None,
+            reply_seen_key: String::new(),
+            geom_seq: 0,
+            pending_geom: None,
+            related: Vec::new(),
+            related_for: String::new(),
+            related_loading: false,
+            rail_expanded: false,
+            rail_pinned: false,
+            rail_hover_chip: false,
+            rail_hover_panel: false,
+            rail_close_seq: 0,
+            related_sig: String::new(),
+            related_refresh_seq: 0,
+            mouse_edges: 0,
+            edge_bottom_h: 0.0,
+            _subs: vec![sub, bounds_sub],
         }
     }
 
@@ -310,7 +525,65 @@ impl LightboxView {
         .detach();
     }
 
+    /// Tạo ComposerView dùng chung với khung chat chính ngay trong lightbox (một lần duy nhất).
+    fn ensure_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.is_some() {
+            return;
+        }
+        let store = self.store.clone();
+        let comp = cx.new(|cx| crate::ui::composer::ComposerView::new(store, window, cx, true));
+        self.composer = Some(comp);
+    }
+
+    fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(comp) = self.composer.clone() {
+            comp.update(cx, |c, cx| c.focus_draft(window, cx));
+        }
+    }
+
+    /// Tạo PickerView dùng chung ngay trong cửa sổ lightbox (một lần duy nhất).
+    fn ensure_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            return;
+        }
+        let store = self.store.clone();
+        let picker = cx.new(|cx| crate::ui::picker::PickerView::new(store, window, cx));
+        self.picker = Some(picker);
+    }
+
+    /// Nạp các tin đã quote/trả lời tin ảnh hiện tại từ DB (một lần cho mỗi slide).
+    fn fetch_related(&mut self, tid: String, msg_id: String, cli_id: String, cx: &mut Context<Self>) {
+        let key = self.last_slide_key.clone();
+        if self.related_for == key || self.related_loading {
+            return;
+        }
+        self.related_for = key.clone();
+        self.related_loading = true;
+        self.related.clear();
+        // Dùng chung sequence với refresh realtime: kết quả cũ hơn không được
+        // ghi đè danh sách mới hơn khi hai lần nạp về lệch thứ tự.
+        self.related_refresh_seq = self.related_refresh_seq.wrapping_add(1);
+        let seq = self.related_refresh_seq;
+        cx.spawn(async move |this, cx| {
+            let rows = spawn_bg(async move { api::related_replies(&tid, &msg_id, &cli_id) })
+                .await
+                .unwrap_or_default();
+            this.update(cx, |this, cx| {
+                if this.related_refresh_seq == seq && this.last_slide_key == key {
+                    this.related = rows;
+                    this.related_loading = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
+        // Chỉ xoá nháp khi chính lightbox đang mở khung trả lời; reply đặt ở khung
+        // chính (chưa mở trong lightbox) không bị đụng vào khi đóng ảnh.
+        let had_reply = self.reply_open || self.reply_target.is_some();
         self.stop_video();
         self.zoom = 1.0;
         self.pan_x = 0.0;
@@ -319,6 +592,19 @@ impl LightboxView {
         self.was_open = false;
         self.last_slide_key.clear();
         self.cached_matched_msg_idx = None;
+        self.reply_open = false;
+        self.reply_target = None;
+        self.reply_seen_key.clear();
+        self.rail_expanded = false;
+        self.rail_pinned = false;
+        self.rail_hover_chip = false;
+        self.rail_hover_panel = false;
+        self.rail_close_seq = 0;
+        self.related_sig.clear();
+        self.mouse_edges = 0;
+        if had_reply {
+            chat_actions::clear_reply_and_draft(self.store.clone(), cx);
+        }
         self.store.update(cx, |s, cx| {
             s.close_popovers();
             s.lightbox = None;
@@ -329,34 +615,121 @@ impl LightboxView {
         self.schedule_post_close_reclaim(cx);
     }
 
+    /// Đóng khung chat trả lời đang hiển thị (xoá reply + nháp), giữ nguyên panel phản hồi.
+    fn close_reply_composer_quick(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.reply_open {
+            return false;
+        }
+        chat_actions::clear_reply_and_draft(self.store.clone(), cx);
+        self.reply_open = false;
+        self.reply_target = None;
+        self.reply_seen_key.clear();
+        true
+    }
+
+    /// Bấm ra ngoài để bỏ nhanh từng lớp overlay (picker → huỷ reply → tắt panel ghim).
+    /// Lightbox vẫn mở — chỉ nút X cửa sổ hoặc Esc mới đóng hẳn.
+    fn dismiss_overlays_quick(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.store.read(cx).sticker_open {
+            self.store.update(cx, |s, cx| {
+                s.sticker_open = false;
+                s.sticker_keep_open = false;
+                s.picker_in_lightbox = false;
+                cx.notify();
+            });
+            return true;
+        }
+        if self.store.read(cx).react_for.is_some() {
+            self.store.update(cx, |s, cx| {
+                s.close_popovers();
+                cx.notify();
+            });
+            return true;
+        }
+        if self.reply_open {
+            chat_actions::clear_reply_and_draft(self.store.clone(), cx);
+            self.reply_open = false;
+            self.reply_target = None;
+            self.reply_seen_key.clear();
+            return true;
+        }
+        if self.rail_expanded || self.rail_pinned {
+            self.rail_pinned = false;
+            self.rail_expanded = false;
+            self.rail_hover_chip = false;
+            self.rail_hover_panel = false;
+            self.rail_close_seq = self.rail_close_seq.wrapping_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Chuyển media: tắt ghim panel phản hồi và đóng khung chat trả lời đang hiển thị.
+    fn reset_overlays_for_slide_change(&mut self, cx: &mut Context<Self>) {
+        let had_reply = self.reply_open || self.reply_target.is_some();
+        self.reply_open = false;
+        self.reply_target = None;
+        self.reply_seen_key.clear();
+        self.rail_pinned = false;
+        self.rail_expanded = false;
+        self.rail_hover_chip = false;
+        self.rail_hover_panel = false;
+        self.rail_close_seq = self.rail_close_seq.wrapping_add(1);
+        if had_reply {
+            chat_actions::clear_reply_and_draft(self.store.clone(), cx);
+        }
+        if self.store.read(cx).sticker_open {
+            self.store.update(cx, |s, cx| {
+                s.sticker_open = false;
+                s.sticker_keep_open = false;
+                s.picker_in_lightbox = false;
+                cx.notify();
+            });
+        }
+    }
+
     fn step(&mut self, delta: i64, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
+        let changed = self.store.update(cx, |s, cx| {
             let Some(lb) = s.lightbox.as_mut() else {
-                return;
+                return false;
             };
             if lb.items.is_empty() {
-                return;
+                return false;
             }
             let next = lb.clamp_index((lb.index as i64 + delta).max(0) as usize);
             if next != lb.index {
                 lb.index = next;
                 s.close_popovers();
                 cx.notify();
+                true
+            } else {
+                false
             }
         });
+        if changed {
+            self.reset_overlays_for_slide_change(cx);
+            cx.notify();
+        }
     }
 
     fn jump_to_index(&mut self, target: usize, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
+        let changed = self.store.update(cx, |s, cx| {
             let Some(lb) = s.lightbox.as_mut() else {
-                return;
+                return false;
             };
             if target < lb.items.len() && target != lb.index {
                 lb.index = target;
                 s.close_popovers();
                 cx.notify();
+                true
+            } else {
+                false
             }
         });
+        if changed {
+            self.reset_overlays_for_slide_change(cx);
+            cx.notify();
+        }
     }
 
     fn zoom_by(&mut self, factor: f64, cx: &mut Context<Self>) {
@@ -615,8 +988,12 @@ impl Render for LightboxView {
             window.focus(&self.focus_handle, cx);
         }
 
-        // Reset zoom/pan khi chuyển sang ảnh/video khác + tự phát video trực tiếp + prefetch lân cận.
-        let slide_key = format!("{}:{}:{}", index, item.video, item.url);
+        // Reset zoom/pan khi chuyển sang ảnh/video khác (kể cả cùng index/url ở hội thoại
+        // mới — đổi chat người/nhóm rồi mở ảnh phải nạp lại reply liên quan mới).
+        let slide_key = format!(
+            "{}:{}:{}:{}:{}:{}",
+            item.thread_id, item.msg_id, item.cli_id, index, item.video, item.url
+        );
         if self.last_slide_key != slide_key {
             self.last_slide_key = slide_key.clone();
             self.cached_matched_msg_idx = None;
@@ -624,6 +1001,19 @@ impl Render for LightboxView {
             self.pan_x = 0.0;
             self.pan_y = 0.0;
             self.pan_drag = None;
+            self.related.clear();
+            self.related_for.clear();
+            self.related_loading = false;
+            // Sang ảnh khác: tắt pin, tắt khung chat trả lời trên ảnh cũ và trả focus
+            // về lightbox để phím tắt điều hướng hoạt động ngay.
+            let had_reply_overlay = self.reply_open || self.reply_target.is_some();
+            self.reset_overlays_for_slide_change(cx);
+            if had_reply_overlay {
+                window.focus(&self.focus_handle, cx);
+            }
+            self.related_sig.clear();
+            self.related_refresh_seq = self.related_refresh_seq.wrapping_add(1);
+            self.mouse_edges = 0;
             if item.video {
                 self.start_video_for_url(item.url.clone(), cx);
             } else {
@@ -631,6 +1021,75 @@ impl Render for LightboxView {
             }
             let _ = media_cache::flush_dropped_images_in_window(window, cx);
             self.prefetch_neighbors(cx);
+            if let Some(th) = self
+                .store
+                .read(cx)
+                .threads
+                .iter()
+                .find(|t| t.id == item.thread_id)
+            {
+                window.set_window_title(&th.name);
+            }
+        }
+
+        // Tiêu thụ trạng thái trả lời dùng chung (`store.reply_to`): dock cảm xúc, rail
+        // liên quan và menu chuột phải đều đặt đích vào đây — có đích mới thì mở thanh
+        // trả lời ngay trong lightbox; đích bị xoá (gửi xong/đóng chip ở khung chính) thì đóng.
+        {
+            let rt = self.store.read(cx).reply_to.clone();
+            match rt {
+                Some(m) => {
+                    let key = format!("{}:{}:{}", m.id, m.cli_id, m.ts);
+                    // Không chiếm reply của khung chat chính khi đổi hội thoại khác:
+                    // chỉ mở thanh trả lời trong lightbox nếu reply_to thuộc hội thoại ảnh
+                    // hoặc không nằm trong hội thoại đang mở ở khung chính.
+                    let open_in_lb = {
+                        let s = self.store.read(cx);
+                        let active_tid = s.active.clone().unwrap_or_default();
+                        let in_active = s.messages.iter().any(|x| {
+                            (!m.id.is_empty() && x.id == m.id)
+                                || (!m.cli_id.is_empty() && x.cli_id == m.cli_id)
+                        });
+                        item.thread_id.is_empty()
+                            || active_tid == item.thread_id
+                            || !in_active
+                    };
+                    if open_in_lb && key != self.reply_seen_key {
+                        self.reply_seen_key = key;
+                        self.reply_target = Some(m);
+                        self.reply_open = true;
+                        // Đích trích dẫn thuộc hội thoại của item — chuyển khung chính sang
+                        // đúng hội thoại trước khi soạn để composer gửi đúng chỗ.
+                        if !item.thread_id.is_empty()
+                            && self.store.read(cx).active.as_deref()
+                                != Some(item.thread_id.as_str())
+                        {
+                            chat_actions::select_thread(
+                                self.store.clone(),
+                                item.thread_id.clone(),
+                                cx,
+                            );
+                        }
+                        self.ensure_composer(window, cx);
+                        self.focus_composer(window, cx);
+                    }
+                }
+                None => {
+                    self.reply_seen_key.clear();
+                    if self.reply_open && self.reply_target.is_some() {
+                        self.reply_open = false;
+                        self.reply_target = None;
+                    }
+                }
+            }
+        }
+        // Yêu cầu xoay 90° từ menu chuột phải (nút trên thanh công cụ đã gỡ).
+        if self.store.read(cx).lightbox_rotate_request {
+            self.store.update(cx, |s, cx| {
+                s.lightbox_rotate_request = false;
+                cx.notify();
+            });
+            self.rotate_current(cx);
         }
 
         let multi = total > 1;
@@ -647,20 +1106,41 @@ impl Render for LightboxView {
         let vw = logical(vp.width).max(1.0);
         let vh = logical(vp.height).max(1.0);
         let vid_fs = is_video && self.video_fullscreen;
-        let top_bar_h = if vid_fs { 0.0_f32 } else { 56.0_f32 };
-        let strip_h = if vid_fs {
+        // Thanh mỏng hơn để chừa tối đa vùng giữa cho ảnh; ảnh fit vừa vùng an toàn
+        // giữa thanh trên và chồng dưới, không bị thanh nào che lúc mới nạp.
+        let top_bar_h = if vid_fs { 0.0_f32 } else { 48.0_f32 };
+        let strip_h = if vid_fs || !multi { 0.0_f32 } else { 76.0_f32 };
+        // Vùng dành cho ảnh cố định (chỉ người gửi + filmstrip) để mở composer trả lời
+        // không làm ảnh co giãn hay đẩy đáy Zalo lên.
+        let bottom_reserved = if vid_fs {
             0.0_f32
-        } else if multi {
-            84.0_f32
         } else {
-            20.0_f32
+            ((if is_video { 0.0 } else { 50.0 }) + strip_h)
+                .min((vh - top_bar_h - 140.0).max(0.0))
         };
-        let stage_w = if vid_fs { vw } else { (vw - 128.0).max(1.0) };
-        let stage_h = if vid_fs {
+        let zoomed = !vid_fs
+            && (self.zoom > 1.01
+                || self.pan_drag.is_some()
+                || self.pan_x.abs() > 0.5
+                || self.pan_y.abs() > 0.5);
+        let stage_w = vw;
+        // Khi zoom/kéo: ảnh dùng trọn chiều cao cửa sổ (kể cả vùng sau thanh trên/dưới
+        // trong suốt) để hình xuyên qua, không bị cắt thành dải đen.
+        let stage_h = if vid_fs || zoomed {
             vh
         } else {
-            (vh - top_bar_h - strip_h - 24.0).max(1.0)
+            (vh - top_bar_h - bottom_reserved).max(120.0)
         };
+        self.edge_bottom_h = if vid_fs { 0.0 } else { bottom_reserved };
+        let edges = if zoomed { self.mouse_edges } else { 0 };
+        // Thanh trên luôn hiển thị để thấy mức zoom; các chrome khác ẩn khi zoom/kéo
+        // và chỉ hiện lại khi rê tới mép trái/phải/dưới tương ứng.
+        let show_top = !vid_fs;
+        let show_left = !zoomed || (edges & 2) != 0;
+        let show_right = !zoomed || (edges & 4) != 0;
+        // Đang zoom mà ghim panel phản hồi thì vẫn giữ overlay để thao tác; bỏ ghim mới ẩn.
+        let show_bottom = !zoomed || (edges & 8) != 0 || self.rail_pinned;
+        let chrome_op = 1.0_f32;
 
         // --- Thanh công cụ trên ---
         let mut tools = div()
@@ -669,7 +1149,7 @@ impl Render for LightboxView {
             .gap(px(6.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        if !is_video {
+        {
             let view_zo = cx.entity().clone();
             tools = tools.child(lb_tool_btn(
                 "lb-zoom-out",
@@ -723,99 +1203,23 @@ impl Render for LightboxView {
                 },
             ));
 
-            let view_rot = cx.entity().clone();
-            tools = tools.child(lb_tool_btn(
-                "lb-rotate",
-                t(lang, "Xoay 90° (R)", "Rotate 90° (R)"),
-                IconKind::RotateCw,
-                None,
-                move |_, cx| {
-                    view_rot.update(cx, |this, cx| this.rotate_current(cx));
-                },
-            ));
-
-            let st_copy = self.store.clone();
-            let url_copy = url.clone();
-            tools = tools.child(lb_tool_btn(
-                "lb-copy-img",
-                t(lang, "Sao chép hình ảnh (Ctrl+C)", "Copy image (Ctrl+C)"),
-                IconKind::Copy,
-                None,
-                move |_, cx| {
-                    chat_actions::copy_image_url_now(st_copy.clone(), url_copy.clone(), rot, cx);
-                },
-            ));
+            if !is_video {
+                let view_rot = cx.entity().clone();
+                tools = tools.child(lb_tool_btn(
+                    "lb-rotate",
+                    t(lang, "Xoay 90° (R)", "Rotate 90° (R)"),
+                    IconKind::RotateCw,
+                    None,
+                    move |_, cx| {
+                        view_rot.update(cx, |this, cx| this.rotate_current(cx));
+                    },
+                ));
+            }
         }
 
-        // Lưu vào Cloud (ưu tiên chuyển tiếp tin gốc giống chuột phải ở chat để giữ preview ảnh/video)
-        let st_cloud = self.store.clone();
-        let url_cloud = url.clone();
-        let tid_cloud = item.thread_id.clone();
-        let mid_cloud = item.msg_id.clone();
-        let cid_cloud = item.cli_id.clone();
-        let kind_hint = if is_video { "video" } else { "image" };
-        tools = tools.child(lb_tool_btn(
-            "lb-save-cloud",
-            t(lang, "Lưu vào My Documents", "Save to My Documents"),
-            IconKind::Cloud,
-            None,
-            move |_, cx| {
-                let name = m::file_name_hint(kind_hint, "", &url_cloud);
-                chat_actions::save_media_item_to_cloud_now(
-                    st_cloud.clone(),
-                    tid_cloud.clone(),
-                    mid_cloud.clone(),
-                    cid_cloud.clone(),
-                    url_cloud.clone(),
-                    name,
-                    cx,
-                );
-            },
-        ));
-
-        // Tải về máy
-        let st_dl = self.store.clone();
-        let url_dl = url.clone();
-        tools = tools.child(lb_tool_btn(
-            "lb-download",
-            t(lang, "Tải về máy", "Download"),
-            IconKind::Download,
-            None,
-            move |_, cx| {
-                let name = m::file_name_hint(kind_hint, "", &url_dl);
-                if is_video {
-                    chat_actions::open_or_download_file(st_dl.clone(), url_dl.clone(), name, String::new(), false, cx);
-                } else {
-                    chat_actions::download_file_save_as(st_dl.clone(), url_dl.clone(), name, cx);
-                }
-            },
-        ));
-
-        // Mở ngoài (chỉ hiển thị cho URL http/https; ảnh data:image/... offline không có link ngoài)
-        if !url.trim_start().starts_with("data:") {
-            let url_ext = url.clone();
-            tools = tools.child(lb_tool_btn(
-                "lb-open-ext",
-                t(lang, "Mở bằng ứng dụng ngoài", "Open externally"),
-                IconKind::ExternalLink,
-                None,
-                move |_, _| {
-                    crate::app::open_external(&url_ext);
-                },
-            ));
-        }
-
-        // Đóng
-        let view_close = cx.entity().clone();
-        tools = tools.child(lb_tool_btn(
-            "lb-close",
-            t(lang, "Đóng (Esc)", "Close (Esc)"),
-            IconKind::Close,
-            None,
-            move |_, cx| {
-                view_close.update(cx, |this, cx| this.close(cx));
-            },
-        ));
+        // Các thao tác còn lại (sao chép/lưu cloud/tải xuống/mở ngoài/trả lời) nằm ở
+        // menu chuột phải trên ảnh và dock cảm xúc. Không có nút X trong cửa sổ vì
+        // titlebar hệ điều hành đã có nút đóng; Esc và click nền vẫn đóng được.
 
         let counter_text = if multi {
             format!("{} / {}", index + 1, total)
@@ -825,17 +1229,36 @@ impl Render for LightboxView {
 
         let top_bar = div()
             .id("lb-top-bar")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
             .w_full()
             .h(px(top_bar_h))
             .px(px(18.0))
             .flex()
             .items_center()
             .justify_between()
-            .bg(hexa(0x000000, 0.36))
+            .bg(hexa(0x000000, 0.24))
             .border_b_1()
             .border_color(hexa(0xffffff, 0.08))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.dismiss_overlays_quick(cx) {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_click(|_, _, cx| cx.stop_propagation())
+            .opacity(chrome_op)
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                if this.chrome_hover != *hovered {
+                    this.chrome_hover = *hovered;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -872,24 +1295,28 @@ impl Render for LightboxView {
                 None
             };
             let avail_w = (vw - if vid_fs { 16.0 } else { 88.0 }).max(1.0);
-            let avail_h = if vid_fs {
-                (vh - 68.0).max(1.0)
+            // Trừ thanh điều khiển + khe nhỏ để thanh nằm sát filmstrip, nhường phần lớn
+            // chiều cao cho khung video; video cũng hỗ trợ zoom/pan như ảnh.
+            let ctrl_h_est = 46.0_f32;
+            let gap_est = 8.0_f32;
+            let fit_base_h = if vid_fs {
+                (vh - ctrl_h_est - gap_est - 18.0).max(1.0)
             } else {
-                (vh - top_bar_h - strip_h - 76.0).max(1.0)
+                (vh - top_bar_h - strip_h - ctrl_h_est - gap_est - 14.0).max(1.0)
             };
-            // Tính khung hình vừa khít tỷ lệ thật của video để phóng to tối đa theo màn xem
-            // (cả video ngang 16:9 lẫn video dọc 9:16), không bó hẹp 1080×680 như trước.
-            let (vid_w, vid_h) = if snap.width > 0 && snap.height > 0 {
+            let (vid_base_w, vid_base_h) = if snap.width > 0 && snap.height > 0 {
                 let fw = snap.width as f32;
                 let fh = snap.height as f32;
-                let scale = (avail_w / fw).min(avail_h / fh);
+                let scale = (avail_w / fw).min(fit_base_h / fh);
                 (
                     (fw * scale).round().max(220.0).min(avail_w),
-                    (fh * scale).round().max(220.0).min(avail_h),
+                    (fh * scale).round().max(220.0).min(fit_base_h).max(160.0),
                 )
             } else {
-                (avail_w, avail_h)
+                (avail_w, fit_base_h)
             };
+            let vid_w = (vid_base_w * zoom_val as f32).max(1.0);
+            let vid_h = (vid_base_h * zoom_val as f32).max(1.0);
             let progress = if snap.duration > 0.0 {
                 (snap.position / snap.duration).clamp(0.0, 1.0) as f32
             } else {
@@ -909,12 +1336,15 @@ impl Render for LightboxView {
             let total_dur = snap.duration;
 
             let display_frame = snap.frame.or(poster_img);
-            let vid_radius = if vid_fs { 0.0 } else { 12.0 };
+            let vid_radius = if vid_fs || zoom_val > 1.01 { 0.0 } else { 12.0 };
             let mut canvas = div()
                 .id("lb-video-canvas")
                 .relative()
+                .left(px(pan_x as f32))
+                .top(px(pan_y as f32))
                 .w(px(vid_w))
                 .h(px(vid_h))
+                .flex_shrink_0()
                 .rounded(px(vid_radius))
                 .overflow_hidden()
                 .bg(hex(0x06090f))
@@ -924,10 +1354,19 @@ impl Render for LightboxView {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.down_on_media = true;
+                    }),
+                )
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     view_toggle.update(cx, |this, cx| {
+                        if this.drag_moved {
+                            this.drag_moved = false;
+                            return;
+                        }
                         this.video_player.toggle_play();
                         cx.notify();
                     });
@@ -1365,15 +1804,38 @@ impl Render for LightboxView {
 
             div()
                 .id("lb-video-stage")
+                .w_full()
+                .h(px(stage_h))
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
-                .gap(px(10.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
-                .child(canvas)
-                .child(ctrl_bar)
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(canvas),
+                )
+                .when(!zoomed || show_bottom, |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .pt(px(4.0))
+                            .pb(px(if zoomed && !vid_fs {
+                                strip_h + 8.0
+                            } else {
+                                8.0
+                            }))
+                            .child(ctrl_bar),
+                    )
+                })
                 .into_any_element()
         } else {
             // Tải bản gốc 100% độ phân giải (`width = 0` → bucket `#orig`, KHÔNG downscale).
@@ -1410,7 +1872,12 @@ impl Render for LightboxView {
                 // Giới hạn hệ số phóng mặc định tối đa 2.0x khi đã nạp xong bản gốc để ảnh nhỏ
                 // (như avatar 120–240px) không bị kéo giãn vỡ hạt; khi đang tải bản gốc tạm thời
                 // vẫn cho preview fill đều khung để tránh giật kích thước khi ảnh HD về.
-                let raw_fit = (stage_w / nat_w).min(stage_h / nat_h);
+                let fit_h = if vid_fs {
+                    vh
+                } else {
+                    (vh - top_bar_h - bottom_reserved).max(120.0)
+                };
+                let raw_fit = (stage_w / nat_w).min(fit_h / nat_h);
                 let fit_scale = if loading_hd { raw_fit } else { raw_fit.min(2.0) };
                 let fit_w = (nat_w * fit_scale * zoom_val as f32).max(1.0);
                 let fit_h = (nat_h * fit_scale * zoom_val as f32).max(1.0);
@@ -1440,7 +1907,13 @@ impl Render for LightboxView {
                                     this.down_on_media = true;
                                 }),
                             )
-                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if !this.drag_moved {
+                                    this.dismiss_overlays_quick(cx);
+                                }
+                                this.drag_moved = false;
+                            }))
                             .child(
                                 img(ImageSource::Render(arc_img))
                                     .w(px(fit_w))
@@ -1548,9 +2021,6 @@ impl Render for LightboxView {
                 });
             })
             .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _window, cx| {
-                if is_video {
-                    return;
-                }
                 cx.stop_propagation();
                 let dy = match ev.delta {
                     ScrollDelta::Lines(p) => p.y as f64,
@@ -1570,6 +2040,7 @@ impl Render for LightboxView {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
+                    this.drag_moved = false;
                     let on_media = std::mem::take(&mut this.down_on_media);
                     let mx = logical(ev.position.x) as f64;
                     let my = logical(ev.position.y) as f64;
@@ -1578,9 +2049,6 @@ impl Render for LightboxView {
                     } else {
                         None
                     };
-                    if is_video {
-                        return;
-                    }
                     if ev.click_count >= 2 {
                         this.backdrop_down_pos = None;
                         if this.zoom > 1.05 {
@@ -1608,6 +2076,9 @@ impl Render for LightboxView {
                 }
                 let mx = logical(ev.position.x) as f64;
                 let my = logical(ev.position.y) as f64;
+                if (mx - sx).abs() + (my - sy).abs() > 6.0 {
+                    this.drag_moved = true;
+                }
                 this.pan_x = m::clamp_pan(tx0 + (mx - sx));
                 this.pan_y = m::clamp_pan(ty0 + (my - sy));
                 cx.notify();
@@ -1632,23 +2103,30 @@ impl Render for LightboxView {
             )
             .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
-                let down_pos = this.backdrop_down_pos.take();
-                let is_clean_backdrop_click = down_pos.is_some_and(|(x0, y0)| {
-                    let x1 = logical(ev.position().x) as f64;
-                    let y1 = logical(ev.position().y) as f64;
-                    (x1 - x0).abs() <= 6.0 && (y1 - y0).abs() <= 6.0
-                });
-                if !is_clean_backdrop_click {
-                    return;
-                }
+                let down = this.backdrop_down_pos.take();
+                let moved = this.drag_moved;
+                this.drag_moved = false;
+                // Click nền không đóng lightbox (tránh nhầm thao tác); chỉ đóng bằng
+                // nút X cửa sổ hoặc Esc. Video fullscreen thì click để thoát fullscreen.
+                // Còn lại: bấm ra ngoài (click sạch, không kéo pan) bỏ nhanh overlay
+                // như nút Bỏ — picker → huỷ reply → tắt panel ghim.
                 if this.video_fullscreen {
                     this.video_fullscreen = false;
                     if window.is_fullscreen() {
                         window.toggle_fullscreen();
                     }
                     cx.notify();
-                } else if this.zoom <= 1.01 {
-                    this.close(cx);
+                    return;
+                }
+                let clean = !moved
+                    && (down.is_none()
+                        || down.is_some_and(|(x0, y0)| {
+                            let x1 = logical(ev.position().x) as f64;
+                            let y1 = logical(ev.position().y) as f64;
+                            (x1 - x0).abs() <= 6.0 && (y1 - y0).abs() <= 6.0
+                        }));
+                if clean && this.dismiss_overlays_quick(cx) {
+                    cx.notify();
                 }
             }))
             .child(stage_inner);
@@ -1662,65 +2140,89 @@ impl Render for LightboxView {
             .flex()
             .items_center()
             .justify_center()
+            .when(!vid_fs && !zoomed, |el| {
+                el.pt(px(top_bar_h)).pb(px(bottom_reserved))
+            })
             .child(stage);
 
         if multi && !vid_fs {
             let can_prev = index > 0;
             let can_next = index + 1 < total;
+            // Thanh chuyển ảnh dọc tràn chiều cao ở hai mép màn hình: gradient mờ
+            // từ mép vào trong (nhiều lớp alpha chồng), hover/click rõ nét, mỏng vừa click.
+            let mkbar = |id: &'static str,
+                         left: bool,
+                         can: bool,
+                         delta: i64,
+                         view: Entity<LightboxView>|
+             -> AnyElement {
+                let view_hov = view.clone();
+                let mut bar = div()
+                    .id(id)
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(52.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .bg(hexa(0x000000, if can { 0.14 } else { 0.05 }))
+                    .hover(|s| s.bg(hexa(0x000000, 0.32)))
+                    .opacity(chrome_op * if can { 1.0 } else { 0.4 })
+                    .on_hover(move |hovered, _, cx| {
+                        view_hov.update(cx, |this, cx| {
+                            if this.chrome_hover != *hovered {
+                                this.chrome_hover = *hovered;
+                                cx.notify();
+                            }
+                        });
+                    });
+                if left {
+                    bar = bar.left_0();
+                } else {
+                    bar = bar.right_0();
+                }
+                for (w, a) in [(52.0_f32, 0.10_f32), (38.0, 0.09), (26.0, 0.07), (14.0, 0.06)] {
+                    let mut strip = div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(w))
+                        .bg(hexa(0x000000, a));
+                    if left {
+                        strip = strip.left_0();
+                    } else {
+                        strip = strip.right_0();
+                    }
+                    bar = bar.child(strip);
+                }
+                if can {
+                    bar = bar
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view.update(cx, |this, cx| this.step(delta, cx));
+                        });
+                }
+                bar.child(icon(
+                    if left { IconKind::ChevronLeft } else { IconKind::ChevronRight },
+                    24.0,
+                    hex(0xffffff),
+                ))
+                .into_any_element()
+            };
             let view_prev = cx.entity().clone();
             let view_next = cx.entity().clone();
-
-            stage_wrap = stage_wrap
-                .child(
-                    div()
-                        .id("lb-prev")
-                        .absolute()
-                        .left(px(16.0))
-                        .size(px(42.0))
-                        .rounded_full()
-                        .bg(hexa(0x000000, if can_prev { 0.56 } else { 0.22 }))
-                        .border_1()
-                        .border_color(hexa(0xffffff, if can_prev { 0.20 } else { 0.08 }))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(can_prev, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.bg(hexa(0xffffff, 0.22)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    view_prev.update(cx, |this, cx| this.step(-1, cx));
-                                })
-                        })
-                        .opacity(if can_prev { 1.0 } else { 0.35 })
-                        .child(icon(IconKind::ChevronLeft, 22.0, hex(0xffffff))),
-                )
-                .child(
-                    div()
-                        .id("lb-next")
-                        .absolute()
-                        .right(px(16.0))
-                        .size(px(42.0))
-                        .rounded_full()
-                        .bg(hexa(0x000000, if can_next { 0.56 } else { 0.22 }))
-                        .border_1()
-                        .border_color(hexa(0xffffff, if can_next { 0.20 } else { 0.08 }))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(can_next, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.bg(hexa(0xffffff, 0.22)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    view_next.update(cx, |this, cx| this.step(1, cx));
-                                })
-                        })
-                        .opacity(if can_next { 1.0 } else { 0.35 })
-                        .child(icon(IconKind::ChevronRight, 22.0, hex(0xffffff))),
-                );
+            if show_left {
+                stage_wrap = stage_wrap
+                    .child(mkbar("lb-prev", true, can_prev, -1, view_prev));
+            }
+            if show_right {
+                stage_wrap = stage_wrap
+                    .child(mkbar("lb-next", false, can_next, 1, view_next));
+            }
         }
 
         // --- Thanh cảm xúc dùng chung (pill tổng số + nút thả nhanh + mở popup chung đồng bộ realtime) ---
@@ -1778,135 +2280,848 @@ impl Render for LightboxView {
             resolved_idx.and_then(|i| s.messages.get(i).map(|msg| (i, msg.clone())))
         };
 
+        // Nạp các tin đã quote/trả lời ảnh này từ DB (một lần cho mỗi slide) — kể cả khi
+        // tin ảnh gốc chưa nằm trong cửa sổ đã nạp của khung chat (lấy id từ item).
+        if !item.thread_id.is_empty() && (!item.msg_id.is_empty() || !item.cli_id.is_empty()) {
+            let (mid, cid) = match matched_msg.as_ref() {
+                Some((_, m)) => (m.id.clone(), m.cli_id.clone()),
+                None => (item.msg_id.clone(), item.cli_id.clone()),
+            };
+            self.fetch_related(item.thread_id.clone(), mid, cid, cx);
+        }
+        // Dữ liệu hàng người gửi + chú thích: (avatar, tên, giờ, caption thật).
+        let sender_meta: Option<(String, String, String, String)> =
+            matched_msg.as_ref().map(|(_, msg)| {
+                let s = self.store.read(cx);
+                let (avatar, name) = if msg.mine {
+                    (s.me.avatar.clone(), s.me.name.clone())
+                } else {
+                    let av = s
+                        .threads
+                        .iter()
+                        .find(|t| t.id == item.thread_id)
+                        .map(|t| t.avatar.clone())
+                        .filter(|a| !a.is_empty())
+                        .or_else(|| {
+                            s.friends
+                                .iter()
+                                .find(|f| f.uid == msg.sender_uid)
+                                .map(|f| f.avatar.clone())
+                        })
+                        .unwrap_or_default();
+                    let nm = if !msg.sender.trim().is_empty() {
+                        msg.sender.clone()
+                    } else {
+                        msg.sender_uid.clone()
+                    };
+                    (av, nm)
+                };
+                let caption = {
+                    let c = api::photo_caption_of(msg);
+                    if !c.trim().is_empty()
+                        && !matches!(c.trim(), "[Ảnh]" | "[Hình ảnh]" | "[Tin nhắn]")
+                    {
+                        c
+                    } else if matches!(msg.text.trim(), "[Ảnh]" | "[Hình ảnh]" | "[Tin nhắn]" | "") {
+                        String::new()
+                    } else {
+                        msg.text.clone()
+                    }
+                };
+                (avatar, name, fmt_time(msg.ts), caption)
+            });
+
+        // Chiều cao chồng dưới (người gửi + composer trả lời + filmstrip) để dock cảm xúc nổi lên trên.
+        let bottom_stack_h = if vid_fs {
+            0.0
+        } else {
+            (if sender_meta.is_some() && !is_video { 50.0 } else { 0.0 }) + strip_h
+        };
+
         if !vid_fs {
-            if let Some((msg_idx, msg)) = matched_msg {
+            if let Some((msg_idx, msg)) = matched_msg.clone() {
                 let lb_pal = palette("dark");
-                let can_react = crate::reaction::can_send_reaction(&msg);
                 let pills_opt =
-                    rx_ui::render_reaction_pills(&self.store, msg_idx, &msg, true, lb_pal, cx);
+                    rx_ui::render_reaction_pills(&self.store, msg_idx, &msg, true, lb_pal, true, cx);
                 let bursts_opt = rx_ui::render_heart_bursts(&self.store, &msg, lb_pal, cx);
 
-                if pills_opt.is_some() || can_react {
-                    let st_pick = self.store.clone();
+                {
+                    // Dock cảm xúc + Bình luận + chip Phản hồi liên quan: capsule gọn, icon to hơn.
                     let mut rx_dock = div()
                         .id("lb-react-dock")
                         .relative()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .gap(px(5.0))
+                        .px(px(6.0))
+                        .py(px(4.0))
                         .rounded_full()
-                        .bg(hexa(0x0b1220, 0.78))
+                        .bg(hexa(0x0b1220, 0.68))
                         .border_1()
                         .border_color(hexa(0xffffff, 0.16))
                         .shadow_lg()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if this.dismiss_overlays_quick(cx) {
+                                    cx.notify();
+                                }
+                            }),
+                        )
                         .on_click(|_, _, cx| cx.stop_propagation());
 
                     if let Some((pills_el, _)) = pills_opt {
                         rx_dock = rx_dock.child(pills_el);
                     }
-                    if can_react {
-                        rx_dock = rx_dock.child(
-                            div()
-                                .id(SharedString::from(format!("lb-react-more-{msg_idx}")))
-                                .size(px(26.0))
-                                .rounded_full()
-                                .bg(hexa(0xffffff, 0.10))
-                                .border_1()
-                                .border_color(hexa(0xffffff, 0.16))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(hexa(0xffffff, 0.22)))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(t(lang, "Chọn cảm xúc", "Choose reaction"))
-                                        .build(window, cx)
+
+                    // Nút Bình luận: mở quote + composer; đang mở thì đổi thành nút Bỏ.
+                    {
+                        let st_reply_dock = self.store.clone();
+                        let reply_msg = msg.clone();
+                        let reply_key = format!("{}:{}:{}", msg.id, msg.cli_id, msg.ts);
+                        let is_open = self.reply_open;
+                        let label = if is_open {
+                            t(lang, "Bỏ", "Cancel")
+                        } else {
+                            t(lang, "Bình luận", "Comment")
+                        };
+                        let btn = div()
+                            .id("lb-reply-toggle-btn")
+                            .h(px(32.0))
+                            .px(px(10.0))
+                            .rounded_full()
+                            .bg(if is_open {
+                                hexa(0xf05d67, 0.24)
+                            } else {
+                                hexa(0xffffff, 0.10)
+                            })
+                            .border_1()
+                            .border_color(if is_open {
+                                hexa(0xf05d67, 0.55)
+                            } else {
+                                hexa(0xffffff, 0.16)
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hexa(0xffffff, 0.22)))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(if is_open {
+                                    t(lang, "Bỏ bình luận", "Cancel comment")
+                                } else {
+                                    t(lang, "Bình luận", "Comment")
                                 })
-                                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                                    cx.stop_propagation();
-                                    let x = logical(ev.position.x) as f64;
-                                    let y = logical(ev.position.y) as f64;
-                                    st_pick.update(cx, |s, cx| {
-                                        let same = s.react_for == Some(msg_idx);
-                                        s.close_popovers();
-                                        if !same {
-                                            s.react_at = (x, y);
-                                            s.react_for = Some(msg_idx);
-                                            s.react_more_open = false;
+                                .build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                if is_open {
+                                    chat_actions::clear_reply_and_draft(st_reply_dock.clone(), cx);
+                                } else {
+                                    let m = reply_msg.clone();
+                                    let key = reply_key.clone();
+                                    st_reply_dock.update(cx, |s, cx| {
+                                        let cur_key = s.reply_to.as_ref().map(|x| {
+                                            format!("{}:{}:{}", x.id, x.cli_id, x.ts)
+                                        });
+                                        if cur_key.as_deref() == Some(key.as_str()) {
+                                            s.reply_to = None;
+                                        } else {
+                                            s.reply_to = Some(m);
                                         }
                                         cx.notify();
                                     });
-                                })
-                                .child(icon(IconKind::Smile, 14.5, hex(0xe2e8f0))),
-                        );
+                                }
+                            })
+                            .child(icon(
+                                if is_open { IconKind::Close } else { IconKind::Reply },
+                                17.0,
+                                hex(0xeef3fb),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hex(0xeef3fb))
+                                    .child(label),
+                            )
+                            .with_animation(
+                                ("lb-reply-toggle", is_open as u64),
+                                gpui::Animation::new(Duration::from_millis(170))
+                                    .with_easing(gpui::ease_out_quint()),
+                                |el, d| el.opacity(0.55 + 0.45 * d),
+                            );
+                        rx_dock = rx_dock.child(btn);
+                    }
+
+                    // Chip Phản hồi liên quan ngay cạnh nút Bình luận: avatar nhỏ + tin cuối + "+N".
+                    if !self.related.is_empty() {
+                        let n = self.related.len();
+                        let last = self.related.last().cloned();
+                        let mut chip_inner = div()
+                            .w(px(250.0))
+                            .h(px(32.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden();
+                        let mut seen_uids: Vec<String> = Vec::new();
+                        let mut avas: Vec<(String, String)> = Vec::new();
+                        for m in self.related.iter().rev() {
+                            let who = if m.mine {
+                                self.store.read(cx).my_uid.clone()
+                            } else if !m.sender_uid.is_empty() {
+                                m.sender_uid.clone()
+                            } else {
+                                m.sender.clone()
+                            };
+                            if who.is_empty() || seen_uids.iter().any(|x| x == &who) {
+                                continue;
+                            }
+                            seen_uids.push(who);
+                            let (av, nm) = if m.mine {
+                                let s = self.store.read(cx);
+                                (s.me.avatar.clone(), s.me.name.clone())
+                            } else {
+                                let s = self.store.read(cx);
+                                let av = s
+                                    .friends
+                                    .iter()
+                                    .find(|f| f.uid == m.sender_uid)
+                                    .map(|f| f.avatar.clone())
+                                    .filter(|a| !a.is_empty())
+                                    .or_else(|| {
+                                        s.threads
+                                            .iter()
+                                            .find(|t| t.id == item.thread_id)
+                                            .map(|t| t.avatar.clone())
+                                            .filter(|a| !a.is_empty())
+                                    })
+                                    .unwrap_or_default();
+                                let nm = if !m.sender.trim().is_empty() {
+                                    m.sender.clone()
+                                } else {
+                                    m.sender_uid.clone()
+                                };
+                                (av, nm)
+                            };
+                            avas.push((av, nm));
+                            if avas.len() >= 2 {
+                                break;
+                            }
+                        }
+                        if avas.len() == 1 {
+                            chip_inner = chip_inner.child(render_avatar(
+                                &self.store,
+                                &avas[0].0,
+                                &avas[0].1,
+                                20.0,
+                                false,
+                                lb_pal,
+                                cx,
+                            ));
+                        } else if avas.len() >= 2 {
+                            chip_inner = chip_inner.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div().mr(px(-7.0)).child(render_avatar(
+                                            &self.store,
+                                            &avas[1].0,
+                                            &avas[1].1,
+                                            20.0,
+                                            false,
+                                            lb_pal,
+                                            cx,
+                                        )),
+                                    )
+                                    .child(render_avatar(
+                                        &self.store,
+                                        &avas[0].0,
+                                        &avas[0].1,
+                                        20.0,
+                                        false,
+                                        lb_pal,
+                                        cx,
+                                    )),
+                            );
+                        }
+                        let last_txt = last.as_ref().map(api::preview_text).unwrap_or_default();
+                        let last_disp = if last_txt.trim().is_empty() {
+                            t(lang, "[Ảnh]", "[Photo]").to_string()
+                        } else {
+                            last_txt
+                        };
+                        chip_inner = chip_inner.child(render_inline_preview_text(
+                            &self.store,
+                            &last_disp,
+                            12.0,
+                            hex(0xdbe4f5),
+                            FontWeight::NORMAL,
+                            cx,
+                        ));
+                        if n > 1 {
+                            chip_inner = chip_inner.child(
+                                div()
+                                    .px(px(5.0))
+                                    .rounded_full()
+                                    .bg(hexa(0xffffff, 0.14))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hex(0xeef3fb))
+                                    .child(format!("+{}", n)),
+                            );
+                        }
+                        let chip = div()
+                            .id("lb-related-chip")
+                            .h(px(32.0))
+                            .rounded_full()
+                            .bg(if self.rail_expanded {
+                                hexa(0x3f9bff, 0.20)
+                            } else {
+                                hexa(0xffffff, 0.10)
+                            })
+                            .border_1()
+                            .border_color(hexa(0xffffff, 0.16))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(t(lang, "Phản hồi liên quan", "Related replies"))
+                                    .build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                // Click chip để ghim mở panel, không tự tắt khi rời chuột;
+                                // đồng thời bỏ khung chat trả lời đang hiển thị.
+                                this.rail_pinned = !this.rail_pinned;
+                                this.rail_expanded = this.rail_pinned
+                                    || this.rail_hover_chip
+                                    || this.rail_hover_panel;
+                                this.close_reply_composer_quick(cx);
+                                cx.notify();
+                            }))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                this.rail_close_seq = this.rail_close_seq.wrapping_add(1);
+                                this.rail_hover_chip = *hovered;
+                                if *hovered {
+                                    if !this.rail_expanded {
+                                        this.rail_expanded = true;
+                                    }
+                                    cx.notify();
+                                } else if !this.rail_hover_panel && !this.rail_pinned {
+                                    let seq = this.rail_close_seq;
+                                    cx.spawn(async move |weak, cx| {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(140))
+                                            .await;
+                                        let _ = weak.update(cx, |this, cx| {
+                                            if this.rail_close_seq == seq
+                                                && !this.rail_hover_chip
+                                                && !this.rail_hover_panel
+                                                && !this.rail_pinned
+                                                && this.rail_expanded
+                                            {
+                                                this.rail_expanded = false;
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                                }
+                            }))
+                            .child(chip_inner)
+                            .with_animation(
+                                ("lb-related-chip-in", n as u64),
+                                gpui::Animation::new(Duration::from_millis(240))
+                                    .with_easing(gpui::ease_out_quint()),
+                                |el, d| el.w(px(250.0 * d)).opacity(0.25 + 0.75 * d),
+                            );
+                        rx_dock = rx_dock.child(chip);
                     }
                     if let Some(bursts) = bursts_opt {
                         rx_dock = rx_dock.child(bursts);
                     }
 
-                    stage_wrap = stage_wrap.child(
-                        div()
-                            .absolute()
-                            .right(px(20.0))
-                            .bottom(px(14.0))
-                            .child(rx_dock),
-                    );
+                    if show_bottom {
+                        stage_wrap = stage_wrap.child(
+                            div()
+                                .id("lb-react-wrap")
+                                .absolute()
+                                .right(px(20.0))
+                                .bottom(px(bottom_stack_h + 14.0))
+                                .child(rx_dock),
+                        );
+                    }
                 }
             }
         }
 
-        // --- Dải Filmstrip thumbnail bên dưới ---
-        let mut root = div()
-            .id("lb-root")
-            .occlude()
-            .track_focus(&self.focus_handle)
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .bg(hexa(0x03060c, 0.94))
-            .flex()
-            .flex_col()
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
-                    if this.pan_drag.is_some() {
-                        this.pan_drag = None;
-                        cx.notify();
+        // Hàng người gửi + chú thích dưới sân khấu (ẩn khi zoom trừ lúc hover mép dưới;
+        // video không có hàng này để thanh điều khiển nằm sát filmstrip, video to hơn).
+        let sender_row: Option<AnyElement> = if !show_bottom || is_video {
+            None
+        } else {
+            let view_sender_dismiss = cx.entity().clone();
+            sender_meta.as_ref().map(|(avatar, name, timelabel, caption)| {
+            let mut meta = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hex(0xeef3fb))
+                                .child(name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(hexa(0xffffff, 0.55))
+                                .child(timelabel.clone()),
+                        ),
+                );
+            if !caption.trim().is_empty() {
+                meta = meta.child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .text_color(hex(0xdbe4f5))
+                        .truncate()
+                        .child(caption.clone()),
+                );
+            }
+            div()
+                .id("lb-sender-row")
+                .w_full()
+                .px(px(18.0))
+                .py(px(5.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .bg(hexa(0x000000, 0.36))
+                .border_t_1()
+                .border_color(hexa(0xffffff, 0.08))
+                .on_mouse_down(MouseButton::Left, {
+                    let v = view_sender_dismiss.clone();
+                    move |_, _, cx| {
+                        cx.stop_propagation();
+                        v.update(cx, |this, cx| {
+                            if this.dismiss_overlays_quick(cx) {
+                                cx.notify();
+                            }
+                        });
                     }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
-                    if this.pan_drag.is_some() {
-                        this.pan_drag = None;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                if this.video_fullscreen {
-                    this.video_fullscreen = false;
-                    if window.is_fullscreen() {
-                        window.toggle_fullscreen();
-                    }
-                    cx.notify();
-                } else {
-                    this.close(cx);
-                }
-            }))
-            .when(!vid_fs, |el| el.child(top_bar))
-            .child(stage_wrap);
+                })
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .opacity(chrome_op)
+                .child(render_avatar(&self.store, avatar, name, 34.0, false, pal, cx))
+                .child(meta)
+                .into_any_element()
+            })
+        };
 
-        if multi && !vid_fs {
+        // Panel "Phản hồi liên quan": bung lên từ chip cạnh nút Bình luận, nằm bên phải
+        // với bề rộng tối đa 360px (không trải hết hình), overlay trong suốt không làm
+        // co ảnh; ẩn khi zoom trừ lúc hover mép dưới.
+        let rail_active = !vid_fs
+            && show_bottom
+            && self.rail_expanded
+            && (!self.related.is_empty() || self.related_loading);
+        let rail: Option<AnyElement> = if !rail_active {
+            None
+        } else {
+            let rail_w = 360.0_f32;
+            // Bám sát ngay trên dock/chip (6px), không chừa khoảng trống để panel
+            // không bị tách rời lên cao; cao tối đa vừa vùng phía trên.
+            let rail_bottom = bottom_stack_h + 62.0;
+            let rail_h_full = (vh - top_bar_h - rail_bottom - 12.0)
+                .clamp(160.0, 620.0);
+            let hdr = div()
+                .id("lb-related-hdr")
+                .w_full()
+                .h(px(38.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.rail_pinned = false;
+                    this.rail_expanded = false;
+                    this.close_reply_composer_quick(cx);
+                    cx.notify();
+                }))
+                .child(icon(IconKind::Reply, 14.0, hex(0xeef3fb)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hex(0xeef3fb))
+                        .truncate()
+                        .child(format!(
+                            "{} ({})",
+                            t(lang, "Phản hồi liên quan", "Related replies"),
+                            self.related.len()
+                        )),
+                )
+                .child(icon(IconKind::Close, 13.0, hex(0x94a3b8)));
+            let mut panel = div()
+                .id("lb-related-rail")
+                .absolute()
+                .right(px(20.0))
+                .bottom(px(rail_bottom))
+                .w(px(rail_w))
+                .h(px(rail_h_full))
+                .rounded(px(14.0))
+                .bg(hexa(0x05070c, 0.58))
+                .border_1()
+                .border_color(hexa(0xffffff, 0.14))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        let mut changed = false;
+                        if !this.rail_pinned {
+                            this.rail_pinned = true;
+                            this.rail_expanded = true;
+                            changed = true;
+                        }
+                        // Click vào vùng phản hồi liên quan cũng bỏ khung chat trả lời.
+                        if this.close_reply_composer_quick(cx) {
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.rail_close_seq = this.rail_close_seq.wrapping_add(1);
+                    this.rail_hover_panel = *hovered;
+                    if *hovered {
+                        if !this.rail_expanded {
+                            this.rail_expanded = true;
+                        }
+                        cx.notify();
+                    } else if !this.rail_hover_chip && !this.rail_pinned {
+                        let seq = this.rail_close_seq;
+                        cx.spawn(async move |weak, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(140))
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.rail_close_seq == seq
+                                    && !this.rail_hover_chip
+                                    && !this.rail_hover_panel
+                                    && !this.rail_pinned
+                                    && this.rail_expanded
+                                {
+                                    this.rail_expanded = false;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }))
+                .child(hdr);
+            {
+                let mut inner = div()
+                    .id("lb-related-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.close_reply_composer_quick(cx) {
+                                cx.notify();
+                            }
+                        }),
+                    );
+                crate::ui::bubbles::set_bubble_pane_width_override(Some(360.0));
+                crate::ui::bubbles::set_bubble_quote_image_target(&item.msg_id, &item.cli_id);
+                let is_group = {
+                    let s = self.store.read(cx);
+                    s.threads
+                        .iter()
+                        .find(|t| t.id == item.thread_id)
+                        .map(|t| t.group)
+                        .unwrap_or(false)
+                };
+                let mut last_day = (0, 0, 0);
+                let mut last_ts = i64::MIN;
+                let related_snapshot: Vec<api::Message> = self.related.clone();
+                for (pos, m) in related_snapshot.iter().enumerate() {
+                    if day_of(m.ts) != last_day {
+                        last_day = day_of(m.ts);
+                        inner = inner.child(crate::ui::bubbles::render_message_row(
+                            &self.store,
+                            &crate::ui::rows::Row::Day { ts: m.ts },
+                            is_group,
+                            pal,
+                            window,
+                            cx,
+                        ));
+                    } else if m.ts - last_ts >= 30 * 60 * 1000 {
+                        inner = inner.child(crate::ui::bubbles::render_message_row(
+                            &self.store,
+                            &crate::ui::rows::Row::Time { ts: m.ts },
+                            is_group,
+                            pal,
+                            window,
+                            cx,
+                        ));
+                    }
+                    last_ts = m.ts;
+                    let gidx = {
+                        let s = self.store.read(cx);
+                        s.messages.iter().position(|x| {
+                            (!m.id.is_empty() && x.id == m.id)
+                                || (!m.cli_id.is_empty() && x.cli_id == m.cli_id)
+                        })
+                    };
+                    match gidx {
+                        Some(gi) => {
+                            let same_side = |a: &api::Message, b: &api::Message| {
+                                a.sender_uid == b.sender_uid
+                                    && a.mine == b.mine
+                                    && day_of(a.ts) == day_of(b.ts)
+                                    && (b.ts - a.ts).abs() < 5 * 60 * 1000
+                            };
+                            let first = pos == 0
+                                || !same_side(&related_snapshot[pos - 1], m);
+                            let last = pos + 1 >= related_snapshot.len()
+                                || !same_side(m, &related_snapshot[pos + 1]);
+                            let row_el = crate::ui::bubbles::render_message_row(
+                                &self.store,
+                                &crate::ui::rows::Row::Msg {
+                                    idx: gi,
+                                    run: vec![gi],
+                                    mine: m.mine,
+                                    system: false,
+                                    show_avatar: !m.mine && first,
+                                    show_sender: !m.mine && is_group && first,
+                                    first_of_group: first,
+                                    last_of_group: last,
+                                },
+                                is_group,
+                                pal,
+                                window,
+                                cx,
+                            );
+                            inner = inner.child(row_el);
+                        }
+                        None => {
+                            let row_sender = if m.mine {
+                                self.store.read(cx).me.name.clone()
+                            } else {
+                                m.sender.clone()
+                            };
+                            let row_text = api::preview_text(m);
+                            let row_ts = m.ts;
+                            let row_tid = item.thread_id.clone();
+                            let st_jump = self.store.clone();
+                            let st_row_reply = self.store.clone();
+                            let reply_msg = m.clone();
+                            let mut row = div()
+                                .id(SharedString::from(format!("lb-rel-{}-{}", m.ts, m.cli_id)))
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(9.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hexa(0xffffff, 0.08)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    st_jump.update(cx, |s, cx| {
+                                        s.flash_ts = row_ts;
+                                        s.lightbox = None;
+                                        cx.emit(AppEvent::FocusMainWindow);
+                                        cx.notify();
+                                    });
+                                    chat_actions::select_thread(st_jump.clone(), row_tid.clone(), cx);
+                                });
+                            if let Some(att) = m.attachment.as_ref() {
+                                let tsrc = if !att.thumb.trim().is_empty() {
+                                    att.thumb.clone()
+                                } else {
+                                    att.href.clone()
+                                };
+                                if !tsrc.trim().is_empty() {
+                                    row = row.child(render_async_img(&self.store, &tsrc, 120, 0, 44.0, 44.0, 6.0, pal, cx));
+                                }
+                            }
+                            row = row
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(hex(0xeef3fb))
+                                                        .truncate()
+                                                        .child(row_sender),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(hexa(0xffffff, 0.55))
+                                                        .child(fmt_time(row_ts)),
+                                                ),
+                                        )
+                                        .child(render_inline_preview_text(
+                                            &self.store,
+                                            &row_text,
+                                            12.5,
+                                            hex(0xdbe4f5),
+                                            FontWeight::NORMAL,
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("lb-rel-reply-{}-{}", m.ts, m.cli_id)))
+                                        .size(px(28.0))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(hexa(0xffffff, 0.16)))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(t(lang, "Trả lời", "Reply")).build(window, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            st_row_reply.update(cx, |s, cx| {
+                                                s.reply_to = Some(reply_msg.clone());
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(icon(IconKind::Reply, 14.0, hex(0xe2e8f0))),
+                                );
+                            inner = inner.child(row);
+                        }
+                    }
+                }
+                crate::ui::bubbles::set_bubble_pane_width_override(None);
+                crate::ui::bubbles::set_bubble_quote_image_target("", "");
+                if self.related_loading && self.related.is_empty() {
+                    inner = inner.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hexa(0xffffff, 0.55))
+                            .child(t(lang, "Đang tải phản hồi liên quan…", "Loading related replies…")),
+                    );
+                }
+                panel = panel.child(inner);
+            }
+            let full_h = rail_h_full;
+            Some(
+                panel
+                    .with_animation(
+                        ("lb-related-panel-in", self.related.len() as u64),
+                        gpui::Animation::new(Duration::from_millis(190))
+                            .with_easing(gpui::ease_out_quint()),
+                        move |el, delta| {
+                            let h = 120.0 + (full_h - 120.0) * delta;
+                            el.h(px(h)).opacity(0.35 + 0.65 * delta)
+                        },
+                    )
+                    .into_any_element(),
+            )
+        };
+
+        // Thanh trả lời nhanh ngay trong lightbox: composer thật dùng chung với khung
+        // chat chính (quote bar + ô nhập + nút gửi giống hệt), đích trích dẫn theo
+        // `store.reply_to` như dock/rail/menu chuột phải đã đặt.
+        // Composer trả lời: overlay nổi bên phải phía trên dock, không đẩy dock/filmstrip/
+        // người gửi lên và không làm vùng ảnh co lại khi mở.
+        let reply_bar: Option<AnyElement> = if self.reply_open && show_bottom {
+            self.ensure_composer(window, cx);
+            // Composer căn phải và chèn lên trên panel phản hồi (render sau panel trong
+            // stage-area) thay vì né sang trái làm panel bị đẩy/tránh chỗ.
+            let bar_w = (vw - 32.0).clamp(260.0, 620.0);
+            self.composer.clone().map(|comp| {
+                div()
+                    .id("lb-reply-bar")
+                    .absolute()
+                    .right(px(16.0))
+                    .bottom(px(bottom_stack_h + 64.0))
+                    .w(px(bar_w))
+                    .rounded(px(14.0))
+                    .overflow_hidden()
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .bg(hexa(0x0b1220, 0.86))
+                    .border_1()
+                    .border_color(hexa(0xffffff, 0.12))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(comp.into_any_element())
+                    .with_animation(
+                        ("lb-reply-bar-in", 1u64),
+                        gpui::Animation::new(Duration::from_millis(190))
+                            .with_easing(gpui::ease_out_quint()),
+                        |el, delta| {
+                            el.opacity(0.15 + 0.85 * delta)
+                                .pb(px((1.0 - delta) * 10.0))
+                        },
+                    )
+                    .into_any_element()
+            })
+        } else {
+            None
+        };
+
+        // --- Dải Filmstrip thumbnail bên dưới ---
+        let mut strip_wrap_opt: Option<AnyElement> = None;
+        if multi && !vid_fs && show_bottom {
             let (win_start, win_end) = filmstrip_window(total, index, FILMSTRIP_WINDOW);
             let hidden_left = win_start;
             let hidden_right = total.saturating_sub(win_end);
@@ -2086,7 +3301,7 @@ impl Render for LightboxView {
                 );
             }
 
-            let strip_wrap = div()
+            strip_wrap_opt = Some(div()
                 .id("lb-strip-wrap")
                 .w_full()
                 .h(px(strip_h))
@@ -2096,11 +3311,207 @@ impl Render for LightboxView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.dismiss_overlays_quick(cx) {
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_click(|_, _, cx| cx.stop_propagation())
-                .child(strip_row);
+                .child(strip_row).into_any_element());
 
-            root = root.child(strip_wrap);
+        }
+
+
+        let reply_bar = if vid_fs { None } else { reply_bar };
+        let bottom_stack = div()
+            .id("lb-bottom-stack")
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_col()
+            .when_some(sender_row, |el, r| el.child(r))
+            .when_some(strip_wrap_opt, |el, s| el.child(s));
+
+        let mut root = div()
+            .id("lb-root")
+            .occlude()
+            .track_focus(&self.focus_handle)
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(hexa(0x03060c, 0.94))
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if this.video_fullscreen {
+                        this.video_fullscreen = false;
+                        if window.is_fullscreen() {
+                            window.toggle_fullscreen();
+                        }
+                        cx.notify();
+                    } else if this.dismiss_overlays_quick(cx) {
+                        // Esc đóng từng lớp overlay (picker sticker/cảm xúc → huỷ reply
+                        // → tắt panel ghim) trước khi đóng hẳn lightbox.
+                        cx.notify();
+                    } else {
+                        this.close(cx);
+                    }
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                let vp = window.viewport_size();
+                let vw = logical(vp.width);
+                let vh = logical(vp.height);
+                let mx = logical(ev.position.x);
+                let my = logical(ev.position.y);
+                let mut mask = 0u8;
+                if mx <= 64.0 {
+                    mask |= 2;
+                }
+                if mx >= vw - 64.0 {
+                    mask |= 4;
+                }
+                let bottom_zone = (this.edge_bottom_h + 72.0).max(140.0);
+                if my >= vh - bottom_zone {
+                    mask |= 8;
+                }
+                let zoomed = this.zoom > 1.01
+                    || this.pan_drag.is_some()
+                    || this.pan_x.abs() > 0.5
+                    || this.pan_y.abs() > 0.5;
+                if zoomed && this.mouse_edges != mask {
+                    this.mouse_edges = mask;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.pan_drag.is_some() {
+                        this.pan_drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.pan_drag.is_some() {
+                        this.pan_drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                // Chỉ nút X cửa sổ hoặc Esc mới đóng lightbox.
+                if this.video_fullscreen {
+                    this.video_fullscreen = false;
+                    if window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .id("lb-stage-area")
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .child(stage_wrap.min_w(px(0.0)))
+                    .when(!vid_fs && show_top, |el| {
+                        el.child(top_bar.with_animation(
+                            ("lb-top-bar-anim", show_top as u64),
+                            gpui::Animation::new(Duration::from_millis(150))
+                                .with_easing(gpui::ease_out_quint()),
+                            |el, delta| el.opacity(0.25 + 0.75 * delta),
+                        ))
+                    })
+                    .when_some(rail, |el, r| el.child(r))
+                    .when_some(reply_bar, |el, b| el.child(b))
+                    .child(bottom_stack),
+            );
+
+        // --- Tầng overlay như cửa sổ chính: menu tin nhắn (rail), menu chuột phải ảnh,
+        // picker cảm xúc đầy đủ — trước đây chỉ cửa sổ chính vẽ nên ở cửa sổ riêng bị mất.
+        if window.is_window_active() {
+            if let Some(m) = crate::ui::menu::render_message_menu(&self.store, window, cx) {
+                root = root.child(m);
+            }
+            if let Some(m) = crate::ui::menu::render_side_context_menu(&self.store, window, cx) {
+                root = root.child(gpui::deferred(m).with_priority(65));
+            }
+            if let Some(m) = crate::ui::menu::render_quick_react_bar(&self.store, window, cx) {
+                root = root.child(gpui::deferred(m).with_priority(65));
+            }
+        }
+
+        // Picker Sticker/Emoji/GIF trong lightbox: vẽ ngay phía trên composer trả lời
+        // (căn phải như composer) thay vì ở cửa sổ chính phía sau; gửi sticker xong vẫn
+        // giữ picker mở để chọn/gửi tiếp (`sticker_keep_open`).
+        {
+            let (picker_open, in_window, keep_open) = {
+                let s = self.store.read(cx);
+                (
+                    s.sticker_open && s.picker_in_lightbox,
+                    s.lightbox_in_window,
+                    s.sticker_keep_open,
+                )
+            };
+            if picker_open && in_window && window.is_window_active() {
+                if !keep_open {
+                    self.store.update(cx, |s, cx| {
+                        s.sticker_keep_open = true;
+                        cx.notify();
+                    });
+                }
+                self.ensure_picker(window, cx);
+                if let Some(p) = self.picker.clone() {
+                    let picker_bottom = bottom_stack_h
+                        + 64.0
+                        + if self.reply_open { 196.0 } else { 0.0 };
+                    root = root.child(gpui::deferred(
+                        div()
+                            .id("lb-picker-wrap")
+                            .absolute()
+                            .right(px(16.0))
+                            .bottom(px(picker_bottom))
+                            .occlude()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(p.into_any_element()),
+                    )
+                    .with_priority(66));
+                }
+            } else if (keep_open || self.store.read(cx).picker_in_lightbox)
+                && in_window
+                && !self.store.read(cx).sticker_open
+            {
+                self.store.update(cx, |s, cx| {
+                    s.sticker_keep_open = false;
+                    s.picker_in_lightbox = false;
+                    cx.notify();
+                });
+            }
         }
 
         root.into_any_element()

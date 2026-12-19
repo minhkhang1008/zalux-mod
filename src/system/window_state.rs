@@ -91,6 +91,9 @@ pub fn default_quick_replies() -> Vec<String> {
     ]
 }
 
+/// Khoá JSON của cờ ghim nhóm Tin nhắn từ người lạ trong `shell-settings.json`.
+pub const PIN_STRANGERS: &str = "strangers_pinned";
+
 /// Tuỳ chọn shell + Thiết lập Zalux — file `shell-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -172,6 +175,8 @@ pub struct ShellSettings {
     pub sidebar_droplet_y_ratio: f32,
     /// Ghi nhớ trạng thái đang thu gọn thanh danh sách desktop.
     pub sidebar_collapsed: bool,
+    /// Ghim hàng "Tin nhắn từ người lạ" ngay dưới các hội thoại ghim thường (#97).
+    pub strangers_pinned: bool,
     /// Bật trợ lý riêng tư `@AI` ngay trong ô soạn tin ("Chỉ mình bạn thấy").
     pub ai_enabled: bool,
     /// Preset kết nối nhanh: `"ollama"` | `"lmstudio"` | `"openai"` | `"openrouter"` | `"deepseek"` | `"gemini"` | `"custom"`.
@@ -267,6 +272,7 @@ impl Default for ShellSettings {
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: false,
+            strangers_pinned: false,
             ai_enabled: true,
             ai_preset: "ollama".into(),
             ai_base_url: "http://localhost:11434/v1".into(),
@@ -328,6 +334,7 @@ impl ShellSettings {
                 | "account_display_seen"
                 | "sidebar_collapsed"
                 | "sidebar_bubble_timer_bar"
+                | PIN_STRANGERS
                 | "ai_enabled"
                 | "ai_allow_web_search"
                 | "ai_allow_cross_chat"
@@ -352,6 +359,7 @@ impl ShellSettings {
                         "account_display_seen" => out.account_display_seen = b,
                         "sidebar_collapsed" => out.sidebar_collapsed = b,
                         "sidebar_bubble_timer_bar" => out.sidebar_bubble_timer_bar = b,
+                        PIN_STRANGERS => out.strangers_pinned = b,
                         "ai_enabled" => out.ai_enabled = b,
                         "ai_allow_web_search" => out.ai_allow_web_search = b,
                         "ai_allow_cross_chat" => out.ai_allow_cross_chat = b,
@@ -1283,6 +1291,7 @@ mod tests {
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: true,
+            strangers_pinned: true,
             ai_enabled: true,
             ai_preset: "ollama".into(),
             ai_base_url: "http://localhost:11434/v1".into(),
@@ -1295,7 +1304,8 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 46);
+        assert_eq!(obj.len(), 47);
+        assert_eq!(v[PIN_STRANGERS], true);
         assert_eq!(v["oled_dark"], false);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");

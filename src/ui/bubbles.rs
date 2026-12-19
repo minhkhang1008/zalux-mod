@@ -1540,6 +1540,11 @@ fn extract_card_bg_color(bg: &str) -> Option<Hsla> {
 /// Ước lượng chiều rộng thực tế của khung chat hiện tại (trừ Rail 64px, Sidebar/Info khi không overlay)
 /// để mọi bong bóng tin nhắn, ảnh, album, quote luôn co gọn thông minh như Zalo mobile khi kéo hẹp cửa sổ.
 fn chat_pane_width(store: &Entity<AppStore>, window: &Window, cx: &App) -> f32 {
+    // Rail "Phản hồi liên quan" trong cửa sổ lightbox đặt override bằng bề rộng
+    // nội dung rail để bong bóng thật thu gọn vừa khung như trên mobile.
+    if let Some(w) = BUBBLE_PANE_W_OVERRIDE.with(|c| c.get()) {
+        return w;
+    }
     let vp_w = logical(window.viewport_size().width);
     let s = store.read(cx);
     let vw = if vp_w > 100.0 {
@@ -1567,6 +1572,13 @@ fn chat_pane_width(store: &Entity<AppStore>, window: &Window, cx: &App) -> f32 {
 /// Luôn chừa đủ khoảng sát cạnh bong bóng cho thanh hành động nhanh (`[↩ ↪ ☺ ⋯]`)
 /// để nút thao tác luôn gắn liền ngay cạnh trái (tin gửi) hoặc cạnh phải (tin đến) ở mọi kích thước.
 fn responsive_bubble_max_w(chat_w: f32, mine: bool) -> f32 {
+    // Rail liên quan trong lightbox: chat_w là bề rộng nội dung rail; chừa đủ
+    // chỗ cho padding hàng + avatar người gửi để bong bóng không tràn mép phải.
+    if BUBBLE_PANE_W_OVERRIDE.with(|c| c.get()).is_some() {
+        // Chừa padding hàng + avatar (tin đến) + slot hành động gọn (Reply + cảm xúc) cạnh bubble.
+        let reserve = if mine { 96.0 } else { 134.0 };
+        return (chat_w - reserve).clamp(120.0, 540.0);
+    }
     if chat_w < 560.0 {
         let reserve = if mine { 128.0 } else { 166.0 };
         (chat_w - reserve).clamp(168.0, 540.0)
@@ -1579,11 +1591,31 @@ fn responsive_bubble_max_w(chat_w: f32, mine: bool) -> f32 {
 }
 
 thread_local! {
+    /// Override bề rộng khung chat tạm thời khi render bong bóng ngoài luồng chat
+    /// chính (rail liên quan trong cửa sổ lightbox) — đặt trước, xoá ngay sau khi dựng.
+    static BUBBLE_PANE_W_OVERRIDE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    /// Ẩn riêng quote trỏ trực tiếp tới ảnh đang xem; reply lồng nhau (trả lời tin khác)
+    /// vẫn hiện tag trích dẫn để biết đang trả lời ai.
+    static BUBBLE_QUOTE_IMAGE_TARGET: std::cell::RefCell<(String, String)> =
+        const { std::cell::RefCell::new((String::new(), String::new())) };
     /// Mép trên (tọa độ Y cửa sổ) của khung Composer để không vẽ đè nút thả cảm xúc `rx-defer`
     /// lên trên chatbox khi bong bóng tin nhắn bị cuộn chìm một phần phía sau chatbox.
     static CHAT_COMPOSER_TOP_Y: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::INFINITY) };
     /// Ghi nhớ nhanh xem bong bóng đang hover có bị đáy che bởi Composer hay không.
     static HOVER_RX_CLIPPED: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Đặt bề rộng khung bong bóng tạm thời (xem [`BUBBLE_PANE_W_OVERRIDE`]); phải xoá bằng `None` ngay sau khi dựng xong.
+pub fn set_bubble_pane_width_override(w: Option<f32>) {
+    BUBBLE_PANE_W_OVERRIDE.with(|c| c.set(w));
+}
+
+
+/// Đặt id ảnh gốc đang xem: quote trỏ tới ảnh này bị ẩn, quote tới tin khác vẫn hiện.
+pub fn set_bubble_quote_image_target(msg_id: &str, cli_id: &str) {
+    BUBBLE_QUOTE_IMAGE_TARGET.with(|c| {
+        *c.borrow_mut() = (msg_id.to_string(), cli_id.to_string());
+    });
 }
 
 pub fn set_chat_composer_top_y(y: f32) {
@@ -1608,7 +1640,11 @@ pub fn clear_msg_hover(store: &Entity<AppStore>, cx: &mut App) {
 pub(crate) fn set_msg_hover(store: &Entity<AppStore>, msg_idx: usize, hovered: bool, cx: &mut App) {
     if hovered {
         let need_notify = store.update(cx, |s, cx| {
-            if s.lightbox.is_some() || s.settings_open || s.sticker_open {
+            // Cửa sổ lightbox riêng vẫn cho hover bong bóng trong panel phản hồi như chat chính.
+            if (s.lightbox.is_some() && !s.lightbox_in_window)
+                || s.settings_open
+                || s.sticker_open
+            {
                 let had_rx = s.rx_hover_for.is_some();
                 s.clear_quick_react_hover();
                 if s.hovered_msg_idx.take().is_some() || had_rx {
@@ -1650,6 +1686,39 @@ pub(crate) fn set_msg_hover(store: &Entity<AppStore>, msg_idx: usize, hovered: b
 }
 
 /// Dựng 1 hàng trong khung tin nhắn từ `crate::ui::rows::Row`.
+/// Pill gom gọn một chuỗi tin E2EE liên tiếp đã bị gộp ở `rows::build_rows` (#105):
+/// một dòng căn giữa duy nhất thay cho hàng chục bong bóng khoá trùng lặp.
+fn render_e2ee_run_pill(count: usize, lang: Lang, pal: Palette) -> AnyElement {
+    let label = if lang.is_en() {
+        format!("{count} end-to-end encrypted messages · View on phone")
+    } else {
+        format!("{count} tin nhắn được mã hoá đầu cuối · Xem trên điện thoại")
+    };
+    div()
+        .w_full()
+        .py(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .px(px(12.0))
+                .py(px(4.0))
+                .rounded_full()
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(11.5))
+                .text_color(pal.muted)
+                .child(icon(IconKind::Lock, 12.0, pal.muted))
+                .child(label),
+        )
+        .into_any_element()
+}
+
 pub fn render_message_row(
     store: &Entity<AppStore>,
     row: &Row,
@@ -1758,7 +1827,9 @@ pub fn render_message_row(
             let inner_text_max_w = (bubble_max_w - 28.0).max(140.0);
             let is_row_hovered = {
                 let s = store.read(cx);
-                s.lightbox.is_none()
+                // Trong cửa sổ lightbox riêng, bong bóng ở rail liên quan vẫn được hover
+                // như chat chính (overlay cancel hover chỉ áp cho lightbox trong khung chính).
+                (s.lightbox.is_none() || s.lightbox_in_window)
                     && !s.settings_open
                     && !s.sticker_open
                     && (s.hovered_msg_idx == Some(*idx) || s.rx_hover_for == Some(*idx))
@@ -1840,6 +1911,9 @@ pub fn render_message_row(
             }
 
             let is_e2ee = !is_recalled && api::is_e2ee_message(&msg);
+            if is_e2ee && run.len() > 1 {
+                return render_e2ee_run_pill(run.len(), lang, pal);
+            }
             let is_sticker_row = !is_recalled
                 && !is_masked_hidden
                 && !is_e2ee
@@ -1915,7 +1989,12 @@ pub fn render_message_row(
             let quote = if is_recalled || is_sticker_row {
                 None
             } else {
-                quote_of(&msg)
+                quote_of(&msg).filter(|q| {
+                    let (mid, cid) = BUBBLE_QUOTE_IMAGE_TARGET
+                        .with(|c| c.borrow().clone());
+                    !((!mid.is_empty() && q.msg_id == mid)
+                        || (!cid.is_empty() && q.cli_id == cid))
+                })
             };
             let single_media_caption = if is_single_media {
                 api::photo_caption_of(&msg)
@@ -2308,14 +2387,109 @@ pub fn render_message_row(
                         })
                 })
             };
-            let hover_toolbar_w = if album_count > 1 {
+            let rail_compact = BUBBLE_PANE_W_OVERRIDE.with(|c| c.get()).is_some();
+            let hover_toolbar_w = if rail_compact {
+                60.0
+            } else if album_count > 1 {
                 if is_narrow_chat { 122.0 } else { 138.0 }
             } else if is_narrow_chat {
                 99.0
             } else {
                 112.0
             };
-            let hover_toolbar = if can_show_toolbar && is_row_hovered {
+            let hover_toolbar = if rail_compact {
+                if can_show_toolbar && is_row_hovered {
+                    let st_r = store.clone();
+                    let st_rx = store.clone();
+                    let st_hov_c = store.clone();
+                    let reply_m = msg.clone();
+                    let midx = msg_idx;
+                    Some(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "rail-hover-{idx}"
+                            ))))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .px(px(3.0))
+                            .py(px(2.0))
+                            .rounded(px(9.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .shadow_sm()
+                            .flex_shrink_0()
+                            .on_hover(move |hovered, _, cx| {
+                                if *hovered {
+                                    set_msg_hover(&st_hov_c, midx, true, cx);
+                                }
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "rail-quick-reply-{idx}"
+                                    ))))
+                                    .size(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.surface3))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(t(lang, "Trả lời", "Reply")).build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        st_r.update(cx, |s, cx| {
+                                            s.reply_to = Some(reply_m.clone());
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(icon(IconKind::Reply, 13.0, pal.muted)),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "rail-quick-react-{idx}"
+                                    ))))
+                                    .size(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.surface3))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(t(lang, "Thả cảm xúc", "Add reaction"))
+                                            .build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                        cx.stop_propagation();
+                                        let x = logical(ev.position.x) as f64;
+                                        let y = logical(ev.position.y) as f64;
+                                        st_rx.update(cx, |s, cx| {
+                                            s.close_popovers();
+                                            s.react_at = (x, y);
+                                            s.react_for = Some(midx);
+                                            s.react_more_open = false;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(icon(IconKind::Smile, 13.0, pal.muted)),
+                            )
+                            .into_any_element(),
+                    )
+                } else {
+                    None
+                }
+            } else if can_show_toolbar && is_row_hovered {
                 Some(render_hover_toolbar(
                     store,
                     msg_idx,
@@ -2331,7 +2505,7 @@ pub fn render_message_row(
 
             // Pill cảm xúc neo góc dưới-phải bong bóng (khớp chat.zalo.me & main)
             let rx_pills = if !is_recalled {
-                render_reaction_pills(store, msg_idx, &msg, is_row_hovered, pal, cx)
+                render_reaction_pills(store, msg_idx, &msg, is_row_hovered, pal, false, cx)
             } else {
                 None
             };
@@ -2490,7 +2664,8 @@ pub fn render_message_row(
                             |_, _, _| (),
                             move |bounds, _, window, _| {
                                 let top_y = CHAT_COMPOSER_TOP_Y.with(|c| c.get());
-                                let clipped = logical(bounds.bottom()) + 10.0 > top_y;
+                                let clipped = !rail_compact
+                                    && logical(bounds.bottom()) + 10.0 > top_y;
                                 let prev = HOVER_RX_CLIPPED.with(|c| c.get());
                                 if prev != Some((msg_idx, clipped)) {
                                     HOVER_RX_CLIPPED.with(|c| c.set(Some((msg_idx, clipped))));
@@ -2642,9 +2817,11 @@ pub fn render_message_row(
                     set_msg_hover(&st_row_hov, msg_idx, *hovered, cx);
                 })
                 .on_mouse_move(move |ev, _, cx| {
-                    let top_y = CHAT_COMPOSER_TOP_Y.with(|c| c.get());
-                    if logical(ev.position.y) >= top_y - 2.0 {
-                        return;
+                    if !rail_compact {
+                        let top_y = CHAT_COMPOSER_TOP_Y.with(|c| c.get());
+                        if logical(ev.position.y) >= top_y - 2.0 {
+                            return;
+                        }
                     }
                     if st_row_mm.read(cx).hovered_msg_idx != Some(msg_idx) {
                         set_msg_hover(&st_row_mm, msg_idx, true, cx);
@@ -7105,6 +7282,7 @@ fn push_rtf_run_into_row(
                             for (ci, uchunk) in split_url_wrap_chunks(url).into_iter().enumerate() {
                                 let url_owned = url.to_string();
                                 let st_hov = store.clone();
+                                let st_link = store.clone();
                                 let lkey_hov = link_key.clone();
                                 let link_id = ElementId::Name(SharedString::from(format!(
                                     "rtf-lnk-{seed:x}-{line_idx}-{}-{ci}",
@@ -7131,7 +7309,7 @@ fn push_rtf_run_into_row(
                                     })
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
-                                        crate::app::open_external(&url_owned);
+                                        crate::app::social_actions::open_link(&st_link, &url_owned, cx);
                                     });
                                 if run.bold {
                                     el = el.font_weight(FontWeight::BOLD);
@@ -7360,7 +7538,7 @@ fn render_rtf_document(
             };
             let marker_w = marker_el.as_ref().map(|(_, w)| *w).unwrap_or(0.0);
             let avail_w = (line_max_w - marker_w).max(60.0);
-            let fit_w = estimate_plain_line_px(&plain_acc, first_fsz, avail_w);
+            let fit_w = estimate_plain_line_px(&plain_acc, first_fsz, avail_w, cx);
             let line_h = px((first_fsz * 1.38).round());
             let tv_id = ElementId::Name(SharedString::from(format!(
                 "rtf-tv-{seed:x}-{line_idx}"
@@ -7453,7 +7631,8 @@ fn render_rtf_document(
                 let mut html = String::with_capacity(run.text.len() + 16);
                 let mut codes = Codes::new(store, cx);
                 append_rtf_run_html(&mut html, run, &mut codes);
-                let fit_w = estimate_inline_run_px(&run.text, fsz, line_max_w);
+                let fit_w = (measure_text_px(&run.text, fsz, run.bold, cx) + 3.0)
+                    .clamp(4.0, line_max_w.max(6.0));
                 let line_h = px((fsz * 1.38).round());
                 let tv_id = ElementId::Name(SharedString::from(format!(
                     "rtf-run-tv-{seed:x}-{line_idx}-{ri}"
@@ -7670,10 +7849,45 @@ fn estimate_text_em_units(s: &str) -> f32 {
     units
 }
 
-fn estimate_plain_line_px(line: &str, font_px: f32, max_inner_w: f32) -> f32 {
-    let units = estimate_text_em_units(line);
-    let cap = max_inner_w.clamp(120.0, 514.0);
-    (units * font_px + 20.0).clamp(44.0, cap)
+fn estimate_plain_line_px(line: &str, font_px: f32, max_inner_w: f32, cx: &App) -> f32 {
+    // Đo bằng GPUI text system như đường plain/mention (thay bảng ước lượng cũ +20px):
+    // bảng em-unit ước lượng quá rộng với chữ hẹp/dấu thanh gây khoảng trống thừa bên phải.
+    measure_plain_line_px(line, font_px, max_inner_w, false, cx)
+}
+
+thread_local! {
+    /// (char, family, bold, size) -> bề rộng ở DESIGN px (đã chia zoom); cache theo ký tự phân biệt.
+    static CHAR_W: std::cell::RefCell<std::collections::HashMap<(char, gpui::SharedString, bool, u32), f32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Đo độ rộng một đoạn chữ bằng GPUI text layout theo từng ký tự (có cache),
+/// trả về DESIGN px. `layout_width` trả px đã nhân zoom nên phải đổi ngược bằng
+/// `logical()` — trước đây thiếu bước này khiến bubble bị đo thiếu/thừa theo
+/// mức zoom, làm padding hai bên bong bóng không đều.
+fn measure_text_px(text: &str, font_px: f32, bold: bool, cx: &App) -> f32 {
+    let family = crate::ui::theme::current_ui_font_family();
+    let ts = cx.text_system();
+    let mut font = gpui::font(family.clone());
+    if bold {
+        font = font.bold();
+    }
+    let font_id = ts.resolve_font(&font);
+    let size = px(font_px);
+    CHAR_W.with(|m| {
+        let mut m = m.borrow_mut();
+        text.chars()
+            .map(|ch| {
+                *m.entry((ch, family.clone(), bold, font_px.to_bits()))
+                    .or_insert_with(|| logical(ts.layout_width(font_id, size, ch)))
+            })
+            .sum()
+    })
+}
+
+fn measure_plain_line_px(line: &str, font_px: f32, max_inner_w: f32, bold: bool, cx: &App) -> f32 {
+    let w = measure_text_px(line, font_px, bold, cx);
+    (w + 2.0).clamp(44.0, max_inner_w.clamp(120.0, 514.0))
 }
 
 /// Ước lượng độ rộng sát chữ cho từng inline run (không cộng đệm +20px hay ép sàn 44px
@@ -7705,7 +7919,7 @@ fn render_selectable_plain_line(
     } else {
         codes.bind(view, store, None, cx)
     };
-    let fit_w = estimate_plain_line_px(line, font_px, max_inner_w);
+    let fit_w = measure_plain_line_px(line, font_px, max_inner_w, false, cx);
     div()
         .w(px(fit_w))
         .max_w_full()
@@ -7794,6 +8008,7 @@ fn push_inline_parts_into_row(
                             for (ci, uchunk) in split_url_wrap_chunks(url).into_iter().enumerate() {
                                 let url_owned = url.to_string();
                                 let st_hov = store.clone();
+                                let st_link = store.clone();
                                 let lkey_hov = link_key.clone();
                                 let link_id = ElementId::Name(SharedString::from(format!(
                                     "bub-link-{seed:x}-{line_idx}-{}-{ci}",
@@ -7821,7 +8036,7 @@ fn push_inline_parts_into_row(
                                         })
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
-                                            crate::app::open_external(&url_owned);
+                                            crate::app::social_actions::open_link(&st_link, &url_owned, cx);
                                         })
                                         .child(uchunk.to_string()),
                                 );
@@ -8046,7 +8261,7 @@ fn render_mention_rich_text(
             .collect();
         let fit_w = display_text
             .split('\n')
-            .map(|line| estimate_plain_line_px(line, font_px, max_inner_w))
+            .map(|line| measure_plain_line_px(line, font_px, max_inner_w, true, cx))
             .fold(44.0f32, f32::max);
         let tv_id = ElementId::Name(SharedString::from(format!("mtn-tv-{msg_idx}-{seed:x}")));
         return div()

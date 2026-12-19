@@ -36,6 +36,22 @@ pub fn alias_lookup<'a>(map: &'a HashMap<String, String>, uid: &str, global: &st
         .find_map(|k| map.get(k).map(|a| a.trim()).filter(|a| !a.is_empty()))
 }
 
+/// Thành viên kèm bản sao mang alias (cùng uid) để `@alias` lẫn `@tên gốc` đều khớp mention.
+pub fn members_with_alias_names(
+    members: &[api::GroupMember],
+    aliases: &HashMap<String, String>,
+) -> Vec<api::GroupMember> {
+    let mut out = members.to_vec();
+    out.extend(members.iter().filter_map(|m| {
+        let a = alias_lookup(aliases, &m.uid, &m.global)?;
+        (a != m.name.trim()).then(|| api::GroupMember {
+            name: a.to_string(),
+            ..m.clone()
+        })
+    }));
+    out
+}
+
 pub struct AppStore {
     pub wallpaper: super::wallpaper::Wallpapers,
     pub app_lock: super::app_lock::AppLock,
@@ -148,6 +164,12 @@ pub struct AppStore {
 
     // --- Picker: Sticker / Emoji / GIF ---
     pub sticker_open: bool,
+    /// Giữ picker mở sau khi gửi sticker/GIF (bật khi picker hiển thị trong lightbox
+    /// để chọn/gửi tiếp nhiều lần; tự tắt khi picker đóng).
+    pub sticker_keep_open: bool,
+    /// Picker đang thuộc về cửa sổ lightbox riêng (true) hay cửa sổ chat chính (false):
+    /// chỉ cửa sổ sở hữu mới vẽ picker, tránh mở từ chat chính bị chặn khi lightbox còn mở.
+    pub picker_in_lightbox: bool,
     pub pick_tab: usize,
     pub sticker_kw: String,
     pub sticker_hits: Vec<api::StickerHit>,
@@ -212,6 +234,10 @@ pub struct AppStore {
     pub group_call: Option<GroupUi>,
     pub emoji_entries: Vec<api::EmojiEntry>,
     pub lightbox: Option<LightboxState>,
+    /// Lightbox đang hiện ở cửa sổ GPUI riêng (không render overlay ở cửa sổ chính).
+    pub lightbox_in_window: bool,
+    /// Yêu cầu xoay ảnh 90° từ menu chuột phải của lightbox (view tự tiêu thụ & xoá).
+    pub lightbox_rotate_request: bool,
     pub media_rot: HashMap<String, u32>,
     pub scroll_seq: u64,
 
@@ -231,6 +257,9 @@ pub struct AppStore {
     pub pending_own_reacts: Vec<(String, String, i64)>,
     pub react_detail: Option<usize>,
     pub msg_detail: Option<MsgDetailState>,
+    /// Các hội thoại đã đóng banner nhắc tin mã hoá đầu cuối trong phiên này (#105).
+    pub e2ee_banner_dismissed: HashSet<String>,
+    pub group_link_preview: Option<GroupLinkPreviewState>,
     pub flash_ts: i64,
     pub shell_settings: ShellSettings,
 
@@ -438,6 +467,8 @@ impl AppStore {
             toast_error: false,
             toast_seq: 0,
             sticker_open: false,
+            sticker_keep_open: false,
+            picker_in_lightbox: false,
             pick_tab: 0,
             sticker_kw: String::new(),
             sticker_hits: Vec::new(),
@@ -496,6 +527,8 @@ impl AppStore {
             group_call: None,
             emoji_entries: Vec::new(),
             lightbox: None,
+            lightbox_in_window: false,
+            lightbox_rotate_request: false,
             media_rot: HashMap::new(),
             scroll_seq: 0,
             msg_menu: None,
@@ -513,6 +546,8 @@ impl AppStore {
             pending_own_reacts: Vec::new(),
             react_detail: None,
             msg_detail: None,
+            e2ee_banner_dismissed: HashSet::new(),
+            group_link_preview: None,
             flash_ts: 0,
             shell_settings: settings.clone(),
             me: api::MeProfile::default(),
@@ -1127,6 +1162,9 @@ impl AppStore {
 
         self.wallpaper = Default::default();
         self.lightbox = None;
+        self.lightbox_in_window = false;
+        self.group_link_preview = None;
+        self.send_bank_open = false;
         self.media = api::Media::default();
         self.group_info_cache = Default::default();
         self.set_group_info(api::GroupInfo::default());
@@ -1736,6 +1774,7 @@ impl AppStore {
             || self.logout_confirm
             || self.react_detail.is_some()
             || self.msg_detail.is_some()
+            || self.group_link_preview.is_some()
             || self.create_group_open
             || self.invite_group_open
             || self.group_call_pick_open
@@ -1754,6 +1793,7 @@ impl AppStore {
         self.forward_media = None;
         self.react_detail = None;
         self.msg_detail = None;
+        self.group_link_preview = None;
         self.person_card = None;
         self.group_popup_open = false;
         self.group_popup_settings = false;

@@ -353,6 +353,11 @@ fn should_play_incoming_sound(cfg: &ShellSettings, msg: &IncomingMessage, now: i
     if !cfg.sound || msg.mine || msg.muted {
         return false;
     }
+    // Đang trò chuyện ngay trong hội thoại này thì không kêu (trừ khi bật
+    // thông báo cả khi cửa sổ đang focus) — #123.
+    if msg.active_thread && !cfg.notify_when_focused {
+        return false;
+    }
     let prev = LAST_SOUND_MS.load(std::sync::atomic::Ordering::Relaxed);
     if prev > 0 && now.saturating_sub(prev) < SOUND_DEBOUNCE_MS {
         return false;
@@ -378,10 +383,10 @@ fn now_ms() -> i64 {
 /// chạy tại chỗ (mutex ngắn), DBus round-trip đẩy sang thread phụ để không
 /// nghẽn event pump.
 ///
-/// Âm báo tin nhắn đến tách khỏi trạng thái focus cửa sổ:
-/// khi bật âm thanh và hội thoại không tắt thông báo, tin nhắn mới luôn phát tiếng
-/// (debounce 1.5s chống dội), còn popup desktop vẫn tuân thủ `notifications` &
-/// `notify_when_focused`.
+/// Âm báo tin nhắn đến: khi bật âm thanh và hội thoại không tắt thông báo, tin nhắn mới
+/// phát tiếng (debounce 1.5s chống dội) — trừ tin thuộc đúng hội thoại đang mở trên cửa sổ
+/// chính khi chưa bật `notify_when_focused` (#123). Popup desktop tuân thủ `notifications`
+/// & `notify_when_focused` theo trạng thái focus cửa sổ như trước.
 pub fn notify_incoming(msg: IncomingMessage) {
     let focused = super::tray::window_focused();
     let cfg = window_state::settings();
@@ -557,6 +562,15 @@ pub fn request_notification_permission_if_needed() {
 #[cfg(target_os = "macos")]
 fn show(req: &NotificationRequest) {
     mac::post(&req.title, &req.body, mac::Payload::Message(req));
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+fn show(req: &NotificationRequest) {
+    let _ = notify_rust::Notification::new()
+        .appname("Zalux")
+        .summary(&req.title)
+        .body(&req.body)
+        .show();
 }
 
 #[cfg(target_os = "macos")]
@@ -832,9 +846,69 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             }
         });
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        #[cfg(not(target_os = "macos"))]
+        std::thread::spawn(move || {
+            let lang = crate::i18n::current();
+            let prefix = if is_group {
+                if video {
+                    crate::i18n::t(lang, "Cuộc gọi video nhóm đến", "Incoming group video call")
+                } else {
+                    crate::i18n::t(lang, "Cuộc gọi nhóm đến", "Incoming group call")
+                }
+            } else if video {
+                crate::i18n::t(lang, "Cuộc gọi video đến", "Incoming video call")
+            } else {
+                crate::i18n::t(lang, "Cuộc gọi thoại đến", "Incoming voice call")
+            };
+            let title = format!("{prefix} · {caller}");
+            let body = crate::i18n::t(
+                lang,
+                "Bấm Nghe máy hoặc Từ chối trực tiếp tại đây.",
+                "Click Answer or Decline directly here.",
+            );
+            mac::post(&title, body, mac::Payload::Call(&call_id, is_group));
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::thread::spawn(move || {
+            let lang = crate::i18n::current();
+            let prefix = if is_group {
+                if video {
+                    crate::i18n::t(lang, "Cuộc gọi video nhóm đến", "Incoming group video call")
+                } else {
+                    crate::i18n::t(lang, "Cuộc gọi nhóm đến", "Incoming group call")
+                }
+            } else if video {
+                crate::i18n::t(lang, "Cuộc gọi video đến", "Incoming video call")
+            } else {
+                crate::i18n::t(lang, "Cuộc gọi thoại đến", "Incoming voice call")
+            };
+            let title = format!("{prefix} · {caller}");
+            let body = crate::i18n::t(
+                lang,
+                "Mở cửa sổ cuộc gọi nổi để nghe máy hoặc từ chối.",
+                "Open the floating call window to answer or decline.",
+            );
+            let mut n = notify_rust::Notification::new();
+            n.app_id(WINDOWS_AUMID);
+            n.appname("Zalux").summary(&title).body(body);
+            if let Ok(handle) = n.show() {
+                let _ = handle.wait_for_response(|resp: &notify_rust::NotificationResponse| {
+                    if matches!(
+                        resp,
+                        notify_rust::NotificationResponse::Default
+                            | notify_rust::NotificationResponse::Action(_)
+                    ) {
+                        super::tray::request_show_main();
+                    }
+                });
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
         let _ = call_id;
         std::thread::spawn(move || {
             let lang = crate::i18n::current();
@@ -850,47 +924,16 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
                 crate::i18n::t(lang, "Cuộc gọi thoại đến", "Incoming voice call")
             };
             let title = format!("{prefix} · {caller}");
-            #[cfg(target_os = "macos")]
-            let body = crate::i18n::t(
-                lang,
-                "Bấm Nghe máy hoặc Từ chối trực tiếp tại đây.",
-                "Click Answer or Decline directly here.",
-            );
-            #[cfg(not(target_os = "macos"))]
             let body = crate::i18n::t(
                 lang,
                 "Mở cửa sổ cuộc gọi nổi để nghe máy hoặc từ chối.",
                 "Open the floating call window to answer or decline.",
             );
-            #[cfg(target_os = "macos")]
-            mac::post(&title, body, mac::Payload::Call(&call_id, is_group));
-            #[cfg(not(target_os = "macos"))]
-            {
-                let mut n = notify_rust::Notification::new();
-                #[cfg(target_os = "windows")]
-                n.app_id(WINDOWS_AUMID);
-                n.appname("Zalux")
-                    .summary(&title)
-                    .body(body);
-                #[cfg(target_os = "windows")]
-                {
-                    if let Ok(handle) = n.show() {
-                        let _ = handle.wait_for_response(|resp: &notify_rust::NotificationResponse| {
-                            if matches!(
-                                resp,
-                                notify_rust::NotificationResponse::Default
-                                    | notify_rust::NotificationResponse::Action(_)
-                            ) {
-                                super::tray::request_show_main();
-                            }
-                        });
-                    }
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let _ = n.show();
-                }
-            }
+            let _ = notify_rust::Notification::new()
+                .appname("Zalux")
+                .summary(&title)
+                .body(body)
+                .show();
         });
     }
 }
@@ -929,6 +972,7 @@ mod tests {
             is_group: false,
             mine: false,
             muted: false,
+            active_thread: false,
         }
     }
 
@@ -943,6 +987,7 @@ mod tests {
             is_group: true,
             mine: false,
             muted: false,
+            active_thread: false,
         };
         let req = st
             .decide(&cfg(), false, &gm, 1_000_000)
@@ -970,6 +1015,7 @@ mod tests {
             is_group: true,
             mine: false,
             muted: false,
+            active_thread: false,
         };
         let req = st
             .decide(&cfg(), false, &gm, 2_000_000)
@@ -1199,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn incoming_sound_plays_independent_of_focus_with_debounce() {
+    fn incoming_sound_gated_for_active_thread_with_debounce() {
         LAST_SOUND_MS.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut c = cfg();
         c.sound = true;
@@ -1219,5 +1265,13 @@ mod tests {
         assert!(!should_play_incoming_sound(&c, &muted, 20_000));
         c.sound = false;
         assert!(!should_play_incoming_sound(&c, &m, 20_000));
+        c.sound = true;
+        // #123: đang mở đúng hội thoại nhận tin -> không kêu khi chưa bật notify_when_focused.
+        let mut active_msg = m.clone();
+        active_msg.active_thread = true;
+        assert!(!should_play_incoming_sound(&c, &active_msg, 30_000));
+        // Bật notify_when_focused -> kêu cả trong hội thoại đang mở.
+        c.notify_when_focused = true;
+        assert!(should_play_incoming_sound(&c, &active_msg, 32_000));
     }
 }

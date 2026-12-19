@@ -80,7 +80,27 @@ pub fn check_for_updates_now(store: Entity<AppStore>, manual: bool, cx: &mut App
                     Ok(CheckOutcome::Available(rel)) => {
                         s.update_state.last_checked_hm = Some(hm);
                         s.update_state.latest_known_version = Some(rel.version.clone());
+                        let version = rel.version.clone();
                         s.update_state.phase = UpdatePhase::Available(*rel);
+                        // Báo ngay ở ngoài Cài đặt khi check nền phát hiện bản mới; trước đây
+                        // chỉ có chấm nhỏ trên nút Cài đặt nên rất dễ không nhận ra có cập nhật.
+                        if !manual {
+                            let lang = s.lang();
+                            s.show_toast(
+                                format!(
+                                    "{} {} — {}",
+                                    t(lang, "Đã có bản cập nhật", "Update available"),
+                                    version,
+                                    t(
+                                        lang,
+                                        "mở Cài đặt > Hệ thống để cập nhật",
+                                        "open Settings > System to update"
+                                    )
+                                ),
+                                false,
+                                cx,
+                            );
+                        }
                     }
                     Ok(CheckOutcome::UpToDate) => {
                         s.update_state.last_checked_hm = Some(hm);

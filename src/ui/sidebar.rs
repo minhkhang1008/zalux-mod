@@ -340,6 +340,22 @@ pub fn build_sidebar_entries(
     entries
 }
 
+/// Ghim hàng Người lạ ngay dưới các hội thoại ghim thường, phía trên luồng chưa ghim (#97).
+fn pin_strangers_group(entries: &mut Vec<SidebarEntry>) {
+    let Some(pos) = entries
+        .iter()
+        .position(|e| matches!(e, SidebarEntry::StrangersGroup { .. }))
+    else {
+        return;
+    };
+    let entry = entries.remove(pos);
+    let idx = entries
+        .iter()
+        .position(|e| matches!(e, SidebarEntry::Thread(t) if !t.pinned))
+        .unwrap_or(entries.len());
+    entries.insert(idx, entry);
+}
+
 /// Đẩy các hội thoại đang có bản nháp (nhập chữ hoặc dán ảnh/tệp dở dang) lên đầu danh sách,
 /// sắp xếp theo thời gian chỉnh sửa nháp mới nhất giảm dần; giữ nguyên thứ tự tương đối của các mục còn lại.
 pub fn promote_draft_entries(
@@ -1926,6 +1942,10 @@ impl SidebarView {
                 only_groups,
                 active_label,
             );
+            let strangers_pinned = self.store.read(cx).shell_settings.strangers_pinned;
+            if strangers_pinned {
+                pin_strangers_group(&mut entries);
+            }
             promote_draft_entries(&mut entries, &draft_timestamps);
 
             let mut list_col = div().flex_1().min_h_0().w_full().flex().flex_col();
@@ -2033,6 +2053,7 @@ impl SidebarView {
                                         *count,
                                         *unread,
                                         *last_ts,
+                                        strangers_pinned,
                                         pal,
                                         lang,
                                     ));
@@ -6143,11 +6164,13 @@ fn render_strangers_group_row(
     count: usize,
     unread: i64,
     last_ts: i64,
+    pinned: bool,
     pal: Palette,
     lang: Lang,
 ) -> AnyElement {
     let time = fmt_rel_time(last_ts, lang);
     let st = store.clone();
+    let pin_store = store.clone();
 
     let mut sub_row = div().w_full().flex().items_center().gap(px(6.0)).child(
         div()
@@ -6250,6 +6273,35 @@ fn render_strangers_group_row(
                                 })),
                         )
                         .child(sub_row),
+                )
+                .child(
+                    div()
+                        .id("toggle-strangers-pin")
+                        .cursor_pointer()
+                        .px(px(5.0))
+                        .py(px(6.0))
+                        .rounded_md()
+                        .hover(move |style| style.bg(pal.surface2))
+                        .text_xs()
+                        .text_color(if pinned { pal.accent_fg } else { pal.muted })
+                        .child(if pinned {
+                            t(lang, "Bỏ ghim", "Unpin")
+                        } else {
+                            t(lang, "Ghim", "Pin")
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            // Đọc trạng thái hiện tại trực tiếp trong handler (#101 review):
+                            // bool capture từ lúc render có thể đã cũ sau các lần bấm liên tiếp.
+                            let pinned_now = pin_store.read(cx).shell_settings.strangers_pinned;
+                            let settings = crate::system::SystemManager::update_shell_settings(
+                                serde_json::json!({ (crate::system::window_state::PIN_STRANGERS): !pinned_now }),
+                            );
+                            pin_store.update(cx, |state, cx| {
+                                state.shell_settings = settings;
+                                cx.notify();
+                            });
+                        }),
                 ),
         )
         .into_any_element()
@@ -6987,6 +7039,15 @@ mod tests {
             }
         );
         assert_eq!(entries[3], SidebarEntry::Thread(friend_old.clone()));
+
+        // Ghim (#97): hàng Người lạ nằm ngay dưới hội thoại ghim thường,
+        // không phải lên đầu danh sách như bản PR #101 gốc.
+        let mut pinned_entries = entries.clone();
+        pin_strangers_group(&mut pinned_entries);
+        assert_eq!(pinned_entries[0], SidebarEntry::Thread(pinned_old.clone()));
+        assert_eq!(pinned_entries[1], entries[2]);
+        assert_eq!(pinned_entries[2], SidebarEntry::Thread(friend_new.clone()));
+        assert_eq!(pinned_entries[3], SidebarEntry::Thread(friend_old.clone()));
 
         let unsorted_pool = vec![
             pinned_old.clone(),

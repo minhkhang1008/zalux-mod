@@ -140,7 +140,7 @@ impl RootShell {
 
         let sidebar = cx.new(|cx| sidebar::SidebarView::new(store.clone(), window, cx));
         let chat = cx.new(|cx| chat::ChatPaneView::new(store.clone(), window, cx));
-        let composer = cx.new(|cx| composer::ComposerView::new(store.clone(), window, cx));
+        let composer = cx.new(|cx| composer::ComposerView::new(store.clone(), window, cx, false));
         let picker = cx.new(|cx| picker::PickerView::new(store.clone(), window, cx));
         let info = cx.new(|cx| info::InfoPanelView::new(store.clone(), window, cx));
         let contacts = cx.new(|cx| contacts::ContactsPaneView::new(store.clone(), window, cx));
@@ -164,7 +164,7 @@ impl RootShell {
             cx.new(|cx| storage_modal::StorageModalView::new(store.clone(), window, cx));
         let contact_manager =
             cx.new(|cx| contact_manager::ContactManagerModalView::new(store.clone(), window, cx));
-        let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), cx));
+        let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), window, cx, false));
         let modals = cx.new(|cx| modals::GlobalModalsView::new(store.clone(), window, cx));
         let mobile_dock = cx.new(|cx| mobile_dock::MobileDockView::new(store.clone(), cx));
 
@@ -908,7 +908,12 @@ impl RootShell {
             return;
         }
 
-        if ctrl_or_cmd && !shift && key.eq_ignore_ascii_case("q") {
+        let quit_modifier = if cfg!(target_os = "macos") {
+            event.keystroke.modifiers.control
+        } else {
+            ctrl_or_cmd
+        };
+        if quit_modifier && !shift && key.eq_ignore_ascii_case("q") {
             self.store.update(cx, |_, cx| {
                 cx.emit(AppEvent::QuitApp);
             });
@@ -1452,7 +1457,7 @@ impl Render for RootShell {
                 s.sync_open,
                 s.storage_modal_open,
                 s.contact_manager_open.is_some(),
-                s.lightbox.is_some(),
+                s.lightbox.is_some() && !s.lightbox_in_window,
                 s.send_card_open,
                 s.send_bank_open,
                 s.lang(),
@@ -1561,7 +1566,11 @@ impl Render for RootShell {
 
         let info_anim_key = info_drawer_gen.wrapping_add(self.local_info_anim_gen);
         let composer_el = self.composer.clone().into_any_element();
-        let picker_el = if sticker_open {
+        // Picker thuộc cửa sổ nào thì vẽ ở cửa sổ đó (mở từ chat chính thì hiện ở đây
+        // kể cả khi cửa sổ lightbox đang mở nền).
+        let picker_el = if sticker_open
+            && (!self.store.read(cx).picker_in_lightbox || window.is_window_active())
+        {
             Some(self.picker.clone().into_any_element())
         } else {
             None
@@ -2438,17 +2447,27 @@ impl Render for RootShell {
         self.prev_group_open = group_popup_open;
 
         // --- Tầng Popover & Context Menu gốc (không bao giờ bị cắt bởi overflow) ---
-        if let Some(m) = menu::render_message_menu(&self.store, window, cx) {
-            root = root.child(m);
+        // Khi lightbox ở cửa sổ riêng, ba menu này vẽ trong cửa sổ lightbox thay vì
+        // cửa sổ chính (tránh picker/menu cũ bất ngờ hiện lại ở cửa sổ chính khi đóng lightbox).
+        let lb_in_window = self.store.read(cx).lightbox_in_window;
+        // Overlay vẽ ở cửa sổ đang tương tác: lightbox mở nền không chặn picker/menu
+        // ở khung chính khi người dùng quay lại cửa sổ chính.
+        let show_main_overlays = !lb_in_window || window.is_window_active();
+        if show_main_overlays {
+            if let Some(m) = menu::render_message_menu(&self.store, window, cx) {
+                root = root.child(m);
+            }
         }
         if let Some(m) = menu::render_thread_context_menu(&self.store, window, cx) {
             root = root.child(m);
         }
-        if let Some(m) = menu::render_side_context_menu(&self.store, window, cx) {
-            root = root.child(gpui::deferred(m).with_priority(65));
-        }
-        if let Some(m) = menu::render_quick_react_bar(&self.store, window, cx) {
-            root = root.child(gpui::deferred(m).with_priority(65));
+        if show_main_overlays {
+            if let Some(m) = menu::render_side_context_menu(&self.store, window, cx) {
+                root = root.child(gpui::deferred(m).with_priority(65));
+            }
+            if let Some(m) = menu::render_quick_react_bar(&self.store, window, cx) {
+                root = root.child(gpui::deferred(m).with_priority(65));
+            }
         }
 
         // --- Card hồ sơ người / nhóm (deferred 45: nổi trên Quản lý bạn bè/nhóm ở 35, dưới Lightbox ở 55) ---

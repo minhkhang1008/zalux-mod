@@ -35,19 +35,36 @@ pub enum FolderZipError {
 
 impl std::fmt::Display for FolderZipError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Module nền ngoài cây UI: chọn ngôn ngữ qua `i18n::current()` như Tray/Notification.
+        let en = crate::i18n::current().is_en();
         match self {
-            Self::NotADirectory => write!(f, "Đường dẫn không phải thư mục"),
-            Self::Empty => write!(f, "Thư mục trống, không có gì để gửi"),
-            Self::TooLarge(n) => write!(
-                f,
-                "Thư mục quá lớn ({} MB), tối đa {} MB",
-                n / (1024 * 1024),
-                MAX_SOURCE_BYTES / (1024 * 1024)
-            ),
-            Self::TooManyEntries(n) => {
-                write!(f, "Thư mục có quá nhiều mục ({n}), tối đa {MAX_ENTRIES}")
+            Self::NotADirectory => write!(f, "{}", if en { "Path is not a folder" } else { "Đường dẫn không phải thư mục" }),
+            Self::Empty => write!(f, "{}", if en { "Folder is empty, nothing to send" } else { "Thư mục trống, không có gì để gửi" }),
+            Self::TooLarge(n) => {
+                if en {
+                    write!(
+                        f,
+                        "Folder too large ({} MB), maximum {} MB",
+                        n / (1024 * 1024),
+                        MAX_SOURCE_BYTES / (1024 * 1024)
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Thư mục quá lớn ({} MB), tối đa {} MB",
+                        n / (1024 * 1024),
+                        MAX_SOURCE_BYTES / (1024 * 1024)
+                    )
+                }
             }
-            Self::Io(e) => write!(f, "Lỗi xử lý thư mục nén: {e}"),
+            Self::TooManyEntries(n) => {
+                if en {
+                    write!(f, "Folder has too many entries ({n}), maximum {MAX_ENTRIES}")
+                } else {
+                    write!(f, "Thư mục có quá nhiều mục ({n}), tối đa {MAX_ENTRIES}")
+                }
+            }
+            Self::Io(e) => write!(f, "{}", if en { format!("Failed to zip folder: {e}") } else { format!("Lỗi xử lý thư mục nén: {e}") }),
         }
     }
 }

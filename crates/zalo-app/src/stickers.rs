@@ -921,6 +921,10 @@ fn send_sticker_payload(
         "type": sticker_type,
         "clientId": client_id,
         "imei": imei,
+        // Mọi payload gửi tin khác đều truyền `ttl: 0` (server áp mốc tự xoá theo cấu
+        // hình hội thoại); thiếu trường này khiến server từ chối sticker trong hội
+        // thoại tin nhắn tự huỷ trong khi text vẫn gửi được (#129).
+        "ttl": 0,
         "zsource": -1,
     });
     if is_group {
@@ -1098,9 +1102,11 @@ mod tests {
         assert!(grp.get("toid").is_none());
         assert!(grp.get("visibility").is_none());
         assert_eq!(grp["zsource"], -1);
+        assert_eq!(grp["ttl"], 0);
 
         let dm = send_sticker_payload(false, "1199030532497728607", 46984, 12003, 7, 1700000000000, "imei-1");
         assert_eq!(dm["cateId"], 12003);
+        assert_eq!(dm["ttl"], 0);
         assert_eq!(dm["toid"], "1199030532497728607");
         assert!(dm.get("grid").is_none());
     }

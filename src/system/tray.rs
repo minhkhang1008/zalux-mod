@@ -273,6 +273,69 @@ pub fn bake_badge(rgba: &mut [u8], size: usize, label: &str) {
     }
 }
 
+/// Vẽ icon badge overlay cho taskbar Windows (`ITaskbarList3::SetOverlayIcon`, #138):
+/// đĩa trắng viền ngoài + đĩa đỏ (#EF3838 như badge tray) + số trắng giữa khung 32×32.
+/// Trả buffer RGBA rỗng khi nhãn rỗng (không có badge).
+pub fn bake_overlay_badge(label: &str) -> Vec<u8> {
+    const S: usize = 32;
+    let mut rgba = vec![0u8; S * S * 4];
+    if label.is_empty() {
+        return rgba;
+    }
+    let c = (S as f64 - 1.0) / 2.0;
+    for y in 0..S {
+        for x in 0..S {
+            let dx = x as f64 - c;
+            let dy = y as f64 - c;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let i = (y * S + x) * 4;
+            if dist <= 15.9 {
+                rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+            if dist <= 14.2 {
+                rgba[i..i + 4].copy_from_slice(&[239, 56, 56, 255]);
+            }
+        }
+    }
+    // Số trắng giữa đĩa: chọn scale theo số ký tự để vừa khung (glyph 3×5).
+    let chars: Vec<char> = label.chars().collect();
+    let scale: usize = match chars.len() {
+        0 => 0,
+        1 => 5,
+        2 => 4,
+        _ => 2,
+    };
+    if scale > 0 {
+        let glyph_w = 3 * scale;
+        let glyph_h = 5 * scale;
+        let total_w = chars.len() * glyph_w + (chars.len() - 1) * scale;
+        let mut start_x = ((S as i64 - total_w as i64) / 2).max(0);
+        let start_y = ((S as i64 - glyph_h as i64) / 2).max(0);
+        for ch in &chars {
+            if let Some(rows) = glyph(*ch) {
+                for (ry, row_bits) in rows.iter().enumerate() {
+                    for rx in 0..3usize {
+                        if (row_bits >> (2 - rx)) & 1 == 0 {
+                            continue;
+                        }
+                        for py in 0..scale {
+                            for px in 0..scale {
+                                let x = start_x + (rx * scale + px) as i64;
+                                let y = start_y + (ry * scale + py) as i64;
+                                if x >= 0 && y >= 0 && (x as usize) < S && (y as usize) < S {
+                                    blend_pixel(&mut rgba, S, x as usize, y as usize, [255, 255, 255, 255]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            start_x += (glyph_w + scale) as i64;
+        }
+    }
+    rgba
+}
+
 /// Cỡ nguồn icon tray cho Linux SNI (chuẩn ô tray nhỏ của panel ~22-24px).
 /// Windows query `SM_CXSMICON` theo DPI nên không dùng hằng này.
 pub const TRAY_ICON_SIZE: usize = 24;
@@ -577,7 +640,11 @@ mod platform {
         if !lbl.is_empty() {
             bake_badge(&mut rgba, size, &lbl);
         }
-        let bgra = rgba_to_premultiplied_bgra(&rgba);
+        hicon_from_rgba(&rgba, size)
+    }
+
+    unsafe fn hicon_from_rgba(rgba: &[u8], size: usize) -> HICON {
+        let bgra = rgba_to_premultiplied_bgra(rgba);
 
         let mut bmi: BITMAPINFO = core::mem::zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
@@ -632,6 +699,127 @@ mod platform {
         DeleteObject(hbm_mask);
         DeleteObject(hbm_color);
         hicon
+    }
+
+    // --- Badge số chưa đọc trên taskbar (ITaskbarList3::SetOverlayIcon, #138) ---
+
+    struct MainWindowSearch {
+        pid: u32,
+        best: HWND,
+        best_area: i64,
+    }
+
+    unsafe extern "system" fn enum_main_window(hwnd: HWND, lparam: LPARAM) -> i32 {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+        };
+        let ctx = &mut *(lparam as *mut MainWindowSearch);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid != ctx.pid {
+            return 1;
+        }
+        let mut buf = [0u16; 32];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return 1;
+        }
+        let class: Vec<u16> = buf[..len as usize].to_vec();
+        let want: Vec<u16> = "Zed::Window".encode_utf16().collect();
+        if class != want {
+            return 1;
+        }
+        let mut rect: RECT = core::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let area = (rect.right - rect.left).max(0) as i64 * (rect.bottom - rect.top).max(0) as i64;
+        if area > ctx.best_area {
+            ctx.best_area = area;
+            ctx.best = hwnd;
+        }
+        1
+    }
+
+    /// Cửa sổ GPUI chính của tiến trình này: GPUI không lộ HWND qua API công khai
+    /// nên tìm bằng EnumWindows (class `Zed::Window`, visible, diện tích lớn nhất).
+    unsafe fn find_main_window_hwnd() -> HWND {
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
+        let mut ctx = MainWindowSearch {
+            pid: GetCurrentProcessId(),
+            best: ptr::null_mut(),
+            best_area: -1,
+        };
+        EnumWindows(Some(enum_main_window), &mut ctx as *mut _ as LPARAM);
+        ctx.best
+    }
+
+    fn init_taskbar_list() -> Option<windows::Win32::UI::Shell::ITaskbarList3> {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        };
+        use windows::Win32::UI::Shell::ITaskbarList3;
+        use windows::core::GUID;
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        const CLSID_TASKBARLIST: GUID = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
+        let tb: ITaskbarList3 = unsafe {
+            CoCreateInstance(&CLSID_TASKBARLIST, None, CLSCTX_INPROC_SERVER).ok()?
+        };
+        unsafe { tb.HrInit() }.ok()?;
+        Some(tb)
+    }
+
+    unsafe fn sync_taskbar_overlay(
+        taskbar: &Option<windows::Win32::UI::Shell::ITaskbarList3>,
+        applied_hwnd: &mut usize,
+        applied_label: &mut String,
+        cached_icon: &mut HICON,
+        total: i64,
+    ) {
+        let Some(tb) = taskbar else {
+            return;
+        };
+        let hwnd = find_main_window_hwnd();
+        if hwnd.is_null() {
+            return;
+        }
+        let lbl = badge_label(total);
+        let hwnd_raw = hwnd as usize;
+        if *applied_hwnd == hwnd_raw && *applied_label == lbl {
+            return;
+        }
+        if lbl != *applied_label {
+            if !cached_icon.is_null() {
+                DestroyIcon(*cached_icon);
+                *cached_icon = ptr::null_mut();
+            }
+            if !lbl.is_empty() {
+                let rgba = super::bake_overlay_badge(&lbl);
+                *cached_icon = hicon_from_rgba(&rgba, 32);
+            }
+            *applied_label = lbl.clone();
+        }
+        let hwnd_w = windows::Win32::Foundation::HWND(hwnd);
+        if lbl.is_empty() {
+            let _ = tb.SetOverlayIcon(
+                hwnd_w,
+                windows::Win32::UI::WindowsAndMessaging::HICON(ptr::null_mut()),
+                windows::core::PCWSTR::null(),
+            );
+        } else {
+            let tip = wide_nul(&lbl);
+            let _ = tb.SetOverlayIcon(
+                hwnd_w,
+                windows::Win32::UI::WindowsAndMessaging::HICON(*cached_icon),
+                windows::core::PCWSTR(tip.as_ptr()),
+            );
+        }
+        *applied_hwnd = hwnd_raw;
     }
 
     unsafe fn show_context_menu(hwnd: HWND) {
@@ -765,6 +953,19 @@ mod platform {
                 note_installed();
                 SetTimer(hwnd, TIMER_SYNC_ID, 350, None);
 
+                // Badge số chưa đọc trên nút taskbar (#138); None khi COM/ITaskbarList3 unavailable.
+                let taskbar = init_taskbar_list();
+                let mut overlay_icon: HICON = ptr::null_mut();
+                let mut overlay_hwnd_applied: usize = 0;
+                let mut overlay_label_applied = String::new();
+                sync_taskbar_overlay(
+                    &taskbar,
+                    &mut overlay_hwnd_applied,
+                    &mut overlay_label_applied,
+                    &mut overlay_icon,
+                    current_unread,
+                );
+
                 let mut msg: MSG = core::mem::zeroed();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     if msg.message == WM_TIMER && msg.wParam == TIMER_SYNC_ID {
@@ -788,6 +989,13 @@ mod platform {
                                         DestroyIcon(prev_icon);
                                     }
                                 }
+                                sync_taskbar_overlay(
+                                    &taskbar,
+                                    &mut overlay_hwnd_applied,
+                                    &mut overlay_label_applied,
+                                    &mut overlay_icon,
+                                    current_unread,
+                                );
                             }
                         }
                     }
@@ -799,6 +1007,9 @@ mod platform {
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 if !current_icon.is_null() {
                     DestroyIcon(current_icon);
+                }
+                if !overlay_icon.is_null() {
+                    DestroyIcon(overlay_icon);
                 }
             });
     }
@@ -1200,6 +1411,41 @@ mod tests {
                 assert_eq!(rgba[before..before + 4], [0, 0, 0, 0]);
             }
         }
+    }
+
+    #[test]
+    fn overlay_badge_bakes_disc_and_digits() {
+        // Nhãn rỗng -> trong suốt toàn bộ (không badge).
+        let empty = bake_overlay_badge("");
+        assert_eq!(empty.len(), 32 * 32 * 4);
+        assert!(empty.iter().all(|&b| b == 0));
+        // Nhãn số: đĩa đỏ lớn, vành trắng mỏng quanh, góc khung trong suốt.
+        let buf = bake_overlay_badge("7");
+        let reds = buf
+            .chunks_exact(4)
+            .filter(|p| p[0] == 239 && p[1] == 56 && p[2] == 56)
+            .count();
+        assert!(reds > 300, "đĩa đỏ phải chiếm phần lớn khung, đếm được {reds}");
+        assert_eq!(&buf[0..4], &[0, 0, 0, 0]);
+        let ring = (16 * 32 + 0) * 4;
+        assert_eq!(
+            &buf[ring..ring + 4],
+            &[255, 255, 255, 255],
+            "vành trắng quanh đĩa đỏ phải hiện"
+        );
+        let whites = buf
+            .chunks_exact(4)
+            .filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200)
+            .count();
+        assert!(whites > 50, "phải có nét số trắng, đếm được {whites}");
+        // "99+" vẫn vừa khung và có nét trắng.
+        let buf99 = bake_overlay_badge("99+");
+        assert_eq!(buf99.len(), 32 * 32 * 4);
+        let whites99 = buf99
+            .chunks_exact(4)
+            .filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200)
+            .count();
+        assert!(whites99 > 20, "nhãn 99+ phải vẽ được nét trắng: {whites99}");
     }
 
     #[test]

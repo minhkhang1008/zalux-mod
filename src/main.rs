@@ -31,8 +31,18 @@ use gpui::{
 };
 use gpui_component::Root;
 
-#[cfg(target_os = "macos")]
-gpui::actions!(zalux, [AppQuit, OpenSettings, CloseActiveWindow]);
+gpui::actions!(
+    zalux,
+    [
+        AppQuit,
+        QuitNow,
+        OpenSettings,
+        CloseActiveWindow,
+        MinimizeActiveWindow,
+        ZoomActiveWindow,
+        ToggleActiveWindowFullScreen
+    ]
+);
 
 fn detect_display_hz(cx: &App) -> u32 {
     cx.primary_display()
@@ -192,6 +202,198 @@ fn open_main_window(
         }
     })
     .detach();
+}
+
+#[derive(Default)]
+struct LightboxWinSlot {
+    handle: Option<WindowHandle<Root>>,
+    opening: bool,
+}
+
+/// Mở cửa sổ lightbox riêng (ảnh/video toàn cảnh như Zalo Web) và đồng bộ vòng đời
+/// theo `store.lightbox`: mở khi có lightbox, đóng + lưu hình học khi đóng.
+fn sync_lightbox_window(
+    store: &Entity<app::AppStore>,
+    slot: &Rc<RefCell<LightboxWinSlot>>,
+    cx: &mut App,
+) {
+    let open = store.read(cx).lightbox.is_some();
+    let (has, opening) = {
+        let s = slot.borrow();
+        (s.handle.is_some(), s.opening)
+    };
+    if open {
+        if has || opening {
+            return;
+        }
+        // Đánh dấu đang mở trước khi chạm vào store: notify bên dưới có thể gọi lại
+        // đồng bộ hàm này, khi đó cổng `opening` ở trên đã chặn mở trùng.
+        slot.borrow_mut().opening = true;
+        // Cửa sổ chính không được vẽ overlay lightbox dù chỉ 1 khung: bật cờ ngay lập tức.
+        if !store.read(cx).lightbox_in_window {
+            store.update(cx, |s, cx| {
+                s.lightbox_in_window = true;
+                cx.notify();
+            });
+        }
+        let saved = api::lightbox_window_bounds()
+            .filter(|&(_, _, w, h, _)| w >= 960.0 && h >= 640.0);
+        let (mut bounds, maximized) = match saved {
+            Some((x, y, w, h, max)) => (
+                Bounds::new(
+                    ui::zoom::unscaled_window_origin(x as f64, y as f64),
+                    ui::zoom::unscaled_window_size(w as f64, h as f64),
+                ),
+                max,
+            ),
+            None => (
+                Bounds::centered(
+                    None,
+                    ui::zoom::window_size(1600.0, 980.0, cx.primary_display().as_deref()),
+                    cx,
+                ),
+                false,
+            ),
+        };
+        // Điểm neo ngoài mọi màn hình (đổi máy/màn hình) -> căn giữa lại thay vì mở lạc.
+        let on_any_display = cx.displays().iter().any(|d| {
+            let b = d.bounds();
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            ox >= f32::from(b.origin.x)
+                && ox < f32::from(b.origin.x + b.size.width)
+                && oy >= f32::from(b.origin.y)
+                && oy < f32::from(b.origin.y + b.size.height)
+        });
+        if !on_any_display {
+            bounds = Bounds::centered(
+                None,
+                ui::zoom::window_size(1600.0, 980.0, cx.primary_display().as_deref()),
+                cx,
+            );
+        }
+        let window_bounds = if maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        };
+        let opts = WindowOptions {
+            window_bounds: Some(window_bounds),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Zalux".into()),
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            is_resizable: true,
+            is_minimizable: true,
+            app_id: Some("zalux-r-lightbox".to_string()),
+            window_min_size: Some(ui::zoom::unscaled_window_size(960.0, 640.0)),
+            ..Default::default()
+        };
+        let store_entity = store.clone();
+        let slot_open = slot.clone();
+        let open_task = cx.open_window(opts, move |window, cx| {
+            let store_close = store_entity.clone();
+            let slot_close = slot_open.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                save_lightbox_bounds(window);
+                {
+                    let mut s = slot_close.borrow_mut();
+                    s.handle = None;
+                    s.opening = false;
+                }
+                // Việc xoá reply/nháp khi đóng do LightboxView tự xử lý qua observer
+                // `lightbox -> None` (chỉ khi khung trả lời đang mở trong lightbox);
+                // không xoá ở đây để tránh đụng nháp của khung chat chính.
+                store_close.update(cx, |s, cx| {
+                    s.lightbox = None;
+                    s.lightbox_in_window = false;
+                    cx.notify();
+                });
+                true
+            });
+            let view =
+                cx.new(|cx| ui::lightbox::LightboxView::new(store_entity.clone(), window, cx, true));
+            cx.new(|cx| Root::new(view, window, cx))
+        });
+        let slot_spawn = slot.clone();
+        let store_flag = store.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| match open_task.await {
+            Ok(handle) => {
+                let still_open = store_flag.update(cx, |s, cx| {
+                    if s.lightbox.is_some() {
+                        s.lightbox_in_window = true;
+                        cx.notify();
+                        true
+                    } else {
+                        s.lightbox_in_window = false;
+                        cx.notify();
+                        false
+                    }
+                });
+                let mut sl = slot_spawn.borrow_mut();
+                sl.opening = false;
+                if still_open {
+                    sl.handle = Some(handle);
+                } else {
+                    drop(sl);
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            }
+            Err(err) => {
+                tracing::error!("Không thể mở cửa sổ lightbox: {err:?}");
+                slot_spawn.borrow_mut().opening = false;
+                // Đóng luôn state lightbox để observer không tự thử mở lại vô hạn;
+                // người dùng bấm lại ảnh sẽ mở lại từ đầu.
+                store_flag.update(cx, |s, cx| {
+                    s.lightbox = None;
+                    s.lightbox_in_window = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    } else {
+        let handle = {
+            let mut s = slot.borrow_mut();
+            if !s.opening {
+                s.handle.take()
+            } else {
+                None
+            }
+        };
+        if let Some(h) = handle {
+            let _ = h.update(cx, |_, window, _| {
+                save_lightbox_bounds(window);
+                window.remove_window();
+            });
+        }
+        if store.read(cx).lightbox_in_window {
+            store.update(cx, |s, cx| {
+                s.lightbox_in_window = false;
+                cx.notify();
+            });
+        }
+    }
+}
+
+fn save_lightbox_bounds(window: &mut gpui::Window) {
+    let maximized = window.is_maximized();
+    let (x, y, w, h) = match window.window_bounds() {
+        WindowBounds::Windowed(b) | WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (
+            f32::from(b.origin.x),
+            f32::from(b.origin.y),
+            f32::from(b.size.width),
+            f32::from(b.size.height),
+        ),
+    };
+    // Bỏ qua khung bất thường (cửa sổ chưa configure xong lúc đóng nhanh) để không
+    // ghi đè kích thước tốt bằng khung tí hon; lần lưu liên tục khi resize đã lo phần chính.
+    if w < 640.0 || h < 420.0 {
+        return;
+    }
+    api::save_lightbox_window_bounds(x, y, w, h, maximized);
 }
 
 #[cfg(target_os = "linux")]
@@ -557,12 +759,14 @@ fn main() {
                 KeyBinding::new("cmd-q", AppQuit, None),
                 KeyBinding::new("cmd-,", OpenSettings, None),
                 KeyBinding::new("cmd-w", CloseActiveWindow, None),
+                KeyBinding::new("cmd-m", MinimizeActiveWindow, None),
+                KeyBinding::new("ctrl-cmd-f", ToggleActiveWindowFullScreen, None),
             ]);
             cx.set_menus(vec![
                 Menu::new("Zalux").items([
                     MenuItem::action("Settings…", OpenSettings),
                     MenuItem::separator(),
-                    MenuItem::action("Quit Zalux", AppQuit),
+                    MenuItem::action("Quit Zalux", QuitNow),
                 ]),
                 Menu::new("Edit").items([
                     MenuItem::os_action("Undo", gpui_component::input::Undo, OsAction::Undo),
@@ -577,11 +781,33 @@ fn main() {
                         OsAction::SelectAll,
                     ),
                 ]),
-                Menu::new("Window").items([MenuItem::action("Close Window", CloseActiveWindow)]),
+                Menu::new("Window").items([
+                    MenuItem::action("Minimize", MinimizeActiveWindow),
+                    MenuItem::action("Zoom", ZoomActiveWindow),
+                    MenuItem::action("Enter Full Screen", ToggleActiveWindowFullScreen),
+                    MenuItem::separator(),
+                    MenuItem::action("Close Window", CloseActiveWindow),
+                ]),
             ]);
             let store_quit = store.clone();
             cx.on_action(move |_: &AppQuit, cx| {
-                store_quit.update(cx, |_, cx| {
+                let no_visible_window = cx.windows().is_empty();
+                store_quit.update(cx, |s, cx| {
+                    if no_visible_window || system::register_quit_press() {
+                        cx.emit(app::AppEvent::QuitApp);
+                    } else {
+                        let lang = s.lang();
+                        s.show_toast(
+                            i18n::t(lang, "Nhấn Cmd+Q lần nữa để thoát", "Press Cmd+Q again to quit"),
+                            false,
+                            cx,
+                        );
+                    }
+                });
+            });
+            let store_quit_now = store.clone();
+            cx.on_action(move |_: &QuitNow, cx| {
+                store_quit_now.update(cx, |_, cx| {
                     cx.emit(app::AppEvent::QuitApp);
                 });
             });
@@ -595,6 +821,64 @@ fn main() {
                     }
                 });
             });
+            cx.on_action(move |_: &MinimizeActiveWindow, cx| {
+                if let Some(win) = cx.active_window() {
+                    let _ = win.update(cx, |_, window, _| window.minimize_window());
+                }
+            });
+            cx.on_action(move |_: &ZoomActiveWindow, cx| {
+                if let Some(win) = cx.active_window() {
+                    let _ = win.update(cx, |_, window, _| window.zoom_window());
+                }
+            });
+            cx.on_action(move |_: &ToggleActiveWindowFullScreen, cx| {
+                if let Some(win) = cx.active_window() {
+                    let _ = win.update(cx, |_, window, _| window.toggle_fullscreen());
+                }
+            });
+        }
+
+        // Windows/Linux: tương đương phím tắt cửa sổ của macOS. Thu nhỏ/Phóng to/Đóng
+        // vẫn qua các nút trên titlebar tự vẽ (CSD); chỉ bổ sung phím không có sẵn trên OS.
+        #[cfg(not(target_os = "macos"))]
+        {
+            use gpui::KeyBinding;
+            cx.bind_keys([
+                KeyBinding::new("ctrl-q", AppQuit, None),
+                KeyBinding::new("ctrl-,", OpenSettings, None),
+                KeyBinding::new("f11", ToggleActiveWindowFullScreen, None),
+            ]);
+            let store_quit = store.clone();
+            cx.on_action(move |_: &AppQuit, cx| {
+                let no_visible_window = cx.windows().is_empty();
+                store_quit.update(cx, |s, cx| {
+                    if no_visible_window || system::register_quit_press() {
+                        cx.emit(app::AppEvent::QuitApp);
+                    } else {
+                        let lang = s.lang();
+                        s.show_toast(
+                            i18n::t(lang, "Nhấn Ctrl+Q lần nữa để thoát", "Press Ctrl+Q again to quit"),
+                            false,
+                            cx,
+                        );
+                    }
+                });
+            });
+            let store_settings = store.clone();
+            cx.on_action(move |_: &OpenSettings, cx| {
+                store_settings.update(cx, |s, cx| {
+                    if s.logged_in {
+                        s.settings_open = true;
+                        s.sticker_open = false;
+                        cx.notify();
+                    }
+                });
+            });
+            cx.on_action(move |_: &ToggleActiveWindowFullScreen, cx| {
+                if let Some(win) = cx.active_window() {
+                    let _ = win.update(cx, |_, window, _| window.toggle_fullscreen());
+                }
+            });
         }
 
         let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
@@ -603,6 +887,17 @@ fn main() {
         let incoming_win: Rc<RefCell<Option<WindowHandle<ui::call_window::IncomingCallWindowView>>>> =
             Rc::new(RefCell::new(None));
         let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
+        let lightbox_win: Rc<RefCell<LightboxWinSlot>> = Rc::new(RefCell::new(LightboxWinSlot::default()));
+        // Đồng bộ cửa sổ lightbox riêng theo vòng đời `store.lightbox` (#105 mở rộng):
+        // mở khi có lightbox, đóng (và lưu hình học) khi đóng.
+        {
+            let lb_slot = lightbox_win.clone();
+            let lb_store = store.clone();
+            cx.observe(&store, move |_, cx| {
+                sync_lightbox_window(&lb_store, &lb_slot, cx);
+            })
+            .detach();
+        }
 
         #[cfg(target_os = "macos")]
         {
@@ -800,9 +1095,10 @@ fn main() {
                     return;
                 }
 
-                let keep_in_tray = (hidden_closed.get()
-                    || store_closed.read(cx).shell_settings.minimize_to_tray)
-                    && system::SystemManager::tray_available();
+                let keep_in_tray = cfg!(target_os = "macos")
+                    || ((hidden_closed.get()
+                        || store_closed.read(cx).shell_settings.minimize_to_tray)
+                        && system::SystemManager::tray_available());
                 if cx.windows().is_empty() && (system::is_quitting() || !keep_in_tray) {
                     let had_sync = api::force_stop_sync_now();
                     system::mark_quitting();

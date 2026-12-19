@@ -2059,7 +2059,7 @@ pub(super) fn render_plain_text_body(
 
         let indent_px = (indent_cols as f32 * font_px * 0.36).min(max_inner_w * 0.35);
         let avail_w = (max_inner_w - indent_px).max(80.0);
-        let fit_w = super::estimate_plain_line_px(body, font_px, avail_w);
+        let fit_w = super::estimate_plain_line_px(body, font_px, avail_w, cx);
 
         let mut html = String::with_capacity(body.len() + 16);
         let mut has_url = false;
@@ -2111,8 +2111,6 @@ pub(super) fn render_plain_text_body(
                 .child(view),
         );
     }
-
-    let _ = cx;
     col.into_any_element()
 }
 

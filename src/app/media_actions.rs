@@ -107,7 +107,9 @@ pub fn load_gifs(store: Entity<AppStore>, query: String, cx: &mut App) {
 pub fn send_gif_now(store: Entity<AppStore>, gif: api::GifItem, cx: &mut App) {
     let tid = store.update(cx, |s, cx| {
         if s.is_active_group_send_locked() {
-            s.sticker_open = false;
+            if !s.sticker_keep_open {
+                s.sticker_open = false;
+            }
             cx.notify();
             return None;
         }
@@ -124,7 +126,9 @@ pub fn send_gif_now(store: Entity<AppStore>, gif: api::GifItem, cx: &mut App) {
             );
             return None;
         };
-        s.sticker_open = false;
+        if !s.sticker_keep_open {
+            s.sticker_open = false;
+        }
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
         Some(tid)
@@ -580,7 +584,9 @@ pub fn send_sticker_now(store: Entity<AppStore>, sid: i64, cat: i64, kind: i64, 
     };
     note_sticker_recent(store.clone(), sid, cat, kind, cx);
     store.update(cx, |s, cx| {
-        s.sticker_open = false;
+        if !s.sticker_keep_open {
+            s.sticker_open = false;
+        }
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
     });

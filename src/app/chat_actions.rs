@@ -952,8 +952,17 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                             if visible_active.as_deref() == Some(t.id.as_str()) {
                                 t.unread = 0;
                                 t.last_reaction = None;
-                            } else if t.last_ts == prev.last_ts && t.last_reaction.is_none() {
-                                t.last_reaction = prev.last_reaction.clone();
+                            } else {
+                                // #149: cùng mốc tin cuối mà bản chụp mới báo unread=0 (vd. server
+                                // đã nhả unread sau ACK delivered của chính Zalux) — giữ badge cục
+                                // bộ thay vì tự đánh dấu đã đọc hộ hội thoại chưa mở. Đọc trên điện
+                                // thoại vẫn xoá được qua sự kiện `clear_unreads` (cmd 504).
+                                if t.last_ts == prev.last_ts {
+                                    t.unread = t.unread.max(prev.unread);
+                                }
+                                if t.last_ts == prev.last_ts && t.last_reaction.is_none() {
+                                    t.last_reaction = prev.last_reaction.clone();
+                                }
                             }
                             if t.last_ts > prev.last_ts {
                                 api::invalidate_thread_msg_cache(&t.id);
@@ -1450,6 +1459,83 @@ fn refresh_thread_receipts_bg(
     .detach();
 }
 
+/// Loại các tin vừa xoá thành công khỏi RAM trước khi reload từ DB (#150): nếu người dùng đã
+/// cuộn lên nạp trang cũ, `merge_loaded_messages` sẽ giữ lại các trang đó — tin vừa xoá thuộc
+/// trang cũ phải được gỡ khỏi RAM tại đây, nếu không sẽ "sống lại" sau reload dù DB đã trashed.
+fn remove_deleted_from_store(
+    s: &mut AppStore,
+    gone_ids: &HashSet<String>,
+    gone_cli_ids: &HashSet<String>,
+) {
+    let before = s.messages.len();
+    s.messages
+        .retain(|m| !(gone_ids.contains(&m.id) || gone_cli_ids.contains(&m.cli_id)));
+    if s.messages.len() != before {
+        // Vô hiệu các chỉ số `usize` phụ thuộc vị trí trong `s.messages` (như nhánh WS `delete`).
+        s.selected_msgs.clear();
+        s.forward_for = None;
+        s.hovered_msg_idx = None;
+        s.msg_menu = None;
+        s.react_for = None;
+        // Đang xem đúng tin vừa xoá trong lightbox -> đóng thay vì giữ bản sao cũ.
+        if let Some(cur) = s.lightbox.as_ref().and_then(|lb| lb.current()) {
+            if gone_ids.contains(&cur.msg_id) || gone_cli_ids.contains(&cur.cli_id) {
+                s.lightbox = None;
+            }
+        }
+    }
+}
+
+/// Người dùng đã cuộn lên nạp các trang cũ hơn cửa sổ dữ liệu tươi từ DB chưa?
+fn preserves_older_pages(existing: &[api::Message], list: &[api::Message]) -> bool {
+    !existing.is_empty()
+        && !list.is_empty()
+        && existing.len() > list.len()
+        && existing
+            .first()
+            .zip(list.first())
+            .is_some_and(|(e0, l0)| e0.ts > 0 && l0.ts > 0 && e0.ts < l0.ts)
+}
+
+/// Gộp trang cũ trong RAM với cửa sổ dữ liệu tươi từ DB khi reload.
+/// Tin cũ nằm **trong** cửa sổ `[list.first.ts, ∞)` mà DB không còn trả về là tin vừa bị
+/// xoá/thu hồi ở DB — gộp lại sẽ hồi sinh trên UI (#150) nên phải bỏ. Tin thuộc các trang cũ
+/// ngoài cửa sổ (không kiểm chứng được từ `list`) vẫn giữ; tin đang gửi/thử lại (chưa có trên
+/// server) luôn giữ.
+fn merge_loaded_messages(existing: &[api::Message], list: Vec<api::Message>) -> Vec<api::Message> {
+    if !preserves_older_pages(existing, &list) {
+        return list;
+    }
+    let window_start = list.first().map(|m| m.ts).unwrap_or(i64::MAX);
+    let fresh_ids: HashSet<&str> = list
+        .iter()
+        .map(|m| m.id.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let fresh_cli: HashSet<(bool, &str)> = list
+        .iter()
+        .map(|m| (m.mine, m.cli_id.as_str()))
+        .filter(|(_, c)| !c.is_empty())
+        .collect();
+    let mut merged: Vec<api::Message> = existing
+        .iter()
+        .filter(|m| {
+            if m.pending || m.failed || m.retry_text.is_some() {
+                return true;
+            }
+            !(m.ts >= window_start
+                && !m.id.is_empty()
+                && !fresh_ids.contains(m.id.as_str())
+                && !fresh_cli.contains(&(m.mine, m.cli_id.as_str())))
+        })
+        .cloned()
+        .collect();
+    merged.extend(list);
+    dedupe_messages(&mut merged);
+    merged.sort_by_key(|m| m.ts);
+    merged
+}
+
 pub fn apply_loaded_messages(
     store: &mut AppStore,
     tid: &str,
@@ -1497,24 +1583,11 @@ pub fn apply_loaded_messages(
     }
 
     let existing = store.messages.clone();
-    let preserve_older = !existing.is_empty()
-        && !list.is_empty()
-        && existing.len() > list.len()
-        && existing
-            .first()
-            .zip(list.first())
-            .is_some_and(|(e0, l0)| e0.ts > 0 && l0.ts > 0 && e0.ts < l0.ts);
-
-    let mut final_list = if preserve_older {
-        let mut merged = existing.clone();
-        merged.extend(list);
-        dedupe_messages(&mut merged);
-        merged.sort_by_key(|m| m.ts);
-        merged
-    } else {
+    let preserve_older = preserves_older_pages(&existing, &list);
+    if !preserve_older {
         store.has_older = list.len() >= INITIAL_CHAT_LIMIT;
-        list
-    };
+    }
+    let mut final_list = merge_loaded_messages(&existing, list);
 
     // Reconnect có thể nạp lại lịch sử trước khi POST đang chờ kết nối hoàn tất.
     if !preserve_older {
@@ -2413,6 +2486,27 @@ pub fn typing_ping(store: Entity<AppStore>, cx: &mut App) {
     });
 }
 
+/// Chỉ bỏ trích dẫn, giữ nguyên nháp/đính kèm đang soạn — dùng cho nút X trên thanh
+/// quote ở khung chat chính.
+pub fn cancel_reply_only(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.reply_to = None;
+        cx.notify();
+    });
+}
+
+/// Huỷ trích dẫn/trả lời và xoá luôn nội dung đang soạn (nháp + định dạng) ở cả khung chat
+/// chính lẫn composer trong lightbox — dùng khi bấm X trên thanh quote, tắt reply trong
+/// lightbox, hoặc đóng ảnh khi đang trả lời.
+pub fn clear_reply_and_draft(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.reply_to = None;
+        s.clear_active_draft();
+        cx.emit(AppEvent::ComposerSetDraft(String::new()));
+        cx.notify();
+    });
+}
+
 pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
     let (pending, draft, rich_styles) = {
         let s = store.read(cx);
@@ -2569,6 +2663,18 @@ pub fn send_pending_with_caption(
         };
         s.show_toast(msg, false, cx);
     });
+    // #169: mention trong caption (khớp cả alias lẫn tên gốc như tin nhắn chữ).
+    let cap_members = {
+        let s = store.read(cx);
+        s.is_group_tid(&tid).then(|| {
+            let eff = s.effective_group_members_for_tid(&tid);
+            crate::app::store::members_with_alias_names(&eff, &s.user_aliases)
+        })
+    };
+    // Media layer chỉ gắn `mentionInfo` khi `desc` không rỗng (đúng ảnh mang caption).
+    let cap_mentions = cap_members
+        .as_ref()
+        .and_then(|m| build_group_mentions_json(caption.trim(), m));
 
     let sess_gen = store.read(cx).session_gen;
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<(Result<(), String>, bool)>();
@@ -2609,7 +2715,7 @@ pub fn send_pending_with_caption(
                 if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let res = api::send_file_with_options(&tid_bg, &path, &cap, pg.as_ref()).await;
+                let res = api::send_file_with_options(&tid_bg, &path, &cap, pg.as_ref(), cap_mentions.as_ref()).await;
                 let _ = done_tx.send((res, cap_attached));
             }
         } else {
@@ -2620,12 +2726,13 @@ pub fn send_pending_with_caption(
                 let tid_i = tid_bg.clone();
                 let tx_i = done_tx.clone();
                 let cancel_i = cancel_bg.clone();
+                let mi = cap_mentions.clone();
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire_owned().await;
                     if cancel_i.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
-                    let res = api::send_file_with_options(&tid_i, &path, &cap, pg.as_ref()).await;
+                    let res = api::send_file_with_options(&tid_i, &path, &cap, pg.as_ref(), mi.as_ref()).await;
                     let _ = tx_i.send((res, cap_attached));
                 }));
             }
@@ -2682,8 +2789,11 @@ pub fn send_pending_with_caption(
             let mut caption_sent = 0usize;
             for chunk in split_wire_text_chunks(&text) {
                 let tid_cap = tid.clone();
+                let mentions = cap_members
+                    .as_ref()
+                    .and_then(|m| build_group_mentions_json(&chunk, m));
                 let res = spawn_bg(async move {
-                    api::send_text(&tid_cap, &chunk).await
+                    api::send_text_full(&tid_cap, &chunk, None, mentions, None).await
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -3032,7 +3142,9 @@ pub fn send_text_payload(
         let max_existing_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
         let base_ts = now_ms().max(max_existing_ts.saturating_add(1));
         let mentions = if is_group {
-            build_group_mentions_json(&text, &effective_members)
+            let members =
+                crate::app::store::members_with_alias_names(&effective_members, &s.user_aliases);
+            build_group_mentions_json(&text, &members)
         } else {
             None
         };
@@ -3959,7 +4071,7 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
                 if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let res = api::send_file_with_options(&tid_bg, &path, "", pg.as_ref()).await;
+                let res = api::send_file_with_options(&tid_bg, &path, "", pg.as_ref(), None).await;
                 let _ = done_tx.send(res);
             }
         } else {
@@ -3975,7 +4087,7 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
                     if cancel_i.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
-                    let res = api::send_file_with_options(&tid_i, &path, "", pg.as_ref()).await;
+                    let res = api::send_file_with_options(&tid_i, &path, "", pg.as_ref(), None).await;
                     let _ = tx_i.send(res);
                 }));
             }
@@ -4869,19 +4981,20 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let total = targets.len();
-        let (ok, last_err) = spawn_bg(async move {
-            let mut ok = 0usize;
+        let (succeeded, last_err) = spawn_bg(async move {
+            let mut succeeded: Vec<(String, String)> = Vec::new();
             let mut last_err: Option<String> = None;
             for (mid, cid, owner) in targets {
                 match api::delete_for_me(&tid_bg, &mid, &cid, &owner).await {
-                    Ok(()) => ok += 1,
+                    Ok(()) => succeeded.push((mid, cid)),
                     Err(e) => last_err = Some(e),
                 }
             }
-            (ok, last_err)
+            (succeeded, last_err)
         })
         .await
-        .unwrap_or_else(|e| (0, Some(e.to_string())));
+        .unwrap_or_else(|e| (Vec::new(), Some(e.to_string())));
+        let ok = succeeded.len();
         let valid = cx.update(|cx| {
             let s = store.read(cx);
             s.logged_in && s.session_gen == sess_gen
@@ -4901,6 +5014,19 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
                 if !s.logged_in || s.session_gen != sess_gen {
                     return;
                 }
+                remove_deleted_from_store(
+                    s,
+                    &succeeded
+                        .iter()
+                        .map(|(mid, _)| mid.clone())
+                        .filter(|v| !v.is_empty())
+                        .collect(),
+                    &succeeded
+                        .iter()
+                        .map(|(_, cid)| cid.clone())
+                        .filter(|v| !v.is_empty())
+                        .collect(),
+                );
                 s.hidden_msgs_cache = hidden_cache;
                 let msg = if total > 1 {
                     if s.lang().is_en() {
@@ -5025,19 +5151,20 @@ pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let total = targets.len();
-        let (ok, last_err) = spawn_bg(async move {
-            let mut ok = 0usize;
+        let (succeeded, last_err) = spawn_bg(async move {
+            let mut succeeded: Vec<(String, String)> = Vec::new();
             let mut last_err: Option<String> = None;
             for (mid, cid, owner_uid) in targets {
                 match api::delete_for_me(&tid_bg, &mid, &cid, &owner_uid).await {
-                    Ok(()) => ok += 1,
+                    Ok(()) => succeeded.push((mid, cid)),
                     Err(e) => last_err = Some(e),
                 }
             }
-            (ok, last_err)
+            (succeeded, last_err)
         })
         .await
-        .unwrap_or_else(|e| (0, Some(e.to_string())));
+        .unwrap_or_else(|e| (Vec::new(), Some(e.to_string())));
+        let ok = succeeded.len();
         let valid = cx.update(|cx| {
             let s = store.read(cx);
             s.logged_in && s.session_gen == sess_gen
@@ -5057,6 +5184,19 @@ pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 if !s.logged_in || s.session_gen != sess_gen {
                     return;
                 }
+                remove_deleted_from_store(
+                    s,
+                    &succeeded
+                        .iter()
+                        .map(|(mid, _)| mid.clone())
+                        .filter(|v| !v.is_empty())
+                        .collect(),
+                    &succeeded
+                        .iter()
+                        .map(|(_, cid)| cid.clone())
+                        .filter(|v| !v.is_empty())
+                        .collect(),
+                );
                 s.hidden_msgs_cache = hidden_cache;
                 let msg = if total > 1 {
                     if s.lang().is_en() {
@@ -8168,6 +8308,9 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
         }
         s.close_popovers();
         s.hovered_msg_idx = None;
+        // Lightbox luôn là cửa sổ riêng: bật cờ ngay lập tức để cửa sổ chính không
+        // vẽ overlay trong 1-2 khung đầu (gây nháy) trước khi cửa sổ riêng hiện ra.
+        s.lightbox_in_window = true;
         s.lightbox = Some(LightboxState { items, index });
         cx.notify();
         let need_hydrate = s.logged_in && !active_tid.is_empty() && cached_media.is_empty();
@@ -8206,6 +8349,7 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
                             }
                         }
                         if merged.len() > lb.items.len() {
+                            s.lightbox_in_window = true;
                             s.lightbox = Some(LightboxState {
                                 items: merged,
                                 index: new_idx,
@@ -8338,6 +8482,53 @@ mod pending_text_tests {
             })),
             ..Default::default()
         }
+    }
+
+    fn msg(id: &str, ts: i64) -> api::Message {
+        api::Message {
+            id: id.into(),
+            text: format!("tin {id}"),
+            ts,
+            kind: "webchat".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn merge_drops_deleted_message_inside_fresh_window_but_keeps_older_pages() {
+        // RAM đang giữ trang cũ (đã cuộn lên) + tin vừa xoá nằm trong cửa sổ dữ liệu tươi.
+        let pending = api::Message {
+            id: String::new(),
+            cli_id: "p1".into(),
+            ts: 960,
+            pending: true,
+            mine: true,
+            ..Default::default()
+        };
+        let existing = vec![
+            msg("old1", 100),
+            msg("keep", 850),
+            msg("new1", 900),
+            msg("del", 950),
+            pending,
+        ];
+        // DB tươi không còn tin "del" (đã trashed), cửa sổ bắt đầu ở ts=900.
+        let fresh = vec![msg("new1", 900), msg("new2", 1000)];
+        let merged = merge_loaded_messages(&existing, fresh);
+        let ids: Vec<&str> = merged.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["old1", "keep", "new1", "", "new2"]);
+        assert!(
+            merged.iter().any(|m| m.pending),
+            "tin đang gửi phải được giữ"
+        );
+    }
+
+    #[test]
+    fn merge_without_older_pages_returns_fresh_list_unchanged() {
+        let existing = vec![msg("a", 900)];
+        let fresh = vec![msg("a", 900), msg("b", 1000)];
+        let merged = merge_loaded_messages(&existing, fresh);
+        assert_eq!(merged.len(), 2);
     }
 
     #[test]
@@ -8477,6 +8668,23 @@ mod mention_tests {
         assert_eq!(arr[1]["uid"], "222");
         assert_eq!(arr[1]["type"], 0);
         assert_eq!(arr[1]["len"], "@Nguyễn Toàn".encode_utf16().count());
+    }
+
+    #[test]
+    fn alias_and_real_name_mentions_both_resolve_to_member_uid() {
+        let members = vec![GroupMember {
+            uid: "333".into(),
+            name: "Bảo Uyên Misa".into(),
+            ..Default::default()
+        }];
+        let aliases = std::collections::HashMap::from([("333".to_string(), "Bảo Uyên Misa D-1616".to_string())]);
+        let all = crate::app::store::members_with_alias_names(&members, &aliases);
+        // Alias dài hơn tên gốc: phải khớp trọn alias, không cắt ở tên gốc.
+        let res = build_group_mentions_json("@Bảo Uyên Misa D-1616 ơi", &all).expect("alias mention");
+        assert_eq!(res[0]["uid"], "333");
+        assert_eq!(res[0]["len"], "@Bảo Uyên Misa D-1616".encode_utf16().count());
+        let res = build_group_mentions_json("@Bảo Uyên Misa ơi", &all).expect("real-name mention");
+        assert_eq!(res[0]["len"], "@Bảo Uyên Misa".encode_utf16().count());
     }
 
     #[test]

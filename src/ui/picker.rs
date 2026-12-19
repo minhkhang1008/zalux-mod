@@ -1794,7 +1794,7 @@ impl PickerView {
     ) -> AnyElement {
         let q = query.to_lowercase();
         let filtering = !q.is_empty();
-        let all_rows = api::zalo_emoji_rows(entries);
+        let all_rows = api::emoji_picker_rows(entries);
         let cols: usize = if big { 11 } else { 8 };
 
         // Chỉ dùng bộ emoji sprite Zalo — khi đang nạp lần đầu hiện trạng thái chờ (không trộn font hệ thống).
@@ -1817,6 +1817,7 @@ impl PickerView {
             .filter(|(idx, code, _)| {
                 if filtering {
                     code.to_lowercase().contains(&q)
+                        || api::emoji_search_keywords(code).is_some_and(|kw| kw.contains(&q))
                 } else if let Some(grp) = self.emoji_group_filter {
                     api::emoji_group_label(*idx) == grp
                 } else {
@@ -1945,6 +1946,16 @@ impl PickerView {
             }
         }
 
+        // Chỉ dựng và giải mã các hàng nằm trong/gần vùng nhìn thấy của `body_scroll`
+        // (quy đổi về logical design pixels qua `logical(...)` để luôn khớp ở mọi mức UI Zoom,
+        // overscan -260..+380px): mở tab "Tất cả" (~1.775 emoji) chỉ nạp ~100–140 ô trên màn hình.
+        let scroll_y = (-logical(self.body_scroll.offset().y)).max(0.0);
+        let viewport_h = logical(self.body_scroll.bounds().size.height).max(360.0);
+        let win_top = (scroll_y - 260.0).max(0.0);
+        let win_bot = scroll_y + viewport_h + 380.0;
+        const ROW_STRIDE_PX: f32 = 36.0; // h(34) + gap(2)
+        let mut y_cursor: f32 = if filtering { 0.0 } else { 42.0 };
+
         for (sec_idx, (label, items)) in sections.into_iter().enumerate() {
             let mut sec_wrap = div().flex().flex_col().gap(px(5.0)).w_full();
             if !filtering && !label.is_empty() {
@@ -1955,9 +1966,16 @@ impl PickerView {
                         .text_color(pal.muted)
                         .child(label),
                 );
+                y_cursor += 23.0;
             }
             let mut grid = div().flex().flex_col().gap(px(2.0)).w_full();
             for (row_idx, chunk) in items.chunks(cols).enumerate() {
+                let row_y = y_cursor;
+                y_cursor += ROW_STRIDE_PX;
+                if !emoji_row_in_window(row_y, ROW_STRIDE_PX, win_top, win_bot) {
+                    grid = grid.child(div().w_full().h(px(34.0)));
+                    continue;
+                }
                 let mut row = div().flex().items_center().gap(px(2.0)).w_full();
                 for (c_idx, (_orig_idx, code, pos)) in chunk.iter().enumerate() {
                     let cell_img = request_emoji_for_store(&self.store, pos, cx);
@@ -2011,6 +2029,7 @@ impl PickerView {
                 }
                 grid = grid.child(row);
             }
+            y_cursor += 8.0;
             sec_wrap = sec_wrap.child(grid);
             col = col.child(sec_wrap);
         }
@@ -2521,6 +2540,9 @@ impl Render for PickerView {
                         .w_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.body_scroll)
+                        .when(tab == 1, |el| {
+                            el.on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                        })
                         .p(px(10.0))
                         .child(body_content),
                 )
@@ -2547,9 +2569,22 @@ impl Render for PickerView {
     }
 }
 
+#[inline]
+fn emoji_row_in_window(row_y: f32, row_h: f32, win_top: f32, win_bot: f32) -> bool {
+    row_y + row_h >= win_top && row_y <= win_bot
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emoji_row_window_filters_offscreen_rows_cleanly() {
+        assert!(emoji_row_in_window(42.0, 36.0, 0.0, 740.0));
+        assert!(emoji_row_in_window(730.0, 36.0, 0.0, 740.0));
+        assert!(!emoji_row_in_window(900.0, 36.0, 0.0, 740.0));
+        assert!(!emoji_row_in_window(10.0, 36.0, 200.0, 900.0));
+    }
 
     #[test]
     fn picker_dimensions_expand_when_big() {

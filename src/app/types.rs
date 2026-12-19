@@ -2724,6 +2724,17 @@ pub struct MsgDetailState {
     pub error: Option<String>,
 }
 
+/// Hộp thoại xem trước nhóm từ link mời `zalo.me/g/...` (#122).
+#[derive(Clone)]
+pub struct GroupLinkPreviewState {
+    /// Link gốc đã bấm (để tham gia/sao chép).
+    pub link: String,
+    pub loading: bool,
+    pub joining: bool,
+    pub info: Option<api::GroupLinkInfo>,
+    pub error: Option<String>,
+}
+
 pub fn is_video_media_url(url: &str) -> bool {
     let low = url.trim().to_ascii_lowercase();
     if low.is_empty() {

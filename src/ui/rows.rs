@@ -559,6 +559,43 @@ pub fn build_rows(messages: &[Message], is_group: bool) -> Vec<Row> {
             continue;
         }
 
+        // Gom chuỗi tin E2EE liên tiếp cùng ngày thành MỘT hàng pill (#105):
+        // hội thoại đồng bộ từ điện thoại có thể chứa hàng chục placeholder khoá,
+        // không kéo dài bong bóng trùng lặp cho từng tin.
+        if !m.hidden
+            && !matches!(m.kind.as_str(), "recall" | "chat.undo")
+            && crate::api::is_e2ee_message(m)
+        {
+            let mut run = vec![i];
+            let mut j = i;
+            while j + 1 < messages.len() {
+                let n = &messages[j + 1];
+                if n.hidden
+                    || matches!(n.kind.as_str(), "recall" | "chat.undo")
+                    || day_of(n.ts) != day_of(m.ts)
+                    || !crate::api::is_e2ee_message(n)
+                {
+                    break;
+                }
+                run.push(j + 1);
+                j += 1;
+            }
+            push_dividers(&mut out, messages, i, j, prev_end_ts);
+            out.push(Row::Msg {
+                idx: j,
+                run,
+                mine,
+                system: false,
+                show_avatar: false,
+                show_sender: false,
+                first_of_group: true,
+                last_of_group: true,
+            });
+            prev_end_ts = messages[j].ts;
+            i = j + 1;
+            continue;
+        }
+
         if m.sticker.is_some() {
             // Gom cụm sticker: cùng người gửi, cùng ngày, cách nhau < 60s.
             let mut run = vec![i];
@@ -779,6 +816,39 @@ mod tests {
         let rows = build_rows(&list, false);
         assert_eq!(rows[0], Row::Day { ts: 1_700_000_000_000 });
         assert_eq!(rows_msg_indices(&rows), vec![0]);
+    }
+
+    #[test]
+    fn e2ee_lien_tiep_gom_thanh_mot_hang_pill() {
+        let t0 = 1_700_000_100_000;
+        let mut e2ee = |ts: i64, mine: bool| {
+            let mut m = msg(ts, mine, "A", "");
+            m.raw = r#"{"e2eeStatus":1}"#.into();
+            m
+        };
+        let list = vec![
+            msg(t0, false, "A", "trước"),
+            e2ee(t0 + 1_000, false),
+            e2ee(t0 + 2_000, false),
+            e2ee(t0 + 3_000, true),
+            msg(t0 + 4_000, false, "A", "sau"),
+        ];
+        let rows = build_rows(&list, false);
+        // Ba tin E2EE liên tiếp (kể cả khác người gửi) -> đúng một hàng pill.
+        assert_eq!(rows_msg_indices(&rows), vec![0, 3, 4]);
+        let pill = rows
+            .iter()
+            .find(|r| matches!(r, Row::Msg { idx: 3, .. }))
+            .unwrap();
+        assert!(matches!(
+            pill,
+            Row::Msg {
+                run,
+                show_avatar: false,
+                show_sender: false,
+                ..
+            } if run.as_slice() == [1, 2, 3]
+        ));
     }
 
     #[test]

@@ -657,7 +657,7 @@ fn compute_mention_candidates(
         || "mọi người".contains(&ql)
         || (!q_ascii.is_empty() && "moi nguoi".contains(&q_ascii));
 
-    // Khớp theo tên gốc hoặc alias; văn bản chèn luôn là tên gốc.
+    // Khớp theo tên gốc hoặc alias; văn bản chèn là alias (giống Zalo gốc), không có alias thì tên gốc.
     let alias_of = |m: &api::GroupMember| crate::app::store::alias_lookup(aliases, &m.uid, &m.global);
     let matches = |s: &str| {
         s.to_lowercase().contains(&ql) || (!q_ascii.is_empty() && fold_vi_ascii(s).contains(&q_ascii))
@@ -690,6 +690,16 @@ fn compute_mention_candidates(
         });
     }
     list.truncate(7);
+    let list: Vec<api::GroupMember> = list
+        .into_iter()
+        .map(|m| match alias_of(&m) {
+            Some(a) => api::GroupMember {
+                name: a.to_string(),
+                ..m
+            },
+            None => m,
+        })
+        .collect();
     if !include_ai && !include_all && list.is_empty() {
         None
     } else {
@@ -731,7 +741,8 @@ fn sync_editor_decorations(
         let tid = s.active.as_deref().unwrap_or_default();
         let is_group = s.is_group_tid(tid);
         let members = if is_group && s.draft.contains('@') {
-            s.effective_group_members_for_tid(tid)
+            let eff = s.effective_group_members_for_tid(tid);
+            crate::app::store::members_with_alias_names(&eff, &s.user_aliases)
         } else {
             Vec::new()
         };
@@ -823,6 +834,9 @@ pub struct ComposerView {
     attach_menu_gen: u64,
     attach_menu_closed_at: Option<Instant>,
     suppress_change: bool,
+    /// Composer này thuộc cửa sổ lightbox riêng (true) hay cửa sổ chính (false):
+    /// chỉ xử lý ComposerInsertText/FocusComposer khi khớp `store.lightbox_in_window`.
+    in_lightbox_window: bool,
     mention_sel_idx: usize,
     mention_last_query: String,
     mention_dismissed_at: Option<usize>,
@@ -831,7 +845,7 @@ pub struct ComposerView {
 }
 
 impl ComposerView {
-    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>, in_lightbox_window: bool) -> Self {
         let (send_on_enter, lang, init_draft, fmt_open) = {
             let s = store.read(cx);
             (
@@ -951,8 +965,12 @@ impl ComposerView {
         subs.push(cx.subscribe_in(
             &store,
             window,
-            move |this, store, ev: &AppEvent, window, cx| match ev {
-                AppEvent::ComposerInsertText(text) => {
+            move |this, store, ev: &AppEvent, window, cx| {
+                // Hai ComposerView (chính + lightbox) cùng subscribe store: chỉ composer
+                // thuộc cửa sổ đang sở hữu picker/focus mới chèn emoji và nhận focus.
+                let active_window = this.in_lightbox_window == store.read(cx).lightbox_in_window;
+                match ev {
+                AppEvent::ComposerInsertText(text) if active_window => {
                     if store.read(cx).is_active_group_send_locked() {
                         return;
                     }
@@ -981,7 +999,8 @@ impl ComposerView {
                 }
                 AppEvent::ComposerSetDraft(text) => {
                     let s = store.read(cx);
-                    let members = s.effective_group_members_for_tid(s.active.as_deref().unwrap_or_default());
+                    let eff = s.effective_group_members_for_tid(s.active.as_deref().unwrap_or_default());
+                    let members = crate::app::store::members_with_alias_names(&eff, &s.user_aliases);
                     this.sync_committed_from_draft(text, &members);
                     this.mention_dismissed_at = None;
                     this.mention_sel_idx = 0;
@@ -1005,18 +1024,20 @@ impl ComposerView {
                     this.suggest_kw_last = None;
                     cx.notify();
                 }
-                AppEvent::FocusComposer => {
+                AppEvent::FocusComposer if active_window => {
                     if !store.read(cx).is_active_group_send_locked() {
                         this.focus_draft(window, cx);
                     }
                 }
                 _ => {}
+                }
             },
         ));
 
         Self {
             store,
             draft_input,
+            in_lightbox_window,
             dismissed_picker_tab: None,
             show_symbols: false,
             suggested_stickers: Vec::new(),
@@ -1617,22 +1638,32 @@ impl ComposerView {
                     .hover(move |s| s.bg(pal.surface3))
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        let clear = this.store.update(cx, |s, cx| {
-                            let prev_name = s.active.as_deref().and_then(|tid| {
-                                chat_actions::resolve_reply_mention_name(s, tid, s.reply_to.as_ref()?)
-                            });
-                            let untouched = prev_name.is_some_and(|name| s.draft.trim() == format!("@{name}"));
-                            s.reply_to = None;
-                            if !untouched {
-                                s.sync_active_draft(chat_actions::now_ms());
-                            }
-                            cx.notify();
-                            untouched
-                        });
-                        if clear {
-                            this.set_draft_and_focus(String::new(), window, cx);
-                        } else {
+                        if this.in_lightbox_window {
+                            chat_actions::clear_reply_and_draft(this.store.clone(), cx);
                             this.focus_draft(window, cx);
+                        } else {
+                            let clear = this.store.update(cx, |s, cx| {
+                                let prev_name = s.active.as_deref().and_then(|tid| {
+                                    chat_actions::resolve_reply_mention_name(
+                                        s,
+                                        tid,
+                                        s.reply_to.as_ref()?,
+                                    )
+                                });
+                                let untouched = prev_name
+                                    .is_some_and(|name| s.draft.trim() == format!("@{name}"));
+                                s.reply_to = None;
+                                if !untouched {
+                                    s.sync_active_draft(chat_actions::now_ms());
+                                }
+                                cx.notify();
+                                untouched
+                            });
+                            if clear {
+                                this.set_draft_and_focus(String::new(), window, cx);
+                            } else {
+                                this.focus_draft(window, cx);
+                            }
                         }
                     }))
                     .child(icon(IconKind::Close, 14.0, pal.muted)),
@@ -2009,12 +2040,8 @@ impl ComposerView {
             let item_pos = idx + usize::from(include_ai) + usize::from(include_all);
             let is_sel = selected_idx == item_pos;
             let mname = m.name.clone();
-            // Alias chỉ cho nhãn; `next_draft` giữ tên gốc.
-            let label = self
-                .store
-                .read(cx)
-                .alias_of(&m.uid, &m.global)
-                .map_or_else(|| m.name.clone(), str::to_string);
+            // `compute_mention_candidates` đã đổi `name` sang alias nếu có.
+            let label = m.name.clone();
             let next_draft = splice_accepted_mention(draft, at_pos, caret, &mname);
             let mut row = div()
                 .id(SharedString::from(format!("mn-{idx}-{}", m.uid)))
@@ -2853,14 +2880,24 @@ impl ComposerView {
                             .take()
                             .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(400))
                         {
+                            // Picker đang thuộc cửa sổ này thì đóng; đang thuộc cửa sổ kia
+                            // thì chuyển picker sang cửa sổ vừa bấm thay vì đóng mất.
+                            let owned_here = this.store.read(cx).picker_in_lightbox
+                                == this.in_lightbox_window;
                             this.store.update(cx, |s, cx| {
-                                if s.sticker_open {
+                                s.picker_in_lightbox = this.in_lightbox_window;
+                                if owned_here && s.sticker_open {
                                     s.sticker_open = false;
-                                    cx.notify();
                                 }
+                                cx.notify();
                             });
                         } else {
                             let cur_tab = this.store.read(cx).pick_tab;
+                            // Gắn picker vào đúng cửa sổ đang mở nó (chính hay lightbox).
+                            this.store.update(cx, |s, cx| {
+                                s.picker_in_lightbox = this.in_lightbox_window;
+                                cx.notify();
+                            });
                             media_actions::open_picker(this.store.clone(), cur_tab, cx);
                         }
                     }))

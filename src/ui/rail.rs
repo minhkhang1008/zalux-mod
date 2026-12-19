@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use gpui::AnimationExt as _;
 use crate::ui::zoom::px;
 use gpui::{AnyElement, App, Entity, SharedString, Window, div};
 use gpui_component::tooltip::Tooltip;
@@ -470,8 +471,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     );
 
     // Dưới cùng: nút Thiết lập Zalux (42×42 bo 11px)
-    // Khi có phiên bản mới: hiện chấm tròn tinh tế 8px góc trên-phải (viền cắt trùng nền rail),
-    // bấm vào sẽ nhảy thẳng tới tab Hệ thống để cập nhật ngay.
+    // Khi có phiên bản mới: chấm accent 9px góc trên-phải với quầng sáng nhấp nháy lan tỏa
+    // để nổi bật từ xa; hover hiện tooltip phiên bản mới, bấm vào nhảy thẳng tab Hệ thống.
     let st_settings = store.clone();
     let settings_tooltip: SharedString = match update_version.as_deref() {
         Some(ver) if has_update_notice => {
@@ -575,10 +576,33 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 .top(px(5.0))
                 .right(px(5.0))
                 .size(px(9.0))
-                .rounded_full()
-                .bg(dot_color)
-                .border_2()
-                .border_color(pal.rail),
+                .child(
+                    div()
+                        .absolute()
+                        .rounded_full()
+                        .bg(dot_color)
+                        .with_animation(
+                            ("rail-update-halo", 0u64),
+                            gpui::Animation::new(Duration::from_millis(1500)).repeat(),
+                            |el, d| {
+                                let grow = d * 11.0;
+                                el.w(px(9.0 + grow))
+                                    .h(px(9.0 + grow))
+                                    .left(px(-grow / 2.0))
+                                    .top(px(-grow / 2.0))
+                                    .opacity((1.0 - d) * 0.55)
+                            },
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .size(px(9.0))
+                        .rounded_full()
+                        .bg(dot_color)
+                        .border_2()
+                        .border_color(pal.rail),
+                ),
         );
     }
 

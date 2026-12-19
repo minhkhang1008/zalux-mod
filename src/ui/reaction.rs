@@ -351,6 +351,7 @@ pub fn render_reaction_pills(
     msg: &api::Message,
     is_hovered: bool,
     pal: Palette,
+    large: bool,
     cx: &mut App,
 ) -> Option<(AnyElement, bool)> {
     let can_react = can_send_reaction(msg);
@@ -506,12 +507,14 @@ pub fn render_reaction_pills(
                 .into()
             });
 
+        let pill_glyph = if large { 16.0 } else { 14.0 };
+        let pill_text = if large { 12.0 } else { 11.0 };
         for code in previews {
-            pill = pill.child(render_reaction_glyph_for_store(store, &code, 14.0, cx));
+            pill = pill.child(render_reaction_glyph_for_store(store, &code, pill_glyph, cx));
         }
         pill = pill.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(pill_text))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if has_my_react {
                     pal.accent_fg
@@ -551,9 +554,11 @@ pub fn render_reaction_pills(
             pal.border_strong
         };
 
+        let quick_size = if large { 30.0 } else { 23.0 };
+        let quick_glyph = if large { 17.0 } else { 13.5 };
         let quick_btn = div()
             .id(btn_id)
-            .size(px(23.0))
+            .size(px(quick_size))
             .rounded_full()
             .bg(btn_bg)
             .border_1()
@@ -586,7 +591,7 @@ pub fn render_reaction_pills(
                     cx.notify();
                 });
             })
-            .child(render_reaction_glyph_for_store(store, &quick_code, 13.5, cx));
+            .child(render_reaction_glyph_for_store(store, &quick_code, quick_glyph, cx));
 
         let mut quick_anchor = div()
             .relative()

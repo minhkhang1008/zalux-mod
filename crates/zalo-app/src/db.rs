@@ -3041,6 +3041,33 @@ fn merge_call_content(old: &str, new: &str) -> String {
         )
     }
 
+    /// Ghi đè giờ của tin đã lưu bằng giờ máy chủ. Tin tự gửi được lưu tạm theo đồng hồ máy
+    /// này, lệch với giờ mà người nhận thấy. CHỈ gọi với `ts` đến từ máy chủ (WS / lịch sử).
+    /// Trả `true` nếu có tin được sửa.
+    pub fn adopt_server_ts(&self, thread_id: &str, msg_id: Option<&str>, ts: i64) -> bool {
+        let Some(mid) = valid_msg_id(msg_id) else {
+            return false;
+        };
+        // Chỉ nhận mốc mili-giây hợp lý, tránh ghi đè bằng 0 hoặc giá trị tính theo giây.
+        if ts < 1_000_000_000_000 {
+            return false;
+        }
+        let Ok(conn) = self.lock() else {
+            return false;
+        };
+        let changed = conn
+            .execute(
+                "UPDATE messages SET ts = ?1 WHERE thread_id = ?2 AND msg_id = ?3 AND ts <> ?1",
+                rusqlite::params![ts, thread_id, mid],
+            )
+            .unwrap_or(0);
+        let _ = conn.execute(
+            "UPDATE conversations SET last_ts = ?1 WHERE id = ?2 AND last_msg_id = ?3 AND last_ts <> ?1",
+            rusqlite::params![ts, thread_id, mid],
+        );
+        changed > 0
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn cache_message_inner(
         &self,
@@ -3875,6 +3902,177 @@ fn merge_call_content(old: &str, new: &str) -> String {
     /// Toàn bộ uid → tên đã biết (dùng cho `history.reaction_users`).
     pub fn user_names(&self) -> std::collections::HashMap<String, String> {
         self.with_read(user_names_from_conn).unwrap_or_default()
+    }
+
+    /// Tin nhắn có trích dẫn (quote) tới `msg_id`/`cli_msg_id` cho trước trong hội thoại,
+    /// gom đệ quy cả reply lồng nhau rồi sắp xếp cũ→mới (tối đa 50) — phục vụ danh sách
+    /// phản hồi liên quan ở lightbox.
+    /// Khớp theo chuỗi trong JSON `content` đã nhúng quote (`"msgId":"…"` / `"cliMsgId":"…"`).
+    pub fn messages_quoting(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+    ) -> Result<Vec<Value>, String> {
+        let thread_id = thread_id.trim();
+        let root_msg = msg_id.trim();
+        let root_cli = cli_msg_id.trim();
+        let mut frontier: Vec<String> = Vec::new();
+        for id in [root_msg, root_cli] {
+            if !id.is_empty() && id != "0" && !frontier.iter().any(|x| x == id) {
+                frontier.push(id.to_string());
+            }
+        }
+        if thread_id.is_empty() || frontier.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_read(|conn| -> Result<Vec<Value>, String> {
+            let mut deleted = deleted_msg_ids_from_conn(conn, thread_id);
+            if let Ok(g) = self.deleted_ids.lock() {
+                for k in g.iter() {
+                    deleted.insert(k.clone());
+                }
+            }
+            let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut next_seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            next_seen_ids.insert(root_msg.to_string());
+            next_seen_ids.insert(root_cli.to_string());
+            let mut collected: Vec<(
+                String,
+                String,
+                String,
+                String,
+                i64,
+                String,
+                String,
+                String,
+                String,
+                bool,
+                bool,
+            )> = Vec::new();
+            let mut depth = 0usize;
+            while !frontier.is_empty() && depth < 8 && collected.len() < 50 {
+                depth += 1;
+                let mut patterns: Vec<String> = Vec::new();
+                for id in &frontier {
+                    for key in ["msgId", "cliMsgId", "qmsgId", "globalMsgId"] {
+                        patterns.push(format!("%\"{key}\":\"{id}\"%"));
+                        patterns.push(format!("%\"{key}\": \"{id}\"%"));
+                    }
+                }
+                if patterns.is_empty() {
+                    break;
+                }
+                let cond = patterns
+                    .iter()
+                    .map(|_| "content LIKE ?")
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                let sql = format!(
+                    "SELECT direction, text, sender, COALESCE(sender_uid,''), ts, msg_type, content, \
+                            COALESCE(msg_id,''), COALESCE(cli_msg_id,''), COALESCE(hidden,0), COALESCE(trashed,0) \
+                     FROM messages WHERE thread_id = ?1 AND ({cond}) ORDER BY ts DESC LIMIT 200"
+                );
+                let mut wide = true;
+                let mut stmt = match conn.prepare_cached(&sql) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        wide = false;
+                        let sql2 = sql
+                            .replace("COALESCE(sender_uid,''),", "'',")
+                            .replace("COALESCE(hidden,0), COALESCE(trashed,0)", "0, 0");
+                        conn.prepare_cached(&sql2).map_err(|e| e.to_string())?
+                    }
+                };
+                let mut params: Vec<String> = vec![thread_id.to_string()];
+                for p in &patterns {
+                    params.push(p.clone());
+                }
+                let refs: Vec<&dyn rusqlite::ToSql> =
+                    params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(refs.iter()), |r| {
+                        let sender_uid: String = if wide {
+                            r.get::<_, String>(3).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let hidden: bool = wide && r.get::<_, i64>(9).unwrap_or(0) == 1;
+                        let trashed: bool = wide && r.get::<_, i64>(10).unwrap_or(0) == 1;
+                        Ok((
+                            r.get::<_, String>(0).unwrap_or_default(),
+                            r.get::<_, String>(1).unwrap_or_default(),
+                            r.get::<_, String>(2).unwrap_or_default(),
+                            sender_uid,
+                            r.get::<_, i64>(4).unwrap_or(0),
+                            r.get::<_, String>(5).unwrap_or_default(),
+                            r.get::<_, String>(6).unwrap_or_default(),
+                            r.get::<_, String>(7).unwrap_or_default(),
+                            r.get::<_, String>(8).unwrap_or_default(),
+                            hidden,
+                            trashed,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                drop(stmt);
+                let mut next_frontier: Vec<String> = Vec::new();
+                for row in rows {
+                    let (dir, text, sender, sender_uid, ts, msg_type, content, mid, cid, hidden, trashed) =
+                        row;
+                    if trashed {
+                        continue;
+                    }
+                    let is_root = (!root_msg.is_empty() && mid == root_msg)
+                        || (!root_cli.is_empty() && cid == root_cli);
+                    if is_root || is_deleted(&deleted, &mid, &cid) {
+                        continue;
+                    }
+                    let dedupe_key = format!("{mid}|{cid}|{ts}|{text}");
+                    if !seen_keys.insert(dedupe_key) {
+                        continue;
+                    }
+                    if !mid.is_empty() && next_seen_ids.insert(mid.clone()) {
+                        next_frontier.push(mid.clone());
+                    }
+                    if !cid.is_empty() && next_seen_ids.insert(cid.clone()) {
+                        next_frontier.push(cid.clone());
+                    }
+                    collected.push((
+                        dir, text, sender, sender_uid, ts, msg_type, content, mid, cid, hidden,
+                        trashed,
+                    ));
+                    if collected.len() >= 50 {
+                        break;
+                    }
+                }
+                frontier = next_frontier;
+            }
+            collected.sort_by_key(|r| r.4);
+            let mut out: Vec<Value> = Vec::new();
+            for (dir, text, sender, sender_uid, ts, msg_type, content, mid, cid, hidden, _trashed) in
+                collected
+            {
+                out.push(serde_json::json!({
+                    "from": dir,
+                    "text": text,
+                    "sender": sender,
+                    "senderUid": sender_uid,
+                    "ts": ts,
+                    "msg_type": msg_type,
+                    "content": content,
+                    "msgId": mid,
+                    "cliMsgId": cid,
+                    "hidden": hidden,
+                }));
+                if out.len() >= 50 {
+                    break;
+                }
+            }
+            Ok(out)
+        })
+        .flatten()
     }
 
     pub fn history(
@@ -7557,6 +7755,26 @@ fn merge_call_content(old: &str, new: &str) -> String {
         );
     }
 
+    /// `msg_id` toàn cục lớn nhất của tin nhắn **của mình** trong hội thoại có `ts <= mốc cho trước`.
+    /// Receipt delivered/seen dạng chỉ có `ts` (không kèm msgId — #151) được quy đổi qua mốc này
+    /// để ghi watermark bền vào `conv_msg_status` thay vì chỉ cập nhật RAM tức thời.
+    pub fn max_own_msg_id_at_or_before(&self, thread_id: &str, ts: i64) -> i64 {
+        if thread_id.trim().is_empty() || ts <= 0 {
+            return 0;
+        }
+        self.with_read(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(MAX(CAST(msg_id AS INTEGER)), 0) FROM messages
+                 WHERE thread_id = ?1 AND direction = 'me' AND ts <= ?2
+                   AND msg_id IS NOT NULL AND msg_id != '' AND msg_id != '0'",
+                rusqlite::params![thread_id.trim(), ts],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+        })
+        .unwrap_or(0)
+    }
+
     /// Danh sách watermark `(uid, seen_msg_id, deliver_msg_id, updated_ts)` đã lưu của hội thoại.
     pub fn list_msg_status(&self, thread_id: &str) -> Vec<(String, i64, i64, i64)> {
         self.with_read(|conn| {
@@ -10613,6 +10831,101 @@ mod tests {
     }
 
     #[test]
+    fn messages_quoting_finds_replies_by_msg_and_cli_id() {
+        let dir = TempDir::new("quoting-find");
+        let db = Db::open(&dir.0).expect("open db");
+        // Tin ảnh gốc (mục tiêu) + tin trả lời trích dẫn nó + tin không liên quan + khác hội thoại.
+        db.cache_message("t1", "them", "An", "[Ảnh]", 1000, Some("m1"), Some("c1"), "chat.photo", "");
+        db.cache_message(
+            "t1",
+            "them",
+            "Bình",
+            "ảnh này đẹp quá",
+            2000,
+            Some("m2"),
+            Some("c2"),
+            "webchat",
+            r#"{"text":"ảnh này đẹp quá","quote":{"msgId":"m1","cliMsgId":"c1"}}"#,
+        );
+        db.cache_message("t1", "me", "Tôi", "cảm ơn bạn", 3000, Some("m3"), Some("c3"), "webchat", r#"{"text":"cảm ơn bạn","quote":{"msgId": "m1"}}"#);
+        db.cache_message("t1", "them", "An", "tin thường", 4000, Some("m4"), Some("c4"), "webchat", "");
+        db.cache_message("t2", "them", "An", "chỗ khác", 5000, Some("m5"), Some("c5"), "webchat", r#"{"quote":{"msgId":"m1"}}"#);
+
+        let by_msg = db.messages_quoting("t1", "m1", "").expect("query");
+        assert_eq!(by_msg.len(), 2, "phải tìm đúng 2 tin trích dẫn trong t1: {by_msg:?}");
+        assert_eq!(by_msg[0]["msgId"], "m2");
+        assert_eq!(by_msg[1]["msgId"], "m3");
+        let by_cli = db.messages_quoting("t1", "", "c1").expect("query cli");
+        assert_eq!(by_cli.len(), 1);
+        assert_eq!(by_cli[0]["msgId"], "m2");
+        // Không có id -> rỗng; id lạ -> rỗng.
+        assert!(db.messages_quoting("t1", "", "").expect("empty").is_empty());
+        assert!(db.messages_quoting("t1", "khong-ton-tai", "").expect("none").is_empty());
+    }
+
+    #[test]
+    fn messages_quoting_collects_nested_replies() {
+        let dir = TempDir::new("quoting-nested");
+        let db = Db::open(&dir.0).expect("open db");
+        db.cache_message("t1", "them", "An", "[Ảnh]", 1000, Some("m1"), Some("c1"), "chat.photo", "");
+        db.cache_message(
+            "t1",
+            "them",
+            "Bình",
+            "reply gốc",
+            2000,
+            Some("m2"),
+            Some("c2"),
+            "webchat",
+            r#"{"text":"reply gốc","quote":{"msgId":"m1"}}"#,
+        );
+        db.cache_message(
+            "t1",
+            "me",
+            "Tôi",
+            "reply lồng 1",
+            3000,
+            Some("m3"),
+            Some("c3"),
+            "webchat",
+            r#"{"text":"reply lồng 1","quote":{"msgId":"m2"}}"#,
+        );
+        db.cache_message(
+            "t1",
+            "them",
+            "Bình",
+            "reply lồng 2",
+            4000,
+            Some("m4"),
+            Some("c4"),
+            "webchat",
+            r#"{"text":"reply lồng 2","quote":{"cliMsgId":"c3"}}"#,
+        );
+        db.cache_message("t1", "them", "An", "không liên quan", 5000, Some("m5"), Some("c5"), "webchat", "");
+
+        let rows = db.messages_quoting("t1", "m1", "c1").expect("query");
+        let ids: Vec<&str> = rows.iter().filter_map(|r| r["msgId"].as_str()).collect();
+        assert_eq!(ids, vec!["m2", "m3", "m4"], "phải gom đệ quy mọi nhánh trả lời");
+    }
+
+    #[test]
+    fn server_ts_replaces_local_clock_ts() {
+        let dir = TempDir::new("server-ts");
+        let db = Db::open(&dir.0).expect("open db");
+        let local = 1_800_000_600_000; // đồng hồ máy nhanh 10 phút
+        let server = 1_800_000_000_000;
+        db.cache_message("u1", "me", "", "chào", local, Some("m1"), Some("c1"), "webchat", "");
+        db.update_conversation_last("u1", "user", "chào", "webchat", local, "m1", "c1");
+        // Bản echo trùng msgId không tự đổi giờ.
+        db.cache_message("u1", "me", "", "chào", server, Some("m1"), None, "webchat", "");
+        assert!(!db.adopt_server_ts("u1", Some("m1"), 0));
+        assert!(db.adopt_server_ts("u1", Some("m1"), server));
+        assert!(!db.adopt_server_ts("u1", Some("m1"), server));
+        let row = db.conversations().into_iter().find(|r| r.id == "u1").unwrap();
+        assert_eq!(row.last_ts, server);
+    }
+
+    #[test]
     fn hidden_trashed_messages_and_local_todos_persist_cleanly() {
         let dir = TempDir::new("hidden-trash-todo");
         let db = Db::open(&dir.0).expect("open db");
@@ -10638,6 +10951,34 @@ mod tests {
         assert_eq!(db.todo_list_local()[0]["status"], 2);
         db.todo_delete_local(&tid).unwrap();
         assert!(db.todo_list_local().is_empty());
+    }
+
+    #[test]
+    fn trashed_message_not_resurrected_by_sync_redelivery() {
+        let dir = TempDir::new("trash-sync-resurrect");
+        let db = Db::open(&dir.0).expect("open db");
+        db.cache_message("t1", "me", "Tôi", "Tin bị xoá ở PC", 2000, Some("m2"), Some("c2"), "webchat", "");
+        assert_eq!(db.set_message_trashed("t1", "m2", "c2", 2000, true).unwrap(), 1);
+        // Echo `chat.delete` từ server về: bản sao Thùng rác phải được giữ nguyên.
+        let (removed, _) = db.delete_messages_by_ids_with_threads(&["m2".into()]);
+        assert_eq!(removed, 0);
+        // Sync partition sau đó gửi lại đúng tin này từ server: không được sống lại.
+        let rows = vec![SyncMsgRow {
+            direction: "me".into(),
+            sender: "Tôi".into(),
+            text: "Tin bị xoá ở PC".into(),
+            ts: 2000,
+            msg_id: Some("m2".into()),
+            cli_msg_id: Some("c2".into()),
+            msg_type: "webchat".into(),
+            ..Default::default()
+        }];
+        db.save_sync_partition_batch("t1", &rows, None);
+        let hist = db.history("t1", None, None, 10).unwrap();
+        assert!(
+            hist.iter().all(|r| r["msgId"] != "m2"),
+            "tin đã xoá không được sống lại sau sync: {hist:?}"
+        );
     }
 
     #[test]

@@ -838,6 +838,9 @@ pub fn apply_and_relaunch(kind: &InstallKind, staged_path: &Path) -> Result<(), 
         InstallKind::LinuxAppImage(target) | InstallKind::PortableBinary(target) => {
             apply_binary_swap_and_relaunch(target, staged_path)
         }
+        #[cfg(not(target_os = "macos"))]
+        InstallKind::MacAppBundle(_) => Err("Gói .app chỉ được cập nhật trên macOS".into()),
+        #[cfg(target_os = "macos")]
         InstallKind::MacAppBundle(bundle_path) => {
             apply_macos_bundle_swap_and_relaunch(bundle_path, staged_path)
         }
@@ -1021,6 +1024,23 @@ fn extract_windows_exe_from_zip(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn exchange_bundle_contents(installed: &Path, staged: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+
+    // Đổi chỗ hai thư mục Contents bằng RENAME_EXCHANGE: chính thư mục `.app` giữ nguyên
+    // danh tính file nên icon Dock đã ghim không bị nhân đôi sau cập nhật (#78, kế thừa #89).
+    renameat_with(
+        CWD,
+        installed.join("Contents"),
+        CWD,
+        staged.join("Contents"),
+        RenameFlags::EXCHANGE,
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn apply_macos_bundle_swap_and_relaunch(
     bundle_path: &Path,
     staged_path: &Path,
@@ -1049,25 +1069,69 @@ fn apply_macos_bundle_swap_and_relaunch(
         })
         .ok_or_else(|| "Không tìm thấy Zalux.app trong gói cập nhật".to_string())?;
 
-    let backup = append_suffix(bundle_path, ".old");
-    let _ = fs::remove_dir_all(&backup);
-    fs::rename(bundle_path, &backup)
-        .map_err(|e| format!("Không thể dự phòng Zalux.app cũ: {e}"))?;
-    if let Err(err) = fs::rename(&new_bundle, bundle_path) {
-        let _ = fs::rename(&backup, bundle_path);
-        return Err(format!("Không thể thay thế Zalux.app mới: {err}"));
+    // Ưu tiên đổi chỗ Contents (giữ danh tính bundle); khác ổ đĩa (EXDEV) thì rơi về cách
+    // rename cả bundle sang `.old` như trước. Backup chỉ xoá sau khi lên lịch mở lại xong,
+    // để rollback được khi spawn tiến trình mở lại thất bại.
+    enum MacSwap {
+        Exchanged,
+        Renamed { backup: PathBuf },
     }
-    let _ = fs::remove_dir_all(&backup);
-    let _ = fs::remove_dir_all(&extract_dir);
-    let _ = fs::remove_file(staged_path);
+    let swap = match exchange_bundle_contents(bundle_path, &new_bundle) {
+        Ok(()) => MacSwap::Exchanged,
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices || e.raw_os_error() == Some(18) => {
+            let backup = append_suffix(bundle_path, ".old");
+            let _ = fs::remove_dir_all(&backup);
+            fs::rename(bundle_path, &backup)
+                .map_err(|e| format!("Không thể dự phòng Zalux.app cũ: {e}"))?;
+            if let Err(err) = fs::rename(&new_bundle, bundle_path) {
+                let _ = fs::rename(&backup, bundle_path);
+                return Err(format!("Không thể thay thế Zalux.app mới: {err}"));
+            }
+            MacSwap::Renamed { backup }
+        }
+        Err(e) => {
+            return Err(format!("Không thể thay thế nội dung Zalux.app: {e}"));
+        }
+    };
 
-    std::process::Command::new("open")
-        .arg("-n")
+    // Chờ tiến trình hiện tại thoát hẳn (tối đa 30s) rồi mới `open` để không bao giờ có hai
+    // icon cùng lúc; lỗi của `open` được ghi vào log thay vì nuốt im lặng.
+    let log_path = updates_cache_dir().join("mac-relaunch.log");
+    const RELAUNCH_AFTER_EXIT: &str = "n=0; while kill -0 \"$1\" 2>/dev/null && [ \"$n\" -lt 150 ]; do /bin/sleep 0.2; n=$((n+1)); done; /usr/bin/open \"$2\" >>\"$3\" 2>&1 || echo \"open failed bundle=$2\" >>\"$3\"";
+    match std::process::Command::new("/bin/sh")
+        .args(["-c", RELAUNCH_AFTER_EXIT, "zalux-relaunch"])
+        .arg(std::process::id().to_string())
         .arg(bundle_path)
+        .arg(&log_path)
         .spawn()
-        .map_err(|e| format!("Đã cập nhật xong nhưng không thể mở lại Zalux.app: {e}"))?;
-
-    Ok(())
+    {
+        Ok(_) => {
+            if let MacSwap::Renamed { backup } = &swap {
+                let _ = fs::remove_dir_all(backup);
+            }
+            let _ = fs::remove_dir_all(&extract_dir);
+            let _ = fs::remove_file(staged_path);
+            Ok(())
+        }
+        Err(err) => {
+            // Rollback về bản cũ + dọn thư mục giải nén ở mọi đường lỗi.
+            let rollback = match &swap {
+                MacSwap::Exchanged => exchange_bundle_contents(bundle_path, &new_bundle)
+                    .map_err(|e| e.to_string()),
+                MacSwap::Renamed { backup } => {
+                    let _ = fs::remove_dir_all(bundle_path);
+                    fs::rename(backup, bundle_path).map_err(|e| e.to_string())
+                }
+            };
+            let _ = fs::remove_dir_all(&extract_dir);
+            match rollback {
+                Ok(()) => Err(format!("Không thể lên lịch mở lại Zalux: {err}")),
+                Err(rb) => Err(format!(
+                    "Không thể lên lịch mở lại Zalux ({err}) hoặc khôi phục bản cũ ({rb})"
+                )),
+            }
+        }
+    }
 }
 
 /// Format giờ:phút cục bộ gọn cho dòng trạng thái `"Kiểm tra lúc 20:45"`.
@@ -1087,6 +1151,31 @@ mod tests {
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_preserves_finder_reference_to_pinned_bundle() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "zalux-dock-update-{}-{}",
+            std::process::id(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos(),
+        ));
+        fs::create_dir(&root).unwrap();
+        let installed = root.join("Pinned.app");
+        let staged = root.join("Staged.app");
+        for (bundle, version) in [(&installed, "old"), (&staged, "new")] {
+            fs::create_dir_all(bundle.join("Contents")).unwrap();
+            fs::write(bundle.join("Contents/version"), version).unwrap();
+        }
+        let original_inode = fs::metadata(&installed).unwrap().ino();
+        exchange_bundle_contents(&installed, &staged).unwrap();
+        assert_eq!(fs::metadata(&installed).unwrap().ino(), original_inode);
+        assert_eq!(fs::read(installed.join("Contents/version")).unwrap(), b"new");
+        assert_eq!(fs::read(staged.join("Contents/version")).unwrap(), b"old");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn semver_comparison_handles_v_prefix_and_prerelease() {

@@ -1500,6 +1500,14 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 &msg_type,
                 &content_json,
             );
+            let retimed = !matches!(msg_type.as_str(), "chat.delete" | "chat.undo" | "recall")
+                && core.db.adopt_server_ts(&thread, mid_opt, ts);
+            if retimed && !inserted {
+                core.emit(
+                    "chat-event",
+                    json!({"type": "retime", "thread_id": thread, "msgId": msg_id, "cliMsgId": cli_msg_id, "ts": ts}),
+                );
+            }
             // Registry hội thoại cập nhật theo tin realtime (thread lạ/OA chưa
             // từng sync cũng có mặt trong `threads()`); notice xoá tin hoặc tin
             // đã bị xoá/ẩn/thu hồi trước đó tuyệt đối không được ghi đè văn bản gốc lên preview.
@@ -1785,20 +1793,30 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
         } else {
             0
         };
-        if msg_id_num > 0 {
+        // Receipt chỉ có mốc `ts` (không kèm msgId, vd. `delivereds[]` dạng {idTo, ts}):
+        // quy đổi sang msgId toàn cục lớn nhất của tin mình tới mốc đó để watermark
+        // delivered/seen được lưu bền vào SQLite, không chỉ đúng trong RAM tức thời (#151).
+        let eff_msg_id = if msg_id_num > 0 {
+            msg_id_num
+        } else if ts > 0 {
+            core.db.max_own_msg_id_at_or_before(&thread, ts)
+        } else {
+            0
+        };
+        if eff_msg_id > 0 {
             if !seen_uids.is_empty() || !deliv_uids.is_empty() {
                 for u in &seen_uids {
-                    core.db.upsert_msg_status(&thread, u, msg_id_num, msg_id_num, stamp);
+                    core.db.upsert_msg_status(&thread, u, eff_msg_id, eff_msg_id, stamp);
                 }
                 for u in &deliv_uids {
-                    core.db.upsert_msg_status(&thread, u, 0, msg_id_num, stamp);
+                    core.db.upsert_msg_status(&thread, u, 0, eff_msg_id, stamp);
                 }
             } else if !core.is_group(&thread) {
                 core.db.upsert_msg_status(
                     &thread,
                     &thread,
-                    if is_seen { msg_id_num } else { 0 },
-                    msg_id_num,
+                    if is_seen { eff_msg_id } else { 0 },
+                    eff_msg_id,
                     stamp,
                 );
             }
@@ -1815,7 +1833,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 "type": if is_seen { "seen" } else { "delivered" },
                 "thread_id": thread,
                 "ts": emit_ts,
-                "msg_id": msg_id_num,
+                "msg_id": eff_msg_id,
                 "cli_id": cli_msg_id,
                 "seen_uids": seen_uids,
                 "delivered_uids": deliv_uids,
@@ -2771,6 +2789,35 @@ mod tests {
         assert_eq!(s["type"], "seen");
         assert_eq!(s["thread_id"], "friend2");
         assert_eq!(s["ts"], 222);
+    }
+
+    #[test]
+    fn delivered_ts_only_receipt_persists_watermark_via_max_own_msg_id() {
+        let (core, mut rx, _dir) = core_with_events();
+        // Hai tin của mình đã có trong DB (đã được serverAck msgId toàn cục).
+        core.db.cache_message("friend1", "me", "Tôi", "tin một", 1000, Some("900100"), Some("c1"), "webchat", "");
+        core.db.cache_message("friend1", "me", "Tôi", "tin hai", 2000, Some("900200"), Some("c2"), "webchat", "");
+        // Gói delivered 1-1 dạng chỉ {idTo, ts} — không kèm msgId (#151).
+        let v = json!({"data": {"delivereds": [{"idTo": "friend1", "ts": "1500"}]}});
+        dispatch_chat(&core, "me1", &v);
+
+        let (_, d) = rx.try_recv().expect("delivered");
+        assert_eq!(d["type"], "delivered");
+        assert_eq!(d["thread_id"], "friend1");
+        // Quy đổi mốc ts=1500 -> msgId lớn nhất của tin mình tới mốc đó.
+        assert_eq!(d["msg_id"], 900100);
+        // Watermark phải lưu bền để mở lại hội thoại vẫn đúng tick.
+        let rows = core.db.list_msg_status("friend1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, 900100);
+        // Lịch sử đọc từ DB cũng phản ánh đúng mốc này.
+        let hist = core.db.history("friend1", None, None, 10).expect("history");
+        let by_id: std::collections::HashMap<&str, bool> = hist
+            .iter()
+            .map(|r| (r["msgId"].as_str().unwrap_or(""), r["delivered"].as_bool().unwrap_or(false)))
+            .collect();
+        assert_eq!(by_id.get("900100"), Some(&true));
+        assert_eq!(by_id.get("900200"), Some(&false));
     }
 
     #[test]

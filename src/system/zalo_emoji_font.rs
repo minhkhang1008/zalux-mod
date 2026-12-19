@@ -9,7 +9,7 @@
 //! - Lần đầu: cắt từ `emoji-sprite.png` và đóng gói ~180–300ms (1 lần duy nhất).
 //! - Các lần mở sau: đọc thẳng từ đĩa trong <5ms.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -17,8 +17,12 @@ use image::imageops::FilterType;
 
 use crate::api;
 
-const FONT_CACHE_FILE: &str = "zalo-emoji-v4.ttf";
-const LEGACY_FONT_CACHE_FILES: &[&str] = &["zalo-emoji-v2.ttf", "zalo-emoji-v3.ttf"];
+const FONT_CACHE_FILE: &str = "zalo-emoji-v5.ttf";
+const LEGACY_FONT_CACHE_FILES: &[&str] = &[
+    "zalo-emoji-v2.ttf",
+    "zalo-emoji-v3.ttf",
+    "zalo-emoji-v4.ttf",
+];
 const EMOJI_ADVANCE: u16 = 1120;
 const EMOJI_LSB: i16 = 48;
 const FAMILY_NAME: &str = "Zalo Emoji";
@@ -43,7 +47,22 @@ pub fn ensure_zalo_emoji_font_bytes() -> Option<Vec<u8>> {
     }
 
     let (sprite_path, cols, rows, mappings) = api::zalo_emoji_font_source()?;
-    let bytes = build_sbix_ttf(&sprite_path, cols, rows, &mappings)?;
+    let extra = api::zalo_emoji_extra_font_source();
+    let mut sources = vec![SpriteFontSource {
+        sprite_path: &sprite_path,
+        cols,
+        rows,
+        mappings: &mappings,
+    }];
+    if let Some((ref ex_path, ex_cols, ex_rows, ref ex_map)) = extra {
+        sources.push(SpriteFontSource {
+            sprite_path: ex_path,
+            cols: ex_cols,
+            rows: ex_rows,
+            mappings: ex_map,
+        });
+    }
+    let bytes = build_sbix_ttf_multi(&sources)?;
     if let Some(ref p) = cache_path {
         write_atomic(p, &bytes);
         if let Some(dir) = p.parent() {
@@ -135,7 +154,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) {
     }
 }
 
-/// Đóng gói bộ font TrueType/OpenType có bảng màu `sbix` từ ảnh sprite + danh sách
+pub struct SpriteFontSource<'a> {
+    pub sprite_path: &'a Path,
+    pub cols: u32,
+    pub rows: u32,
+    pub mappings: &'a [(u32, u32, u32)],
+}
+
+/// Đóng gói bộ font TrueType/OpenType có bảng màu `sbix` từ 1 ảnh sprite + danh sách
 /// `(codepoint_u32, col, row)` đã sắp tăng dần theo codepoint.
 pub fn build_sbix_ttf(
     sprite_path: &Path,
@@ -143,14 +169,19 @@ pub fn build_sbix_ttf(
     rows: u32,
     mappings: &[(u32, u32, u32)],
 ) -> Option<Vec<u8>> {
-    if cols == 0 || rows == 0 || mappings.is_empty() {
-        return None;
-    }
-    let raw = std::fs::read(sprite_path).ok()?;
-    let sheet = image::load_from_memory(&raw).ok()?;
-    let cw = sheet.width() / cols;
-    let ch = sheet.height() / rows;
-    if cw == 0 || ch == 0 {
+    build_sbix_ttf_multi(&[SpriteFontSource {
+        sprite_path,
+        cols,
+        rows,
+        mappings,
+    }])
+}
+
+/// Đóng gói bộ font màu `sbix` từ nhiều sprite sheet theo thứ tự ưu tiên (ví dụ sprite Zalo gốc
+/// trước, rồi sprite Google Noto bổ sung Unicode 9.0–15.1 để phủ các codepoint còn thiếu mà
+/// không bao giờ ghi đè emoji bản địa Zalo).
+pub fn build_sbix_ttf_multi(sources: &[SpriteFontSource<'_>]) -> Option<Vec<u8>> {
+    if sources.is_empty() {
         return None;
     }
 
@@ -159,39 +190,64 @@ pub fn build_sbix_ttf(
     // kiểm tra `charmap().map('m') != 0` trước khi nhận một font vào `user_fallback_chain`.
     // Vì font chính ("Segoe UI") luôn có sẵn chữ `'m'`, GPUI không bao giờ rơi sang `"Zalo Emoji"`
     // cho chữ Latinh mà chỉ dùng `"Zalo Emoji"` cho toàn bộ ký tự emoji (`gid = 2..=N+1`).
-    let mut cell_to_gid: HashMap<(u32, u32), u16> = HashMap::new();
     let mut glyph_pngs: Vec<Vec<u8>> = Vec::new();
-    let mut cp_to_gid: Vec<(u32, u16)> = Vec::with_capacity(mappings.len() + 1);
+    let mut cp_to_gid: Vec<(u32, u16)> = Vec::new();
+    let mut seen_cps: HashSet<u32> = HashSet::new();
     cp_to_gid.push(('m' as u32, 1));
+    seen_cps.insert('m' as u32);
 
-    for &(cp, col, row) in mappings {
-        if col >= cols || row >= rows || cp == 0 || cp > 0x10_FFFF || cp == ('m' as u32) {
+    'sources: for src in sources {
+        if src.cols == 0 || src.rows == 0 || src.mappings.is_empty() {
             continue;
         }
-        let gid = if let Some(&existing) = cell_to_gid.get(&(col, row)) {
-            existing
-        } else {
-            if glyph_pngs.len() >= 65_000 {
-                break;
-            }
-            let sub = sheet.crop_imm(col * cw, row * ch, cw, ch);
-            let scaled = if cw != STRIKE_PPEM as u32 || ch != STRIKE_PPEM as u32 {
-                sub.resize_exact(
-                    STRIKE_PPEM as u32,
-                    STRIKE_PPEM as u32,
-                    FilterType::Triangle,
-                )
-            } else {
-                sub
-            };
-            let mut buf = Cursor::new(Vec::new());
-            scaled.write_to(&mut buf, image::ImageFormat::Png).ok()?;
-            let next_gid = (glyph_pngs.len() + 2) as u16;
-            glyph_pngs.push(buf.into_inner());
-            cell_to_gid.insert((col, row), next_gid);
-            next_gid
+        let Ok(raw) = std::fs::read(src.sprite_path) else {
+            continue;
         };
-        cp_to_gid.push((cp, gid));
+        let Ok(sheet) = image::load_from_memory(&raw) else {
+            continue;
+        };
+        let cw = sheet.width() / src.cols;
+        let ch = sheet.height() / src.rows;
+        if cw == 0 || ch == 0 {
+            continue;
+        }
+        let mut cell_to_gid: HashMap<(u32, u32), u16> = HashMap::new();
+        for &(cp, col, row) in src.mappings {
+            if col >= src.cols
+                || row >= src.rows
+                || cp == 0
+                || cp > 0x10_FFFF
+                || !seen_cps.insert(cp)
+            {
+                continue;
+            }
+            let gid = if let Some(&existing) = cell_to_gid.get(&(col, row)) {
+                existing
+            } else {
+                if glyph_pngs.len() >= 65_000 {
+                    break 'sources;
+                }
+                let sub = sheet.crop_imm(col * cw, row * ch, cw, ch);
+                let scaled = if cw != STRIKE_PPEM as u32 || ch != STRIKE_PPEM as u32 {
+                    sub.resize_exact(
+                        STRIKE_PPEM as u32,
+                        STRIKE_PPEM as u32,
+                        FilterType::Triangle,
+                    )
+                } else {
+                    sub
+                };
+                let mut buf = Cursor::new(Vec::new());
+                if scaled.write_to(&mut buf, image::ImageFormat::Png).is_err() {
+                    continue;
+                }
+                let next_gid = (glyph_pngs.len() + 2) as u16;
+                glyph_pngs.push(buf.into_inner());
+                cell_to_gid.insert((col, row), next_gid);
+                next_gid
+            };
+            cp_to_gid.push((cp, gid));
+        }
     }
 
     if glyph_pngs.is_empty() || cp_to_gid.len() <= 1 {
@@ -668,6 +724,42 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == b"sbix"));
         assert!(bytes.windows(4).any(|w| w == b"png "));
         assert!(bytes.windows(4).any(|w| w == b"cmap"));
+        assert_eq!(table_checksum(&bytes), 0xB1B0_AFBA);
+    }
+
+    #[test]
+    fn builds_multi_source_sbix_ttf_including_noto_unicode_14_and_15() {
+        let (z_path, z_cols, z_rows, z_map) =
+            api::zalo_emoji_font_source().expect("nguồn Zalo sprite");
+        let (n_path, n_cols, n_rows, n_map) =
+            api::zalo_emoji_extra_font_source().expect("nguồn Noto bổ sung");
+        for cp in ['🥹' as u32, '🥺' as u32, '🤣' as u32, '🫶' as u32, '🩷' as u32] {
+            assert!(
+                n_map.iter().any(|&(c, _, _)| c == cp),
+                "thiếu codepoint U+{cp:04X} trong nguồn Noto bổ sung"
+            );
+        }
+        let z_sample: Vec<(u32, u32, u32)> = z_map.into_iter().take(8).collect();
+        let n_sample: Vec<(u32, u32, u32)> = n_map
+            .into_iter()
+            .filter(|&(c, _, _)| matches!(c, 0x1F979 | 0x1F97A | 0x1F923 | 0x1FAF6 | 0x1FA77))
+            .collect();
+        let bytes = build_sbix_ttf_multi(&[
+            SpriteFontSource {
+                sprite_path: &z_path,
+                cols: z_cols,
+                rows: z_rows,
+                mappings: &z_sample,
+            },
+            SpriteFontSource {
+                sprite_path: &n_path,
+                cols: n_cols,
+                rows: n_rows,
+                mappings: &n_sample,
+            },
+        ])
+        .expect("build multi-source sbix ttf");
+        assert!(bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]));
         assert_eq!(table_checksum(&bytes), 0xB1B0_AFBA);
     }
 
