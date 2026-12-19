@@ -20,20 +20,29 @@ use super::theme::{
 use crate::app::{chat_actions, events::resume_from_background, media_cache, AppEvent, AppStore};
 use crate::ui::zoom::px;
 
-const CARD_W: f32 = 360.0;
-const CARD_H: f32 = 88.0;
+const CARD_W: f32 = 356.0;
+const CARD_H_SINGLE: f32 = 66.0;
+const CARD_H_MULTI: f32 = 84.0;
+const CARD_RADIUS: f32 = 16.0;
 const CARD_GAP: f32 = 10.0;
-const SHADOW_PAD_X: f32 = 14.0;
-const SHADOW_PAD_Y: f32 = 12.0;
+const SHADOW_PAD_X: f32 = 18.0;
+const SHADOW_PAD_Y: f32 = 18.0;
 const POPUP_W: f32 = CARD_W + SHADOW_PAD_X * 2.0;
-const SCREEN_MARGIN_X: f32 = 6.0;
-const SCREEN_MARGIN_Y: f32 = 4.0;
+const SCREEN_MARGIN_X: f32 = 2.0;
+const SCREEN_MARGIN_Y: f32 = 0.0;
 const MAX_VISIBLE_TOASTS: usize = 4;
 const TOAST_TTL_MS: u64 = 5_000;
 const TICK_MS: u64 = 75;
 
 #[cfg(target_os = "macos")]
 const MACOS_PANEL_TAG: &str = "__zalux_notification_popup__";
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Cached `NSPanel` pointer verified against `[NSApp windows]` on every access so lookups
+    /// remain reliable even if AppKit clears `[win title]` after `setStyleMask: Borderless`.
+    static MACOS_PANEL_PTR: Cell<usize> = const { Cell::new(0) };
+}
 
 #[cfg(target_os = "macos")]
 fn with_macos_panel(f: impl FnOnce(*mut objc2::runtime::AnyObject)) -> bool {
@@ -48,16 +57,30 @@ fn with_macos_panel(f: impl FnOnce(*mut objc2::runtime::AnyObject)) -> bool {
             return false;
         };
         let app = NSApplication::sharedApplication(mtm);
+        let saved_ptr = MACOS_PANEL_PTR.get();
         let target = NSString::from_str(MACOS_PANEL_TAG);
         // SAFETY: MainThreadMarker guarantees AppKit main thread; `windows` returns an NSArray of
         // NSWindow/NSPanel instances owned by NSApplication.
         unsafe {
             let windows: Retained<NSArray<AnyObject>> = msg_send![&*app, windows];
+            if saved_ptr != 0 {
+                for i in 0..windows.count() {
+                    let win = windows.objectAtIndex(i);
+                    let ptr = Retained::as_ptr(&win) as usize;
+                    if ptr == saved_ptr {
+                        f(ptr as *mut AnyObject);
+                        return true;
+                    }
+                }
+                MACOS_PANEL_PTR.set(0);
+            }
             for i in 0..windows.count() {
                 let win = windows.objectAtIndex(i);
                 let title: Option<Retained<NSString>> = msg_send![&*win, title];
                 if title.as_deref().is_some_and(|t| t.isEqualToString(&target)) {
-                    f(Retained::as_ptr(&win) as *mut AnyObject);
+                    let ptr = Retained::as_ptr(&win) as usize;
+                    MACOS_PANEL_PTR.set(ptr);
+                    f(ptr as *mut AnyObject);
                     return true;
                 }
             }
@@ -89,6 +112,7 @@ fn sync_macos_panel_frame(new_size: gpui::Size<Pixels>) -> bool {
         let _: () = msg_send![win, setOpaque: Bool::NO];
         let _: () = msg_send![win, setBackgroundColor: clear];
         let _: () = msg_send![win, setHasShadow: Bool::NO];
+        let _: () = msg_send![win, invalidateShadow];
         let _: () = msg_send![win, setCanHide: Bool::NO];
         let _: () = msg_send![win, setHidesOnDeactivate: Bool::NO];
 
@@ -198,15 +222,50 @@ fn append(entries: &mut Vec<Entry>, entry: Entry) {
     }
 }
 
-fn popup_size(count: usize) -> gpui::Size<Pixels> {
-    let n = count.max(1);
-    let total_h =
-        SHADOW_PAD_Y * 2.0 + CARD_H * n as f32 + CARD_GAP * n.saturating_sub(1) as f32;
-    size(px(POPUP_W), px(total_h))
+fn is_multiline_body(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.contains('\n') {
+        return true;
+    }
+    let mut em = 0.0f32;
+    for ch in trimmed.chars() {
+        em += match ch {
+            ' ' | '.' | ',' | ':' | ';' | '!' | '|' | 'i' | 'l' | 'I' | '1' | '\'' | '"' => 0.30,
+            'W' | 'M' | 'w' | 'm' | '@' | '%' | '#' => 0.95,
+            c if c as u32 >= 0x2E80 => 1.15,
+            c if c.is_ascii_uppercase() => 0.72,
+            c if c.is_ascii_digit() => 0.62,
+            _ => 0.55,
+        };
+        if em > 20.5 {
+            return true;
+        }
+    }
+    false
 }
 
-fn popup_window_bounds(card_count: usize, cx: &App) -> Bounds<Pixels> {
-    let size = popup_size(card_count);
+fn card_height_for(item: &DesktopToastPayload) -> f32 {
+    if is_multiline_body(&item.body) {
+        CARD_H_MULTI
+    } else {
+        CARD_H_SINGLE
+    }
+}
+
+fn popup_size_for_entries(entries: &[Entry]) -> gpui::Size<Pixels> {
+    let cards_h = if entries.is_empty() {
+        CARD_H_SINGLE
+    } else {
+        entries
+            .iter()
+            .map(|e| card_height_for(&e.payload))
+            .sum::<f32>()
+            + CARD_GAP * entries.len().saturating_sub(1) as f32
+    };
+    size(px(POPUP_W), px(SHADOW_PAD_Y * 2.0 + cards_h))
+}
+
+fn popup_window_bounds_for_size(size: gpui::Size<Pixels>, cx: &App) -> Bounds<Pixels> {
     let Some(display) = cx
         .primary_display()
         .or_else(|| cx.displays().into_iter().next())
@@ -230,12 +289,14 @@ pub fn push_toast(store: Entity<AppStore>, toast: DesktopToastPayload, cx: &mut 
         return;
     }
     POPUP_WIN.set(None);
+    #[cfg(target_os = "macos")]
+    MACOS_PANEL_PTR.set(0);
     PENDING_TOASTS.with_borrow_mut(|queue| append(queue, entry));
     if POPUP_OPENING.replace(true) {
         return;
     }
-    let init_count = PENDING_TOASTS.with_borrow(|q| q.len().max(1));
-    let bounds = popup_window_bounds(init_count, cx);
+    let init_size = PENDING_TOASTS.with_borrow(|q| popup_size_for_entries(q));
+    let bounds = popup_window_bounds_for_size(init_size, cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
@@ -278,6 +339,8 @@ pub fn push_toast(store: Entity<AppStore>, toast: DesktopToastPayload, cx: &mut 
 
 pub fn close_all(cx: &mut App) {
     PENDING_TOASTS.take();
+    #[cfg(target_os = "macos")]
+    MACOS_PANEL_PTR.set(0);
     if let Some(handle) = POPUP_WIN.take() {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
@@ -297,7 +360,7 @@ impl NotificationPopupView {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&store, window, |this, _, event, window, cx| {
             if matches!(event, AppEvent::ZoomChanged) && !this.entries.is_empty() {
-                this.schedule_window_resize(window, popup_size(this.entries.len()), cx);
+                this.schedule_window_resize(window, popup_size_for_entries(&this.entries), cx);
                 cx.notify();
             }
         })
@@ -395,9 +458,11 @@ impl NotificationPopupView {
         if self.entries.is_empty() {
             self.ticker_running = false;
             POPUP_WIN.set(None);
+            #[cfg(target_os = "macos")]
+            MACOS_PANEL_PTR.set(0);
             window.remove_window();
         } else {
-            self.schedule_window_resize(window, popup_size(self.entries.len()), cx);
+            self.schedule_window_resize(window, popup_size_for_entries(&self.entries), cx);
             self.ensure_ticker(window, cx);
             cx.notify();
         }
@@ -416,6 +481,15 @@ impl NotificationPopupView {
         let item = &entry.payload;
         let id = entry.id;
         let progress = (entry.remaining_ms as f32 / TOAST_TTL_MS as f32).clamp(0.0, 1.0);
+        let multiline = is_multiline_body(&item.body);
+        let card_h = if multiline {
+            CARD_H_MULTI
+        } else {
+            CARD_H_SINGLE
+        };
+        let avatar_sz = if multiline { 42.0 } else { 38.0 };
+        let pod_sz = avatar_sz + 4.0;
+        let spine_h = if multiline { 34.0 } else { 26.0 };
 
         let avatar_ring_cut = if pal.is_dark {
             hex(0x10192b)
@@ -424,7 +498,7 @@ impl NotificationPopupView {
         };
         let avatar_inner = if item.is_cloud {
             div()
-                .size(px(44.0))
+                .size(px(avatar_sz))
                 .rounded_full()
                 .bg(linear_gradient(
                     135.0,
@@ -434,7 +508,7 @@ impl NotificationPopupView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(IconKind::Cloud, 21.0, pal.accent_fg))
+                .child(icon(IconKind::Cloud, avatar_sz * 0.48, pal.accent_fg))
                 .into_any_element()
         } else if item.is_group {
             render_group_avatar(
@@ -443,7 +517,7 @@ impl NotificationPopupView {
                 &item.avatar_name,
                 &item.member_avatars,
                 item.member_count,
-                44.0,
+                avatar_sz,
                 avatar_ring_cut,
                 pal,
                 cx,
@@ -453,7 +527,7 @@ impl NotificationPopupView {
                 &self.store,
                 &item.avatar,
                 &item.avatar_name,
-                44.0,
+                avatar_sz,
                 false,
                 pal,
                 cx,
@@ -465,35 +539,41 @@ impl NotificationPopupView {
         let (accent, accent_2) = resolve_card_accent_rgb(item, pal.accent_rgb);
         let accent_hi = mix_rgb(accent, 0xffffff, 0.36);
         let accent_fg = hex(readable_accent_fg_rgb(accent, pal.is_dark));
+        // Nền & viền đục 100% (`hex`) để không bao giờ bị bóng đổ phía sau rò qua mép bo tròn.
         let grad_start = if pal.is_dark {
-            hexa(mix_rgb(0x111829, accent, 0.30), 0.96)
+            hex(mix_rgb(0x121a2d, accent, 0.34))
         } else {
-            hexa(mix_rgb(0xffffff, accent, 0.14), 0.98)
+            hex(mix_rgb(0xffffff, accent, 0.16))
         };
         let grad_end = if pal.is_dark {
-            hexa(mix_rgb(0x080c16, accent_2, 0.10), 0.95)
+            hex(mix_rgb(0x090d18, accent_2, 0.10))
         } else {
-            hexa(mix_rgb(0xf4f7fd, accent_2, 0.05), 0.97)
+            hex(mix_rgb(0xf4f7fd, accent_2, 0.05))
         };
-        let rim_idle = hexa(
-            mix_rgb(0x94a3b8, accent, 0.56),
-            if pal.is_dark { 0.34 } else { 0.24 },
-        );
-        let rim_hover = hexa(accent, if pal.is_dark { 0.70 } else { 0.58 });
+        let rim_idle = hex(if pal.is_dark {
+            mix_rgb(0x243047, accent, 0.48)
+        } else {
+            mix_rgb(0xd5dfec, accent, 0.38)
+        });
+        let rim_hover = hex(if pal.is_dark {
+            mix_rgb(0x243047, accent, 0.78)
+        } else {
+            mix_rgb(0xcbd5e1, accent, 0.72)
+        });
         let top_sheen_left = hexa(
             mix_rgb(0xffffff, accent, 0.42),
-            if pal.is_dark { 0.48 } else { 0.90 },
+            if pal.is_dark { 0.46 } else { 0.88 },
         );
         let top_sheen_right = hexa(0xffffff, 0.02);
 
         let avatar_pod = div()
-            .size(px(50.0))
+            .size(px(pod_sz))
             .flex_none()
             .rounded_full()
             .p(px(2.0))
-            .bg(hexa(accent, if pal.is_dark { 0.20 } else { 0.12 }))
+            .bg(hexa(accent, if pal.is_dark { 0.22 } else { 0.12 }))
             .border_1()
-            .border_color(hexa(accent_hi, if pal.is_dark { 0.44 } else { 0.32 }))
+            .border_color(hexa(accent_hi, if pal.is_dark { 0.46 } else { 0.32 }))
             .flex()
             .items_center()
             .justify_center()
@@ -601,17 +681,27 @@ impl NotificationPopupView {
             )
             .child(close);
 
-        let body = div()
-            .text_size(px(12.2))
-            .line_height(px(16.5))
-            .text_color(pal.text2)
-            .line_clamp(2)
-            .overflow_hidden()
-            .child(item.body.clone());
+        let body = if multiline {
+            div()
+                .text_size(px(12.0))
+                .line_height(px(16.5))
+                .text_color(pal.text2)
+                .line_clamp(2)
+                .overflow_hidden()
+                .child(item.body.clone())
+        } else {
+            div()
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(pal.text2)
+                .truncate()
+                .whitespace_nowrap()
+                .child(item.body.clone())
+        };
 
         let left_spine = div()
             .w(px(3.0))
-            .h(px(38.0))
+            .h(px(spine_h))
             .flex_none()
             .rounded_full()
             .bg(linear_gradient(
@@ -620,19 +710,11 @@ impl NotificationPopupView {
                 linear_color_stop(hex(accent_2), 1.0),
             ));
 
-        let avatar_aura = div()
-            .absolute()
-            .left(px(-16.0))
-            .top(px(-6.0))
-            .size(px(100.0))
-            .rounded_full()
-            .bg(hexa(accent, if pal.is_dark { 0.15 } else { 0.09 }));
-
         let top_sheen = div()
             .absolute()
             .top_0()
-            .left(px(18.0))
-            .right(px(18.0))
+            .left(px(CARD_RADIUS))
+            .right(px(CARD_RADIUS))
             .h(px(1.0))
             .bg(linear_gradient(
                 90.0,
@@ -642,10 +724,11 @@ impl NotificationPopupView {
 
         let progress_bar = div()
             .absolute()
-            .bottom_0()
-            .left_0()
+            .bottom(px(1.0))
+            .left(px(CARD_RADIUS))
             .h(px(2.0))
-            .w(px(CARD_W * progress))
+            .rounded_full()
+            .w(px(((CARD_W - CARD_RADIUS * 2.0) * progress).max(0.0)))
             .bg(linear_gradient(
                 90.0,
                 linear_color_stop(hexa(accent, 0.25), 0.0),
@@ -659,8 +742,8 @@ impl NotificationPopupView {
             .relative()
             .flex_none()
             .w(px(CARD_W))
-            .h(px(CARD_H))
-            .rounded(px(18.0))
+            .h(px(card_h))
+            .rounded(px(CARD_RADIUS))
             .overflow_hidden()
             .bg(linear_gradient(
                 138.0,
@@ -670,29 +753,21 @@ impl NotificationPopupView {
             .border_1()
             .border_color(rim_idle)
             .hover(move |style| style.border_color(rim_hover))
-            .shadow(vec![
-                BoxShadow {
-                    color: hexa(0x020617, if pal.is_dark { 0.52 } else { 0.14 }),
-                    offset: point(px(0.0), px(8.0)),
-                    blur_radius: px(18.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hexa(accent, if pal.is_dark { 0.18 } else { 0.10 }),
-                    offset: point(px(0.0), px(2.0)),
-                    blur_radius: px(12.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ])
+            .shadow(vec![BoxShadow {
+                // `blur_radius * 3 + offset_y = 15.5px < SHADOW_PAD (18px)` để bóng tan hẳn 0%
+                // bên trong khung cửa sổ, không bao giờ bị cắt thành khung chữ nhật đen mờ.
+                color: hexa(0x020617, if pal.is_dark { 0.22 } else { 0.10 }),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(4.5),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
             .flex()
             .items_center()
             .pl(px(10.0))
             .pr(px(12.0))
             .gap(px(10.0))
             .cursor_pointer()
-            .child(avatar_aura)
             .child(top_sheen)
             .child(left_spine)
             .child(avatar_pod)
@@ -702,7 +777,7 @@ impl NotificationPopupView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(if multiline { 3.5 } else { 2.0 }))
                     .child(header)
                     .child(body),
             )
@@ -816,5 +891,47 @@ mod tests {
         let mut cloud = base.clone();
         cloud.is_cloud = true;
         assert_eq!(resolve_card_accent_rgb(&cloud, 0x0b7cff), (0x0b7cff, 0x0b7cff));
+    }
+
+    #[test]
+    fn single_vs_multiline_card_height_adapts_to_body_length() {
+        assert!(!is_multiline_body("1 line notification"));
+        assert!(!is_multiline_body("[Hình ảnh]"));
+        assert!(is_multiline_body("WWW WWW WWW WWW WWW WWW WWW WWW WWW"));
+        assert!(is_multiline_body("Dòng một\nDòng hai"));
+        assert!(is_multiline_body(
+            "Thông báo hoạt động bình thường! Bạn sẽ nhận được banner khi có tin nhắn mới."
+        ));
+
+        let make_entry = |id: u64, body: &str| Entry {
+            id,
+            remaining_ms: TOAST_TTL_MS,
+            payload: DesktopToastPayload {
+                thread_id: "t".into(),
+                title: "Mẹ Yêu".into(),
+                body: body.into(),
+                avatar: String::new(),
+                avatar_name: "Mẹ Yêu".into(),
+                member_avatars: Vec::new(),
+                member_count: 0,
+                is_group: false,
+                is_cloud: false,
+                is_summary: false,
+                is_test: false,
+            },
+        };
+        let one = vec![make_entry(1, "1 line notification")];
+        let mixed = vec![
+            make_entry(1, "1 line notification"),
+            make_entry(2, "Tin nhắn dài hơn hẳn để chắc chắn xuống thành hai dòng hiển thị"),
+        ];
+        assert_eq!(
+            f32::from(popup_size_for_entries(&one).height),
+            SHADOW_PAD_Y * 2.0 + CARD_H_SINGLE
+        );
+        assert_eq!(
+            f32::from(popup_size_for_entries(&mixed).height),
+            SHADOW_PAD_Y * 2.0 + CARD_H_SINGLE + CARD_GAP + CARD_H_MULTI
+        );
     }
 }
