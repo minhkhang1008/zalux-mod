@@ -4,6 +4,14 @@ Tài liệu này ghi nhận đầy đủ ghi chú phát hành của **Zalux Mod*
 
 ---
 
+## [v1.3.5] - 2026-12-20
+
+- Sửa lỗi khung trắng quanh biểu tượng Zalux Mod trên Dock của macOS. Giữ nguyên vị trí chữ `Zx` và nhãn `MOD` của bản v1.3.4.
+
+**Full Changelog**: https://github.com/minhkhang1008/zalux-mod/compare/v1.3.4...v1.3.5
+
+---
+
 ## [v1.3.4] - 2026-12-20
 
 Bản cập nhật làm mới biểu tượng ứng dụng `Zx MOD` (chữ cân đối hơn trong bong bóng thoại) trên mọi nền tảng và bổ sung Nhật ký phiên bản đầy đủ cho cả Zalux Mod lẫn bản gốc.

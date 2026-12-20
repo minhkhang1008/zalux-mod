@@ -10,7 +10,7 @@ exclude = [
 
 [package]
 name = "zalux-r"
-version = "1.3.4"
+version = "1.3.5"
 edition = "2021"
 description = "Zalux Mod - native desktop client for Zalo (fork of zalux-r)"
 license = "GPL-3.0-only"
