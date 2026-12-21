@@ -1,6 +1,7 @@
 //! Kho lưu trữ SQLCipher cục bộ: lược đồ bảng, chỉ mục FTS5 tiếng Việt và truy vấn tin nhắn.
 
 pub mod wallpaper;
+pub mod history_import;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13613,4 +13614,48 @@ mod tests {
         db.delete_ai_turn(tid).expect("delete turn");
         assert!(db.load_ai_turns("t_open", 10).unwrap().is_empty());
     }
+}
+
+/// Cold-start relocation only. Open an existing DB without schema migrations,
+/// recovery or CREATE. Rebase managed paths only on the staged copy.
+pub fn relocation_check(
+    path: &Path,
+    uid: Option<&str>,
+    move_to: Option<(&Path, &Path, &Path)>,
+) -> Result<(), String> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| e.to_string())?;
+    if !is_plaintext_sqlite_file(path) {
+        let key = uid
+            .and_then(crate::vault::current_db_key_hex)
+            .ok_or("SQLCipher key unavailable")?;
+        apply_sqlcipher_key(&db, &key)?;
+    }
+    let check = || -> rusqlite::Result<bool> {
+        if let Some((old, canonical, new)) = move_to {
+            let has_files:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_files')",[],|r|r.get(0))?;
+            if has_files {
+                let suffix = std::path::MAIN_SEPARATOR;
+                let rebase = |prefix: &Path| {
+                    db.execute(
+                        "UPDATE local_files SET local_path=?2 || substr(local_path,length(?1)+1)
+                         WHERE substr(local_path,1,length(?1))=?1",
+                        rusqlite::params![format!("{}{suffix}", prefix.display()), format!("{}{suffix}", new.display())],
+                    )
+                };
+                rebase(old)?;
+                if old != canonical {
+                    rebase(canonical)?;
+                }
+            }
+        }
+        let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        let status: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        Ok(busy == 0 && status == "ok")
+    };
+    if !check().map_err(|e| e.to_string())? {
+        return Err("Database busy or integrity check failed".into());
+    }
+    Ok(())
 }

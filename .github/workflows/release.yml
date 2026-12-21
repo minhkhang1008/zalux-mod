@@ -39,6 +39,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  ZALUX_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.ZALUX_GOOGLE_DESKTOP_CLIENT_ID }}
+  ZALUX_GOOGLE_QUOTA_PROJECT: ${{ vars.ZALUX_GOOGLE_QUOTA_PROJECT }}
   ZALUX_UPDATER_PUBKEY: ${{ secrets.UPDATER_PUBLIC_KEY }}
 
 jobs:

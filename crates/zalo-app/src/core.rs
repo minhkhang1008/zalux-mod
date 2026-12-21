@@ -739,7 +739,23 @@ pub fn data_dir_from(
     Ok(base.join("me.zalo.lite.unofficial"))
 }
 
+static ACTIVE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Selected once, under the desktop instance lock, before any database is opened.
+pub fn install_data_dir(path: PathBuf) -> Result<(), String> {
+    ACTIVE_ROOT
+        .set(path)
+        .map_err(|_| "Data directory already selected".to_string())
+}
+
 pub fn default_data_dir() -> Result<PathBuf, String> {
+    ACTIVE_ROOT
+        .get()
+        .cloned()
+        .map(Ok)
+        .unwrap_or_else(bootstrap_dir)
+}
+pub fn bootstrap_dir() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
         if let Some(p) = std::env::var_os("APPDATA")

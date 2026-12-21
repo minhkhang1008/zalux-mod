@@ -1,6 +1,7 @@
 //! Lớp ứng dụng (`src/app/`) — quản lý trạng thái GPUI, Tokio runtime,
 //! điều phối sự kiện realtime và toàn bộ luồng nghiệp vụ bất đồng bộ.
 
+pub mod account_ai;
 pub mod ai_agent;
 pub mod ai_tools;
 pub mod app_lock;

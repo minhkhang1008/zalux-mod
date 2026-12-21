@@ -103,9 +103,9 @@ jobs:
       - name: Test zalo-media
         shell: pwsh
         run: cargo test -p zalo-media --lib
-      - name: Test session restore and logout
+      - name: Test sessions, local imports and resync
         shell: pwsh
-        run: "cargo test -p zalo-app --lib session::tests::"
+        run: "cargo test -p zalo-app --lib -- session::tests:: db::history_import::tests:: rejected_full_resync_keeps_watermarks"
       - name: Clippy
         shell: pwsh
         run: "cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future"
@@ -134,7 +134,8 @@ jobs:
       - name: Build binary, test & clippy
         run: |
           cargo build --bin zalux-r
+          cargo test --bin zalux-r -- --skip live
           cargo test -p zalo-media --lib
           cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
-      - name: Test session restore and logout
-        run: "cargo test -p zalo-app --lib session::tests::"
+      - name: Test sessions, local imports and resync
+        run: "cargo test -p zalo-app --lib -- session::tests:: db::history_import::tests:: rejected_full_resync_keeps_watermarks"

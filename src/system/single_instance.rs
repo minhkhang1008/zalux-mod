@@ -83,7 +83,7 @@ fn unix_socket_path() -> std::path::PathBuf {
             return p.join("zalux-r.sock");
         }
     }
-    let dir = super::window_state::shell_data_dir();
+    let dir = zalo_app::core::bootstrap_dir().expect("bootstrap directory");
     let _ = std::fs::create_dir_all(&dir);
     dir.join("zalux-r.sock")
 }

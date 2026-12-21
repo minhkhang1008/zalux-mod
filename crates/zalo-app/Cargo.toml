@@ -6,6 +6,7 @@ description = "Application state, encrypted SQLCipher storage, realtime events, 
 license = "GPL-3.0-only"
 
 [dependencies]
+tempfile = "3"
 zalo-core = { path = "../zalo-core" }
 zalo-media = { path = "../zalo-media" }
 serde = { version = "1", features = ["derive"] }

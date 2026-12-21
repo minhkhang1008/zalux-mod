@@ -3275,11 +3275,13 @@ impl Render for ComposerView {
         if crate::app::ai_agent::is_ai_draft(&draft) {
             let st_cfg = self.store.clone();
             let model_lbl = {
-                let m = self.store.read(cx).shell_settings.ai_model.trim().to_string();
-                if m.is_empty() {
+                let cfg = &self.store.read(cx).shell_settings;
+                if let Some(account) = cfg.ai_account {
+                    account.label().to_owned()
+                } else if cfg.ai_model.is_empty() {
                     t(lang, "Chưa chọn model", "Model not set").to_string()
                 } else {
-                    m
+                    format!("{} · {}", cfg.connection_label(), cfg.ai_model)
                 }
             };
             root = root.child(
@@ -3331,6 +3333,8 @@ impl Render for ComposerView {
                     .child(
                         div()
                             .id("composer-ai-open-cfg")
+                            .max_w(px(320.))
+                            .truncate()
                             .px(px(8.0))
                             .py(px(2.5))
                             .rounded_full()

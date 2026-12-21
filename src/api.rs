@@ -5171,6 +5171,14 @@ pub fn photo_caption_of(m: &Message) -> String {
 // Đồng bộ / cuộc gọi / gọi nhóm
 // ---------------------------------------------------------------------------
 
+pub(crate) fn history_core() -> &'static AppCore {
+    core()
+}
+
+pub(crate) fn last_sync_ms() -> Option<i64> {
+    core().db.setting("last_sync_ms")?.parse().ok()
+}
+
 pub async fn sync_status() -> Result<Value, String> {
     zalo_app::sync::status(&shared().core.sync)
 }

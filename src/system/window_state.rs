@@ -1,6 +1,9 @@
 //! Lưu trữ hình học cửa sổ và tuỳ chọn giao diện (`shell-settings.json`) trong thư mục dữ liệu ứng dụng
 //! (chỉ gồm kích thước cửa sổ và cờ cấu hình, **không chứa khoá bí mật hay token**).
 
+mod connections;
+pub use connections::{AiConnection, ConnectionChange};
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -179,8 +182,12 @@ pub struct ShellSettings {
     pub strangers_pinned: bool,
     /// Bật trợ lý riêng tư `@AI` ngay trong ô soạn tin ("Chỉ mình bạn thấy").
     pub ai_enabled: bool,
+    pub ai_account: Option<crate::app::account_ai::Account>,
     /// Preset kết nối nhanh: `"ollama"` | `"lmstudio"` | `"openai"` | `"openrouter"` | `"deepseek"` | `"gemini"` | `"custom"`.
     pub ai_preset: String,
+    pub ai_name: String,
+    pub ai_models: Vec<String>,
+    pub ai_saved: Vec<AiConnection>,
     /// Base URL chuẩn OpenAI-compatible (vd `http://localhost:11434/v1` hoặc `https://api.openai.com/v1`).
     pub ai_base_url: String,
     /// Tên model đang chọn (vd `qwen2.5:7b`, `gpt-4o-mini`, `deepseek-chat`).
@@ -189,6 +196,7 @@ pub struct ShellSettings {
     pub ai_encrypted_api_key: String,
     /// Cho phép `@AI` tra cứu thông tin trên Web khi cần.
     pub ai_allow_web_search: bool,
+    pub ai_codex_recent: bool,
     /// Cho phép `@AI` tìm chéo sang các hội thoại khác (vẫn luôn chặn cứng mọi hội thoại ẩn / khoá PIN).
     pub ai_allow_cross_chat: bool,
     /// Tạm ẩn các thẻ `@AI` trên luồng chat hiện tại để xem khung chat nguyên bản.
@@ -198,6 +206,7 @@ pub struct ShellSettings {
 pub fn ai_preset_base_url(preset: &str) -> Option<&'static str> {
     match preset.trim() {
         "ollama" => Some("http://localhost:11434/v1"),
+        "zai" => Some("https://api.z.ai/api/paas/v4"),
         "lmstudio" => Some("http://localhost:1234/v1"),
         "openai" => Some("https://api.openai.com/v1"),
         "openrouter" => Some("https://openrouter.ai/api/v1"),
@@ -274,11 +283,16 @@ impl Default for ShellSettings {
             sidebar_collapsed: false,
             strangers_pinned: false,
             ai_enabled: true,
+            ai_account: None,
             ai_preset: "ollama".into(),
+            ai_name: String::new(),
+            ai_models: vec![],
+            ai_saved: vec![],
             ai_base_url: "http://localhost:11434/v1".into(),
             ai_model: String::new(),
             ai_encrypted_api_key: String::new(),
             ai_allow_web_search: true,
+            ai_codex_recent: false,
             ai_allow_cross_chat: false,
             ai_hide_cards: false,
         }
@@ -336,6 +350,7 @@ impl ShellSettings {
                 | "sidebar_bubble_timer_bar"
                 | PIN_STRANGERS
                 | "ai_enabled"
+                | "ai_codex_recent"
                 | "ai_allow_web_search"
                 | "ai_allow_cross_chat"
                 | "ai_hide_cards" => {
@@ -361,6 +376,7 @@ impl ShellSettings {
                         "sidebar_bubble_timer_bar" => out.sidebar_bubble_timer_bar = b,
                         PIN_STRANGERS => out.strangers_pinned = b,
                         "ai_enabled" => out.ai_enabled = b,
+                        "ai_codex_recent" => out.ai_codex_recent = b,
                         "ai_allow_web_search" => out.ai_allow_web_search = b,
                         "ai_allow_cross_chat" => out.ai_allow_cross_chat = b,
                         "ai_hide_cards" => out.ai_hide_cards = b,
@@ -534,19 +550,20 @@ impl ShellSettings {
                         }
                     }
                 }
+                "ai_connection_change" => {
+                    if let Ok(change) = serde_json::from_value(v.clone()) {
+                        out.change_connection(change);
+                    }
+                }
+                "ai_account" => {
+                    if let Ok(account) = serde_json::from_value(v.clone()) {
+                        out.ai_account = account;
+                    }
+                }
                 "ai_preset" => {
                     if let Some(s) = v.as_str() {
                         let clean = s.trim();
-                        if matches!(
-                            clean,
-                            "ollama"
-                                | "lmstudio"
-                                | "openai"
-                                | "openrouter"
-                                | "deepseek"
-                                | "gemini"
-                                | "custom"
-                        ) {
+                        if clean == "custom" || ai_preset_base_url(clean).is_some() {
                             out.ai_preset = clean.to_string();
                         }
                     }
@@ -663,6 +680,8 @@ pub fn save_window_state(dir: &Path, state: &WindowState) {
 impl ShellSettings {
     /// Chuẩn hoá mọi trường sau khi nạp từ `shell-settings.json` (chống file chỉnh tay/hỏng biên).
     pub fn sanitized(mut self) -> Self {
+        self.ai_saved.retain(AiConnection::valid);
+        self.ai_saved.truncate(connections::MAX_SAVED_AI_CONNECTIONS);
         if !matches!(self.theme.as_str(), "dark" | "light" | "system") {
             self.theme = "dark".to_string();
         }
@@ -704,6 +723,12 @@ pub fn load_shell_settings(dir: &Path) -> ShellSettings {
         .ok()
         .and_then(|s| {
             let mut json = serde_json::from_str::<serde_json::Value>(&s).ok()?;
+            // Retired CLI users must explicitly choose a new provider before sending prompts.
+            if json.get("ai_account").is_some_and(|v| !v.is_null()
+                && serde_json::from_value::<crate::app::account_ai::Account>(v.clone()).is_err()) {
+                json["ai_account"] = serde_json::Value::Null;
+                json["ai_enabled"] = false.into();
+            }
             // Chỉ chuyển cỡ chữ cũ nếu chưa có tỷ lệ riêng. Giữ nguyên composer_fmt.
             if json.get("ui_zoom").is_none() {
                 let zoom = match json.get("font_size").and_then(|v| v.as_str()) {
@@ -1023,6 +1048,35 @@ pub fn effective_download_dir() -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn removed_cli_preserves_other_settings() {
+        let dir = temp_dir("legacy-gemini");
+        fs::write(shell_settings_path(&dir), serde_json::json!({
+            "ai_account": "Gemini", "ai_enabled": true, "ai_model": "local", "sidebar_collapsed": true
+        }).to_string()).unwrap();
+        let cfg = load_shell_settings(&dir);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(!cfg.ai_enabled);
+        assert_eq!(cfg.ai_account, None);
+        assert!(cfg.sidebar_collapsed);
+        assert_eq!(cfg.ai_model, "local");
+    }
+
+    #[test]
+    fn zai_preset_round_trip() {
+        let cfg = ShellSettings::default().merged_with_patch(&serde_json::json!({
+            "ai_preset": "zai",
+            "ai_base_url": ai_preset_base_url("zai"),
+            "ai_model": "glm-4.7-flash"
+        }));
+        let restored: ShellSettings = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert_eq!(restored.ai_preset, "zai");
+        assert_eq!(restored.ai_base_url, "https://api.z.ai/api/paas/v4");
+        assert_eq!(restored.ai_model, "glm-4.7-flash");
+        let invalid = restored.merged_with_patch(&serde_json::json!({"ai_preset":"unknown"}));
+        assert_eq!(invalid.ai_preset, "zai");
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "zalux-shell-ws-{tag}-{}-{}",
@@ -1293,18 +1347,24 @@ mod tests {
             sidebar_collapsed: true,
             strangers_pinned: true,
             ai_enabled: true,
+            ai_account: Some(crate::app::account_ai::Account::ChatGPT),
             ai_preset: "ollama".into(),
+            ai_name: String::new(),
+            ai_models: vec![],
+            ai_saved: vec![],
             ai_base_url: "http://localhost:11434/v1".into(),
             ai_model: String::new(),
             ai_encrypted_api_key: String::new(),
             ai_allow_web_search: true,
+            ai_codex_recent: false,
             ai_allow_cross_chat: false,
             ai_hide_cards: false,
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 47);
+        assert_eq!(obj.len(), 52);
+        assert_eq!(v["ai_account"], "ChatGPT");
         assert_eq!(v[PIN_STRANGERS], true);
         assert_eq!(v["oled_dark"], false);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);

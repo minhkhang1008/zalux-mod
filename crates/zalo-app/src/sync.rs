@@ -191,6 +191,7 @@ struct Friend {
 
 #[derive(Default)]
 pub struct SyncManager {
+    importing: std::sync::atomic::AtomicBool,
     inner: Mutex<Inner>,
     queue: Mutex<Option<mpsc::UnboundedSender<core_sync::UploadBatch>>>,
     rpc_ack_waiters: Mutex<HashMap<String, tokio::sync::oneshot::Sender<(i64, String)>>>,
@@ -201,7 +202,23 @@ pub struct SyncManager {
     cancel_notify: Arc<tokio::sync::Notify>,
 }
 
+pub(crate) struct ImportLease<'a>(&'a SyncManager);
+
+impl Drop for ImportLease<'_> {
+    fn drop(&mut self) {
+        self.0.importing.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl SyncManager {
+    pub(crate) fn reserve_import(&self) -> Result<ImportLease<'_>, String> {
+        let st = self.lock()?;
+        if st.running || self.importing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err("Sync or import already running".into());
+        }
+        Ok(ImportLease(self))
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, String> {
         self.inner.lock().map_err(|e| format!("sync lock: {e}"))
     }
@@ -883,9 +900,8 @@ pub async fn start(core: &Arc<AppCore>) -> Result<Value, String> {
     start_with_options(core, 0, None).await
 }
 
-/// Xoá watermark diff và chạy đồng bộ toàn bộ lại từ đầu (không áp trần 250 hội thoại).
+/// Bỏ qua watermark diff và chạy đồng bộ toàn bộ lại từ đầu (không áp trần 250 hội thoại).
 pub async fn start_full(core: &Arc<AppCore>) -> Result<Value, String> {
-    core.db.clear_sync_watermarks();
     start_with_mode(core, 0, None, true).await
 }
 
@@ -914,8 +930,8 @@ async fn start_with_mode(
     let mgr = core.sync.clone();
     {
         let mut st = mgr.lock()?;
-        if st.running {
-            return Err("Đang đồng bộ rồi".into());
+        if st.running || mgr.importing.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Đang đồng bộ hoặc nhập dữ liệu".into());
         }
         // Giữ chỗ ngay để hai lần bấm liên tiếp không cùng khởi động.
         mgr.reset_cancel();
@@ -1023,7 +1039,7 @@ async fn start_with_mode(
         st.total_chunks = 0;
         st.done_chunks = 0;
         st.reprepare_attempts = 0;
-        st.watermarks = core.db.get_sync_watermarks();
+        st.watermarks = if full_mode { HashMap::new() } else { core.db.get_sync_watermarks() };
         st.full_mode = full_mode;
         st.decode_failed_partitions.clear();
         st.final_convs_count = 0;
@@ -2191,6 +2207,7 @@ async fn process_batch(
             }
             record_decode_failed_batch(mgr, &batch);
         }
+        let full_mode = mgr.lock()?.full_mode;
         let prepared = decoded.prepared;
         if !prepared.is_empty() {
             let db = core.db.clone();
@@ -2227,7 +2244,7 @@ async fn process_batch(
                     let save_ms = t_save.elapsed().as_millis();
                     out.push((part_id, msg_len, min_ts, n, save_ms));
                 }
-                if !wm_batch.is_empty()
+                if !full_mode && !wm_batch.is_empty()
                     && !cancel_db.load(std::sync::atomic::Ordering::Acquire)
                     && core_chk.check_session_guard(&guard_chk)
                 {
@@ -2766,6 +2783,7 @@ async fn start_message_pipeline(core: &Arc<AppCore>, mgr: &Arc<SyncManager>) -> 
         }
         if core.check_session_guard(&guard) {
             core.db.set_setting("initial_sync_done", "1");
+            core.db.set_setting("last_sync_ms", &now_ms().to_string());
             core.db.run_pragma_optimize();
             core.db.shrink_memory();
         }
@@ -3044,6 +3062,7 @@ async fn on_message_session_finished(
     sid: &str,
 ) -> Result<(), String> {
     let guard = core.session_guard();
+    let clean;
     let (all_done, has_pending, chunk_idx, finished_len, total_convs, total_msgs, release_all, finished_marks) = {
         let mut st = mgr.lock()?;
         let Some(sess) = st.sessions.get_mut(sid) else {
@@ -3073,6 +3092,7 @@ async fn on_message_session_finished(
         let msgs = st.messages;
         let has_pending = !st.pending_chunks.is_empty();
         let all_sessions_done = st.sessions.values().all(|s| s.done);
+        clean = st.decode_failed_partitions.is_empty() && st.error.is_none();
         if !has_pending && all_sessions_done {
             st.running = false;
             st.done = true;
@@ -3140,6 +3160,9 @@ async fn on_message_session_finished(
             let guard_chk = guard.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 if core_chk.check_session_guard(&guard_chk) {
+                    if clean {
+                        db_rep.set_setting("last_sync_ms", &now_ms().to_string());
+                    }
                     db_rep.set_setting("initial_sync_done", "1");
                     let rx_fixed = db_rep.backfill_reactions_from_ledger();
                     if rx_fixed > 0 {
@@ -3948,6 +3971,22 @@ mod tests {
             msg_type: 0,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_full_resync_keeps_watermarks() {
+        let (core, _dir) = sync_core("busy-full");
+        let core = Arc::new(core);
+        core.db.upsert_sync_watermarks_batch(&[("oneone/22".into(),"22".into(),1,42,true)]);
+        let before = core.db.get_sync_watermarks();
+        assert!(!before.is_empty());
+        core.sync.lock().unwrap().running = true;
+        assert!(start_full(&core).await.is_err());
+        assert!(core.sync.reserve_import().is_err());
+        core.sync.lock().unwrap().running = false;
+        let _lease = core.sync.reserve_import().unwrap();
+        assert!(start_full(&core).await.is_err());
+        assert_eq!(before,core.db.get_sync_watermarks());
     }
 
     #[test]

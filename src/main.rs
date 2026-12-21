@@ -606,9 +606,31 @@ fn configure_safe_stdio_log_windows() {
 }
 
 fn main() {
+    let cli = selftest::cli_api_check_mode();
+    let _guard = if cli.is_none() {
+        let Some(guard) = system::single_instance::acquire_or_activate() else {
+            return;
+        };
+        Some(guard)
+    } else {
+        None
+    };
+    let exclusive = cli.is_none()
+        && !selftest::is_headless_self_test()
+        && std::env::var("ZALUX_ALLOW_MULTI_INSTANCE").as_deref() != Ok("1");
+    let _profile_lock = system::data_location::initialize(exclusive).unwrap_or_else(|e| {
+        eprintln!("Zalux: {e:#}");
+        if cli.is_none() && !selftest::is_headless_self_test() {
+            rfd::MessageDialog::new()
+                .set_title("Zalux • Data")
+                .set_description(format!("{e:#}"))
+                .show();
+        }
+        std::process::exit(1);
+    });
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
     // hoặc `ZALUX_API_CHECK=1` / `ZALUX_API_WATCH=60`).
-    if let Some(watch_secs) = selftest::cli_api_check_mode() {
+    if let Some(watch_secs) = cli {
         let code = selftest::run_headless_api_check(watch_secs);
         std::process::exit(code);
     }
@@ -680,12 +702,6 @@ fn main() {
 
     // Đánh dấu mốc boot cho startup grace gate của tray/SNI menu echo.
     system::note_boot();
-
-    // Chống mở trùng nhiều instance (Linux / Windows / macOS):
-    // nếu đã có Zalux Mod đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
-    let Some(_instance_guard) = system::single_instance::acquire_or_activate() else {
-        return;
-    };
 
     // Khởi tạo Tokio runtime nền & giữ EnterGuard sống xuyên suốt event loop GPUI
     // để bất kỳ mã async/Tokio nào chạm luồng chính cũng không bao giờ panic.

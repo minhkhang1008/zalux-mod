@@ -10,6 +10,7 @@
 //!   có sẵn, ưu tiên GStreamer (`gst-play-1.0`) → PipeWire/Pulse → ALSA →
 //!   ffmpeg/mpg123/mpv/vlc. Không có player nào → silently skip.
 
+pub mod editor;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -345,7 +346,7 @@ pub fn set_ringtone(file: &str) -> Result<(), String> {
         update_setup_key(&call_engine_config_dir(), "ringtone", None);
         return Ok(());
     }
-    if !is_safe_sound_name(file) || !file.ends_with(".mp3") {
+    if !is_safe_sound_name(file) || !(file.ends_with(".mp3") || file.ends_with(".wav")) {
         return Err("Tên file ringtone không hợp lệ".into());
     }
     let src = sounds_dir().join(file);
@@ -1055,7 +1056,7 @@ Thả các file âm thanh vào thư mục này (tên không dấu cách đặc b
 a-z 0-9 . _ - space, tối đa 128 ký tự):
 
   noti-<ten>.mp3|wav|ogg      -> danh sách âm thông báo (cài đặt > Thông báo)
-  ringtone-<ten>.mp3          -> danh sách ringtone cho cuộc gọi đến
+  ringtone-<ten>.mp3|wav          -> danh sách ringtone cho cuộc gọi đến
                                  (zcall-engine đọc za-setup.json -> key `ringtone`)
 
 noti-default.wav là âm \"ding\" tổng hợp bằng code (placeholder, không phải
@@ -1238,11 +1239,8 @@ mod tests {
         // set_ringtone chạm env global (sounds/config dir) — test riêng phần
         // validate tên qua API thuần:
         assert!(is_safe_sound_name("ringtone-a.mp3"));
-        // ringtone cho engine chỉ nhận .mp3 (wav/ogg là noti-only)
         let r = set_ringtone("../evil.mp3");
         assert!(r.is_err());
-        let r2 = set_ringtone("ringtone-a.wav");
-        assert!(r2.is_err()); // ringtone engine chỉ nhận mp3
     }
 
     #[test]

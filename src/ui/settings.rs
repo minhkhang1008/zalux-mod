@@ -1,7 +1,9 @@
-//! Hộp thoại Thiết lập Zalux Mod trên GPUI (5 tab:
-//! Chung · Riêng tư · Âm thanh · Phản hồi nhanh · Hệ thống) + modal Đồng bộ lịch sử.
-
+//! Settings tabs and the phone history sync dialog.
+mod data;
 mod font_picker;
+mod ringtone;
+mod account;
+mod connections;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -37,6 +39,7 @@ enum SettingsTab {
     Privacy,
     Sound,
     QuickReply,
+    Data,
     System,
 }
 
@@ -47,13 +50,15 @@ impl SettingsTab {
             2 => Self::Sound,
             3 => Self::QuickReply,
             4 => Self::System,
+            5 => Self::Data,
             _ => Self::General,
         }
     }
 
-    fn all() -> [Self; 5] {
+    fn all() -> [Self; 6] {
         [
             Self::General,
+            Self::Data,
             Self::Privacy,
             Self::Sound,
             Self::QuickReply,
@@ -63,6 +68,7 @@ impl SettingsTab {
 
     fn id(self) -> &'static str {
         match self {
+            Self::Data => "set-tab-data",
             Self::General => "set-tab-general",
             Self::Privacy => "set-tab-privacy",
             Self::Sound => "set-tab-sound",
@@ -73,6 +79,7 @@ impl SettingsTab {
 
     fn label(self, lang: Lang) -> &'static str {
         match self {
+            Self::Data => t(lang, "Dữ liệu", "Data"),
             Self::General => t(lang, "Chung", "General"),
             Self::Privacy => t(lang, "Riêng tư", "Privacy"),
             Self::Sound => t(lang, "Âm thanh", "Sound"),
@@ -775,8 +782,15 @@ fn section_title(label: impl Into<SharedString>, pal: Palette) -> AnyElement {
         .into_any_element()
 }
 
+const ZAI_FLASH_MODELS: [&str; 2] = ["glm-4.7-flash", "glm-4.5-flash"];
+
+fn ai_endpoint_accepts_saved_key(connection: &window_state::AiConnection, url: &str) -> bool {
+    connection.key.is_empty() || connection.url.trim_end_matches('/') == url
+}
+
 const AI_PRESETS: &[(&str, &str, &str)] = &[
     ("ollama", "Ollama Local", "Ollama Local"),
+    ("zai", "Z.ai · Flash miễn phí", "Z.ai · Free Flash"),
     ("lmstudio", "LM Studio", "LM Studio"),
     ("openai", "OpenAI", "OpenAI"),
     ("openrouter", "OpenRouter", "OpenRouter"),
@@ -807,27 +821,9 @@ fn resolve_ai_preset_for_url(current_preset: &str, url: &str) -> &'static str {
         return "custom";
     }
     let clean_url = url.trim().trim_end_matches('/');
-    if let Some(expected) = window_state::ai_preset_base_url(cur) {
-        if expected.trim_end_matches('/').eq_ignore_ascii_case(clean_url) {
-            return match cur {
-                "ollama" => "ollama",
-                "lmstudio" => "lmstudio",
-                "openai" => "openai",
-                "openrouter" => "openrouter",
-                "deepseek" => "deepseek",
-                "gemini" => "gemini",
-                _ => "custom",
-            };
-        }
-    }
-    for p in ["ollama", "lmstudio", "openai", "openrouter", "deepseek", "gemini"] {
-        if let Some(expected) = window_state::ai_preset_base_url(p) {
-            if expected.trim_end_matches('/').eq_ignore_ascii_case(clean_url) {
-                return p;
-            }
-        }
-    }
-    "custom"
+    AI_PRESETS.iter().map(|&(id, _, _)| id).find(|id| {
+        window_state::ai_preset_base_url(id).is_some_and(|url| url == clean_url)
+    }).unwrap_or("custom")
 }
 
 // ---------------------------------------------------------------------------
@@ -837,11 +833,13 @@ fn resolve_ai_preset_for_url(current_preset: &str, url: &str) -> &'static str {
 pub struct SettingsModalView {
     store: Entity<AppStore>,
     tab: SettingsTab,
+    data: data::State,
     was_open: bool,
     oled_reveal: ToggleMotion,
     oled_switch: ToggleMotion,
     sound_sub: usize, // 0 = Nhạc chuông, 1 = Thông báo
     playing_file: Option<String>,
+    ring: ringtone::Draft,
     playing_seq: u64,
     pin_input: Entity<InputState>,
     qr_input: Entity<InputState>,
@@ -869,12 +867,20 @@ pub struct SettingsModalView {
     account_seen_loading: bool,
     account_seen_saving: bool,
     account_seen_loaded_gen: u64,
+    login: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    signing_out: bool,
+    codex_verified: Option<bool>,
+    ai_switching: bool,
+    chatgpt_profiles: Vec<(String, String, usize)>,
+    account_error: Option<String>,
     ai_subview_open: bool,
     ai_scroll: ScrollHandle,
     ai_url_input: Entity<InputState>,
     ai_key_input: Entity<InputState>,
     ai_model_input: Entity<InputState>,
-    ai_discovered_models: Vec<String>,
+    editor: connections::Editor,
+    ai_name_input: Entity<InputState>,
+    ai_search: Entity<InputState>,
     ai_fetching_models: bool,
     ai_testing_conn: bool,
     ai_saving_cfg: bool,
@@ -919,6 +925,8 @@ impl SettingsModalView {
             ))
         });
         let primary_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#0b7cff"));
+        let ai_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t(lang, "Ví dụ: Cá nhân, Công việc", "e.g. Personal, Work")));
+        let ai_search = cx.new(|cx| InputState::new(window, cx).placeholder(t(lang, "Tìm nhà cung cấp, tên khoá hoặc model", "Search provider, key name or model")));
         let ai_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("http://localhost:11434/v1")
         });
@@ -936,10 +944,12 @@ impl SettingsModalView {
         });
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(&ai_search, window, |_, _, _: &InputEvent, _, cx| cx.notify()));
         subs.push(cx.observe(&store, |this, store, cx| {
             if !store.read(cx).settings_open {
                 sound::stop_preview();
                 this.playing_file = None;
+                this.ring.release();
                 let was_drag = this.picker_drag_sv || this.picker_drag_hue;
                 this.picker_drag_sv = false;
                 this.picker_drag_hue = false;
@@ -954,6 +964,7 @@ impl SettingsModalView {
                 }
                 this.editing_qr_idx = None;
                 this.release_preview_open = false;
+                this.cancel_login();
                 this.ai_subview_open = false;
                 this.ai_status_msg = None;
                 this.font_picker.cancel();
@@ -1003,6 +1014,13 @@ impl SettingsModalView {
             &ai_url_input,
             window,
             |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) &&
+                    this.ai_url_input.read(cx).value().trim().trim_end_matches('/') != this.editor.draft.url {
+                    this.invalidate_catalog(cx);
+                    if !this.ai_key_input.read(cx).value().is_empty() {
+                        this.ai_key_input.update(cx, |i,cx| i.set_value("",window,cx));
+                    }
+                }
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.save_ai_config(window, cx);
                 }
@@ -1012,6 +1030,9 @@ impl SettingsModalView {
             &ai_key_input,
             window,
             |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.key_input_changed(cx);
+                }
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.save_ai_config(window, cx);
                 }
@@ -1030,10 +1051,12 @@ impl SettingsModalView {
         Self {
             store,
             tab: SettingsTab::General,
+            data: data::State::default(),
             was_open: false,
             oled_reveal: ToggleMotion::default(),
             oled_switch: ToggleMotion::default(),
             sound_sub: 0,
+            ring: Default::default(),
             playing_file: None,
             playing_seq: 0,
             pin_input,
@@ -1064,12 +1087,20 @@ impl SettingsModalView {
             noti_diag: None,
             account_seen_saving: false,
             account_seen_loaded_gen: 0,
+            login: None,
+            signing_out: false,
+            codex_verified: None,
+            ai_switching: false,
+            chatgpt_profiles: Vec::new(),
+            account_error: None,
             ai_subview_open: false,
             ai_scroll: ScrollHandle::new(),
             ai_url_input,
             ai_key_input,
             ai_model_input,
-            ai_discovered_models: Vec::new(),
+            editor: Default::default(),
+            ai_name_input,
+            ai_search,
             ai_fetching_models: false,
             ai_testing_conn: false,
             ai_saving_cfg: false,
@@ -1234,6 +1265,7 @@ impl SettingsModalView {
             return true;
         }
         if self.ai_subview_open {
+            self.cancel_login();
             self.ai_subview_open = false;
             cx.notify();
             return true;
@@ -1280,6 +1312,7 @@ impl SettingsModalView {
         self.sidebar_config_open = false;
         self.primary_hex_open = false;
         self.tab = tab;
+        self.data.loaded = None;
         if tab == SettingsTab::System {
             updater_actions::load_releases_history(self.store.clone(), false, cx);
         }
@@ -1295,476 +1328,14 @@ impl SettingsModalView {
         cx.notify();
     }
 
-    fn sync_ai_inputs_from_cfg(
-        &mut self,
-        cfg: &window_state::ShellSettings,
-        lang: Lang,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let url_val = cfg.ai_base_url.clone();
-        let model_val = cfg.ai_model.clone();
-        let has_key = !cfg.ai_encrypted_api_key.trim().is_empty();
-        self.last_ai_has_key = has_key;
-        self.ai_url_input.update(cx, |inp, cx| {
-            inp.set_value(url_val, window, cx);
-        });
-        self.ai_key_input.update(cx, |inp, cx| {
-            inp.set_value("", window, cx);
-            inp.set_placeholder(ai_key_placeholder(lang, has_key), window, cx);
-        });
-        self.ai_model_input.update(cx, |inp, cx| {
-            inp.set_value(model_val, window, cx);
-            inp.set_placeholder(
-                t(
-                    lang,
-                    "vd: qwen2.5:7b, gpt-4o-mini, deepseek-chat",
-                    "e.g. qwen2.5:7b, gpt-4o-mini, deepseek-chat",
-                ),
-                window,
-                cx,
-            );
-        });
-    }
-
     fn open_ai_subview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (cfg, lang) = {
-            let s = self.store.read(cx);
-            (s.shell_settings.clone(), s.lang())
-        };
-        self.sync_ai_inputs_from_cfg(&cfg, lang, window, cx);
+        let cfg = self.store.read(cx).shell_settings.clone();
+        self.reset_connections(window, cx);
+        self.refresh_codex_status(cfg.ai_account, cx);
         self.release_preview_open = false;
         self.ai_status_msg = None;
         self.ai_subview_open = true;
         cx.notify();
-    }
-
-    fn select_ai_preset(
-        &mut self,
-        preset_id: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.ai_status_msg = None;
-        self.ai_discovered_models.clear();
-        if let Some(default_url) = window_state::ai_preset_base_url(preset_id) {
-            self.ai_url_input.update(cx, |inp, cx| {
-                inp.set_value(default_url, window, cx);
-            });
-            apply_shell_patch(
-                &self.store,
-                json!({
-                    "ai_preset": preset_id,
-                    "ai_base_url": default_url,
-                }),
-                Some(window),
-                cx,
-            );
-        } else {
-            apply_shell_patch(
-                &self.store,
-                json!({ "ai_preset": preset_id }),
-                Some(window),
-                cx,
-            );
-        }
-        cx.notify();
-    }
-
-    fn clear_ai_api_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let lang = self.store.read(cx).lang();
-        self.last_ai_has_key = false;
-        self.ai_key_input.update(cx, |inp, cx| {
-            inp.set_value("", window, cx);
-            inp.set_placeholder(ai_key_placeholder(lang, false), window, cx);
-        });
-        apply_shell_patch(
-            &self.store,
-            json!({ "ai_encrypted_api_key": "" }),
-            Some(window),
-            cx,
-        );
-        let msg = t(
-            lang,
-            "Đã xoá API Key đã lưu khỏi thiết bị.",
-            "Cleared saved API key from this device.",
-        )
-        .to_string();
-        self.ai_status_msg = Some((msg.clone(), false));
-        self.store.update(cx, |s, cx| {
-            s.show_toast(msg, false, cx);
-        });
-        cx.notify();
-    }
-
-    fn save_ai_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ai_saving_cfg {
-            return;
-        }
-        let raw_url = self
-            .ai_url_input
-            .read(cx)
-            .value()
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        let raw_model = self.ai_model_input.read(cx).value().trim().to_string();
-        let raw_key = self.ai_key_input.read(cx).value().trim().to_string();
-        let (cur_preset, lang) = {
-            let s = self.store.read(cx);
-            (s.shell_settings.ai_preset.clone(), s.lang())
-        };
-
-        if !raw_url.is_empty()
-            && !raw_url.starts_with("http://")
-            && !raw_url.starts_with("https://")
-        {
-            let err = t(
-                lang,
-                "Base URL cần bắt đầu bằng http:// hoặc https://",
-                "Base URL must start with http:// or https://",
-            )
-            .to_string();
-            self.ai_status_msg = Some((err.clone(), true));
-            self.store.update(cx, |s, cx| {
-                s.show_toast(err, true, cx);
-            });
-            cx.notify();
-            return;
-        }
-
-        let next_preset = resolve_ai_preset_for_url(&cur_preset, &raw_url);
-        apply_shell_patch(
-            &self.store,
-            json!({
-                "ai_base_url": raw_url,
-                "ai_model": raw_model,
-                "ai_preset": next_preset,
-            }),
-            Some(window),
-            cx,
-        );
-
-        if raw_key.is_empty() {
-            let ok_msg = t(
-                lang,
-                "Đã lưu cấu hình @AI.",
-                "Saved @AI configuration.",
-            )
-            .to_string();
-            self.ai_status_msg = Some((ok_msg.clone(), false));
-            self.store.update(cx, |s, cx| {
-                s.show_toast(ok_msg, false, cx);
-            });
-            cx.notify();
-            return;
-        }
-
-        // Xoá ngay bản rõ khỏi ô nhập trước khi mã hoá nền vào Keychain.
-        self.ai_key_input.update(cx, |inp, cx| {
-            inp.set_value("", window, cx);
-        });
-        self.ai_saving_cfg = true;
-        cx.notify();
-
-        let store = self.store.clone();
-        cx.spawn(async move |this, cx| {
-            let enc_res = crate::app::spawn_bg(async move {
-                tokio::task::spawn_blocking(move || crate::api::encrypt_ai_api_key(&raw_key))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-
-            let _ = this.update(cx, |view, cx| {
-                view.ai_saving_cfg = false;
-                let lang = store.read(cx).lang();
-                match enc_res {
-                    Ok(ciphertext) => {
-                        apply_shell_patch(
-                            &store,
-                            json!({ "ai_encrypted_api_key": ciphertext }),
-                            None,
-                            cx,
-                        );
-                        let ok_msg = t(
-                            lang,
-                            "Đã lưu cấu hình và mã hoá API Key vào Keychain.",
-                            "Saved configuration and encrypted API key in Keychain.",
-                        )
-                        .to_string();
-                        view.ai_status_msg = Some((ok_msg.clone(), false));
-                        store.update(cx, |s, cx| {
-                            s.show_toast(ok_msg, false, cx);
-                        });
-                    }
-                    Err(err) => {
-                        let err_msg = if lang.is_en() {
-                            format!("Could not encrypt API key in Keychain: {err}")
-                        } else {
-                            format!("Không mã hoá được API Key vào Keychain: {err}")
-                        };
-                        view.ai_status_msg = Some((err_msg.clone(), true));
-                        store.update(cx, |s, cx| {
-                            s.show_toast(err_msg, true, cx);
-                        });
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn fetch_ai_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ai_fetching_models {
-            return;
-        }
-        let raw_url = self
-            .ai_url_input
-            .read(cx)
-            .value()
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        let typed_key = self.ai_key_input.read(cx).value().trim().to_string();
-        let (cur_preset, saved_enc_key, lang) = {
-            let s = self.store.read(cx);
-            (
-                s.shell_settings.ai_preset.clone(),
-                s.shell_settings.ai_encrypted_api_key.clone(),
-                s.lang(),
-            )
-        };
-
-        if raw_url.is_empty()
-            || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://"))
-        {
-            let err = t(
-                lang,
-                "Vui lòng nhập Base URL hợp lệ (http:// hoặc https://) trước khi lấy danh sách Model.",
-                "Please enter a valid Base URL (http:// or https://) before fetching models.",
-            )
-            .to_string();
-            self.ai_status_msg = Some((err, true));
-            cx.notify();
-            return;
-        }
-
-        let next_preset = resolve_ai_preset_for_url(&cur_preset, &raw_url);
-        apply_shell_patch(
-            &self.store,
-            json!({
-                "ai_base_url": raw_url,
-                "ai_preset": next_preset,
-            }),
-            Some(window),
-            cx,
-        );
-
-        self.ai_fetching_models = true;
-        self.ai_status_msg = None;
-        cx.notify();
-
-        let store = self.store.clone();
-        cx.spawn(async move |this, cx| {
-            let res: Result<Vec<String>, String> = crate::app::spawn_bg(async move {
-                let api_key = if !typed_key.is_empty() {
-                    typed_key
-                } else if !saved_enc_key.trim().is_empty() {
-                    tokio::task::spawn_blocking(move || {
-                        crate::api::decrypt_ai_api_key(&saved_enc_key)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())??
-                } else {
-                    String::new()
-                };
-                ai_agent::fetch_available_models(&raw_url, &api_key).await
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-
-            let _ = this.update(cx, |view, cx| {
-                view.ai_fetching_models = false;
-                let lang = store.read(cx).lang();
-                match res {
-                    Ok(models) => {
-                        let count = models.len();
-                        view.ai_discovered_models = models;
-                        let msg = if count == 0 {
-                            t(
-                                lang,
-                                "Endpoint không trả về danh sách model tự động — bạn vẫn có thể tự nhập tên Model.",
-                                "Endpoint returned an empty model list — you can still enter a Model ID manually.",
-                            )
-                            .to_string()
-                        } else if lang.is_en() {
-                            format!("Found {count} model(s) — click a chip below to select.")
-                        } else {
-                            format!("Tìm thấy {count} model — bấm chọn nhanh ở bên dưới.")
-                        };
-                        view.ai_status_msg = Some((msg, false));
-                    }
-                    Err(err) => {
-                        view.ai_status_msg = Some((err, true));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn test_ai_connection_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ai_testing_conn {
-            return;
-        }
-        let raw_url = self
-            .ai_url_input
-            .read(cx)
-            .value()
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        let raw_model = self.ai_model_input.read(cx).value().trim().to_string();
-        let typed_key = self.ai_key_input.read(cx).value().trim().to_string();
-        let (cur_preset, saved_enc_key, lang) = {
-            let s = self.store.read(cx);
-            (
-                s.shell_settings.ai_preset.clone(),
-                s.shell_settings.ai_encrypted_api_key.clone(),
-                s.lang(),
-            )
-        };
-
-        if raw_url.is_empty()
-            || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://"))
-        {
-            let err = t(
-                lang,
-                "Vui lòng nhập Base URL hợp lệ (http:// hoặc https://) trước khi kiểm tra kết nối.",
-                "Please enter a valid Base URL (http:// or https://) before testing connection.",
-            )
-            .to_string();
-            self.ai_status_msg = Some((err, true));
-            cx.notify();
-            return;
-        }
-
-        // Tự động lưu Base URL, Model và Preset để người dùng không quên bấm Lưu trước khi đóng.
-        let next_preset = resolve_ai_preset_for_url(&cur_preset, &raw_url);
-        apply_shell_patch(
-            &self.store,
-            json!({
-                "ai_base_url": raw_url,
-                "ai_model": raw_model,
-                "ai_preset": next_preset,
-            }),
-            Some(window),
-            cx,
-        );
-
-        if !typed_key.is_empty() {
-            self.ai_key_input.update(cx, |inp, cx| {
-                inp.set_value("", window, cx);
-            });
-        }
-
-        self.ai_testing_conn = true;
-        self.ai_status_msg = None;
-        cx.notify();
-
-        let store = self.store.clone();
-        let raw_model_was_empty = raw_model.is_empty();
-        cx.spawn(async move |this, cx| {
-            let outcome: (
-                Option<Result<String, String>>,
-                Result<(String, Vec<String>), String>,
-            ) = crate::app::spawn_bg(async move {
-                if !typed_key.is_empty() {
-                    let key_for_enc = typed_key.clone();
-                    let enc_res = tokio::task::spawn_blocking(move || {
-                        crate::api::encrypt_ai_api_key(&key_for_enc)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()));
-                    let test_res =
-                        ai_agent::test_ai_connection(&raw_url, &typed_key, &raw_model, lang).await;
-                    (Some(enc_res), test_res)
-                } else if !saved_enc_key.trim().is_empty() {
-                    match tokio::task::spawn_blocking(move || {
-                        crate::api::decrypt_ai_api_key(&saved_enc_key)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-                    {
-                        Ok(dec_key) => {
-                            let test_res =
-                                ai_agent::test_ai_connection(&raw_url, &dec_key, &raw_model, lang)
-                                    .await;
-                            (None, test_res)
-                        }
-                        Err(e) => (None, Err(e)),
-                    }
-                } else {
-                    let test_res =
-                        ai_agent::test_ai_connection(&raw_url, "", &raw_model, lang).await;
-                    (None, test_res)
-                }
-            })
-            .await
-            .unwrap_or_else(|e| (None, Err(e.to_string())));
-
-            let _ = this.update(cx, |view, cx| {
-                view.ai_testing_conn = false;
-                let (enc_opt, test_res) = outcome;
-                if let Some(Ok(ciphertext)) = enc_opt {
-                    apply_shell_patch(
-                        &store,
-                        json!({ "ai_encrypted_api_key": ciphertext }),
-                        None,
-                        cx,
-                    );
-                } else if let Some(Err(enc_err)) = enc_opt {
-                    let lang = store.read(cx).lang();
-                    let msg = if lang.is_en() {
-                        format!("Could not encrypt API key in Keychain: {enc_err}")
-                    } else {
-                        format!("Không mã hoá được API Key vào Keychain: {enc_err}")
-                    };
-                    view.ai_status_msg = Some((msg, true));
-                    cx.notify();
-                    return;
-                }
-
-                match test_res {
-                    Ok((summary, models)) => {
-                        if !models.is_empty() {
-                            if raw_model_was_empty {
-                                if let Some(first) = models.first() {
-                                    apply_shell_patch(
-                                        &store,
-                                        json!({ "ai_model": first }),
-                                        None,
-                                        cx,
-                                    );
-                                    view.pending_ai_model_sync = Some(first.clone());
-                                }
-                            }
-                            view.ai_discovered_models = models;
-                        }
-                        view.ai_status_msg = Some((summary, false));
-                    }
-                    Err(err) => {
-                        view.ai_status_msg = Some((err, true));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn toggle_sound_preview(&mut self, key: String, path: PathBuf, cx: &mut Context<Self>) {
@@ -4311,6 +3882,11 @@ impl SettingsModalView {
                     )),
             )
             .child(messaging_group)
+            .into_any_element()
+    }
+
+    fn render_downloads(&self, lang: Lang, cfg: &window_state::ShellSettings, pal: Palette) -> AnyElement {
+        div().flex().flex_col().gap(px(5.0))
             .child(
                 div()
                     .mt(px(2.0))
@@ -5308,6 +4884,7 @@ impl SettingsModalView {
                             )),
                     ),
             )
+            .when(sub == 0, |el| el.child(self.ringtone_editor(lang, pal, cx)))
             .child(list_col)
             .into_any_element()
     }
@@ -6362,6 +5939,8 @@ impl SettingsModalView {
                 pal.surface3,
                 pal.muted,
             )
+        } else if let Some(account) = cfg.ai_account {
+            (account.label().to_owned(), pal.surface3, pal.green)
         } else if model_trimmed.is_empty() || url_trimmed.is_empty() {
             (
                 t(lang, "Chưa chọn model", "No model selected").to_string(),
@@ -7026,6 +6605,7 @@ impl SettingsModalView {
     ) -> AnyElement {
         let on_back = cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
+            this.cancel_login();
             this.ai_subview_open = false;
             cx.notify();
         });
@@ -7128,8 +6708,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Bắt đầu tin nhắn bằng @AI để tra cứu chat, đọc tệp/ảnh đính kèm hoặc tìm Web — tuyệt đối không gửi lên Zalo",
-                    "Start a message with @AI to search chats, read attachments, or query the Web — never sent to Zalo",
+                    "Gõ @AI trước câu hỏi. Câu hỏi không gửi lên Zalo.",
+                    "Start with @AI. Your question stays out of Zalo.",
                 ),
                 cfg.ai_enabled,
                 false,
@@ -7147,7 +6727,7 @@ impl SettingsModalView {
             .flex_wrap()
             .items_center()
             .gap(px(6.0));
-        let cur_preset = cfg.ai_preset.trim();
+        let cur_preset = self.editor.draft.preset.trim();
         for &(preset_id, vi_lbl, en_lbl) in AI_PRESETS {
             let is_active = cur_preset == preset_id;
             let on_pick = cx.listener(move |this, _, window, cx| {
@@ -7194,29 +6774,29 @@ impl SettingsModalView {
             );
         }
 
-        let has_saved_key = !cfg.ai_encrypted_api_key.trim().is_empty();
+        let has_saved_key = !self.editor.draft.key.is_empty();
         let on_clear_key = cx.listener(|this, _, window, cx| {
             cx.stop_propagation();
             this.clear_ai_api_key(window, cx);
         });
-        let on_fetch_models = cx.listener(|this, _, window, cx| {
+        let on_fetch_models = cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
-            this.fetch_ai_models(window, cx);
+            this.probe_connection(false, cx);
         });
         let on_save_cfg = cx.listener(|this, _, window, cx| {
             cx.stop_propagation();
             this.save_ai_config(window, cx);
         });
-        let on_test_conn = cx.listener(|this, _, window, cx| {
+        let on_test_conn = cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
-            this.test_ai_connection_now(window, cx);
+            this.probe_connection(true, cx);
         });
 
         let cur_typed_model = self.ai_model_input.read(cx).value().trim().to_string();
         let active_model_ref = if !cur_typed_model.is_empty() {
             cur_typed_model
         } else {
-            cfg.ai_model.trim().to_string()
+            self.editor.draft.model.clone()
         };
 
         let mut conn_card = div()
@@ -7249,6 +6829,31 @@ impl SettingsModalView {
                     )
                     .child(preset_pills),
             )
+            .when(cur_preset == "zai", |card| card.child(
+                div().flex().flex_col().gap(px(5.0)).text_size(px(12.0)).text_color(pal.text2)
+                    .child(t(lang,
+                        "1. Đăng ký hoặc đăng nhập Z.ai, tạo Standard API Key và sao chép khoá.",
+                        "1. Sign up or sign in to Z.ai, create a Standard API Key and copy it."))
+                    .child(t(lang,
+                        "2. Dán vào API Key, giữ glm-4.7-flash hoặc nhập glm-4.5-flash. Kiểm tra kết nối rồi chọn Lưu và sử dụng.",
+                        "2. Paste it into API Key. Use glm-4.7-flash or glm-4.5-flash. Test Connection, then Save and use."))
+                    .child(t(lang,
+                        "Z.ai nhận câu hỏi và ngữ cảnh. Có giới hạn sử dụng. FlashX và các model khác có thể tính phí.",
+                        "Z.ai receives prompts and context. Usage limits apply. FlashX and other models may cost money."))
+                    .child(div().flex().flex_wrap().gap(px(8.0))
+                        .child(footer_link("zai-keys", t(lang, "Tạo khoá Z.ai ↗", "Create Z.ai key ↗"),
+                            "https://z.ai/manage-apikey/apikey-list", pal))
+                        .child(footer_link("zai-pricing", t(lang, "Xem giá ↗", "Pricing ↗"),
+                            "https://docs.z.ai/guides/overview/pricing", pal)))
+            ))
+            .when(cur_preset == "lmstudio", |card| card.child(
+                div().flex().flex_col().gap(px(5.0)).text_size(px(12.0)).text_color(pal.text2)
+                    .child(t(lang,
+                        "Tải và nạp model nhỏ trong LM Studio, bật Developer → Start Server. Để trống API Key nếu máy chủ không yêu cầu, bấm Lấy danh sách Model, chọn model rồi Lưu và sử dụng. Dỡ model khi dùng xong để giải phóng RAM.",
+                        "Download and load a small model in LM Studio. Enable Developer → Start Server. Leave API Key empty if permitted, Fetch Models, pick one and Save and use. Unload it afterwards to free RAM."))
+                    .child(footer_link("lmstudio-server", t(lang, "Hướng dẫn LM Studio ↗", "LM Studio guide ↗"),
+                        "https://lmstudio.ai/docs/developer/core/server", pal))
+            ))
             // Base URL
             .child(
                 div()
@@ -7279,6 +6884,10 @@ impl SettingsModalView {
                     )
                     .child(Input::new(&self.ai_url_input).small().w_full()),
             )
+            .child(div().flex().flex_col().gap(px(5.))
+                .child(div().text_size(px(12.)).text_color(pal.text).font_weight(FontWeight::SEMIBOLD)
+                    .child(t(lang, "Tên kết nối", "Connection name")))
+                .child(Input::new(&self.ai_name_input).small().w_full()))
             // API Key
             .child(
                 div()
@@ -7404,7 +7013,7 @@ impl SettingsModalView {
                     ),
             );
 
-        if !self.ai_discovered_models.is_empty() {
+        if self.editor.open && !self.editor.draft.models.is_empty() {
             let mut chips = div()
                 .id("set-ai-discovered-chips")
                 .w_full()
@@ -7415,7 +7024,7 @@ impl SettingsModalView {
                 .items_center()
                 .gap(px(5.0));
 
-            for (idx, model_name) in self.ai_discovered_models.iter().enumerate() {
+            for (idx, model_name) in self.editor.draft.models.iter().enumerate() {
                 let is_picked = active_model_ref == model_name.as_str();
                 let m_pick = model_name.clone();
                 let on_pick_model = cx.listener(move |this, _, window, cx| {
@@ -7424,12 +7033,6 @@ impl SettingsModalView {
                     this.ai_model_input.update(cx, |inp, cx| {
                         inp.set_value(chosen.clone(), window, cx);
                     });
-                    apply_shell_patch(
-                        &this.store,
-                        json!({ "ai_model": chosen }),
-                        Some(window),
-                        cx,
-                    );
                     cx.notify();
                 });
 
@@ -7476,12 +7079,12 @@ impl SettingsModalView {
             let count_lbl = if lang.is_en() {
                 format!(
                     "Discovered models ({}) — click to select:",
-                    self.ai_discovered_models.len()
+                    self.editor.draft.models.len()
                 )
             } else {
                 format!(
                     "Model khả dụng ({}) — bấm để chọn nhanh:",
-                    self.ai_discovered_models.len()
+                    self.editor.draft.models.len()
                 )
             };
 
@@ -7547,7 +7150,7 @@ impl SettingsModalView {
                         .child(if self.ai_saving_cfg {
                             t(lang, "Đang lưu…", "Saving…")
                         } else {
-                            t(lang, "Lưu cấu hình", "Save Configuration")
+                            t(lang, "Lưu và sử dụng", "Save and use")
                         }),
                 )
                 .child(
@@ -7806,8 +7409,8 @@ impl SettingsModalView {
                     .child(icon(IconKind::Trash, 13.0, pal.danger))
                     .child(t(
                         lang,
-                        "Xoá toàn bộ lịch sử @AI trên máy",
-                        "Clear all local @AI history",
+                        "Xoá lịch sử @AI",
+                        "Clear @AI history",
                     )),
             );
 
@@ -7817,16 +7420,23 @@ impl SettingsModalView {
             .flex_col()
             .gap(px(10.0))
             .child(master_card)
-            .child(
+            .when(cfg.ai_account.is_some() || !cfg.has_connection(), |el| {
+                el.child(self.account_card(cfg.ai_account, lang, pal, cx))
+            })
+            .when(cfg.ai_account.is_none(), |el| el.child(
                 div()
                     .mt(px(2.0))
                     .child(section_title(
-                        t(lang, "Kết nối & Mô hình", "Connection & Model"),
+                        t(lang, "API / Local · Chọn model", "API / Local · Choose model"),
                         pal,
                     )),
             )
-            .child(conn_card)
-            .child(
+            .child(self.connection_picker(cfg, lang, pal, cx))
+            .when(self.editor.open, |el| el.child(conn_card))
+            .when(cfg.has_connection() && !self.editor.open, |el| {
+                el.child(self.account_card(cfg.ai_account, lang, pal, cx))
+            }))
+            .when(cfg.ai_account.is_none() || cfg.ai_account == Some(crate::app::account_ai::Account::ChatGptBrowser), |el| el.child(
                 div().mt(px(2.0)).child(section_title(
                     t(
                         lang,
@@ -7836,7 +7446,7 @@ impl SettingsModalView {
                     pal,
                 )),
             )
-            .child(permissions_card)
+            .child(permissions_card))
             .child(
                 div()
                     .mt(px(2.0))
@@ -7917,6 +7527,7 @@ impl Render for SettingsModalView {
         };
         if !is_open {
             self.was_open = false;
+            self.data.loaded = None;
             return div().into_any_element();
         }
         if !self.was_open {
@@ -7939,11 +7550,12 @@ impl Render for SettingsModalView {
             });
             self.tab = SettingsTab::System;
             self.release_preview_open = false;
-            self.sync_ai_inputs_from_cfg(&cfg, lang, window, cx);
+            self.reset_connections(window, cx);
+            self.refresh_codex_status(cfg.ai_account, cx);
             self.ai_status_msg = None;
             self.ai_subview_open = true;
         }
-        let has_ai_key = !cfg.ai_encrypted_api_key.trim().is_empty();
+        let has_ai_key = !self.editor.draft.key.is_empty();
         if self.last_lang != lang {
             self.last_lang = lang;
             self.last_ai_has_key = has_ai_key;
@@ -8178,6 +7790,7 @@ impl Render for SettingsModalView {
         }
 
         let body: AnyElement = match self.tab {
+            SettingsTab::Data => self.render_data(lang, &cfg, pal, cx),
             SettingsTab::General => {
                 let oled = (reveal > 0.0)
                     .then(|| oled_slot(self.store.clone(), lang, pal, reveal, level));
@@ -8602,7 +8215,24 @@ pub fn render_sync_modal(
             false,
             pal,
             move |_, cx| {
-                call_actions::sync_start_full_now(st_full.clone(), cx);
+                let store = st_full.clone();
+                let session = store.read(cx).session_gen;
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    let title = t(lang, "Đồng bộ lại toàn bộ", "Full resync");
+                    let message = t(
+                        lang,
+                        "Yêu cầu lại toàn bộ lịch sử từ điện thoại? Quá trình này có thể mất nhiều thời gian.",
+                        "Request all available history from your phone? This can take a while.",
+                    );
+                    if data::confirm(title, message).await {
+                        let _ = cx.update(|cx| {
+                            let s = store.read(cx);
+                            if s.session_gen == session && s.sync_open && !s.sync_progress.running {
+                                call_actions::sync_start_full_now(store.clone(), cx);
+                            }
+                        });
+                    }
+                }).detach();
             },
         )
     };
@@ -8679,6 +8309,21 @@ pub fn render_sync_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_provider_switch_protects_saved_credentials() {
+        let mut cfg = window_state::ShellSettings::default();
+        let url = window_state::ai_preset_base_url("zai").unwrap();
+        assert!(ai_endpoint_accepts_saved_key(&cfg.active_connection(), url));
+        cfg.ai_encrypted_api_key = "encrypted".into();
+        assert!(!ai_endpoint_accepts_saved_key(&cfg.active_connection(), url));
+        cfg.ai_base_url = format!("{url}/");
+        assert!(ai_endpoint_accepts_saved_key(&cfg.active_connection(), url));
+        assert!(!ai_endpoint_accepts_saved_key(&cfg.active_connection(), "http://localhost:1234/v1"));
+        assert_eq!(resolve_ai_preset_for_url("ollama", &cfg.ai_base_url), "zai");
+        assert_eq!(resolve_ai_preset_for_url("custom", url), "custom");
+        assert!(!ZAI_FLASH_MODELS.contains(&"glm-4.7-flashx"));
+    }
 
     #[test]
     fn oled_motion_starts_at_rest_and_reverses_without_jumping() {

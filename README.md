@@ -23,8 +23,44 @@ Bản mod này xây dựng trên nền **`v1.3.1`** của `todo-laterx/zalux-r` 
 - **Tạo & gửi nhanh mã chuyển khoản VietQR:** Modal chọn ngân hàng, nhập số tài khoản/số tiền và sinh mã QR chuyển khoản ngay trong hội thoại (`bank_qr` / `send_bank_modal`).
 - **Bộ âm báo & nhạc chuông mở rộng:** Thêm âm thông báo và nhạc chuông quen thuộc (macOS Glass, iMessage, iOS Note/Rebound/Tritone, Discord, Telegram, Messenger, Slack, Teams, WhatsApp, Windows 11, FaceTime, Zalo…).
 - **Kênh kiểm tra cập nhật tách biệt:** Tự động kiểm tra bản phát hành từ `minhkhang1008/zalux-mod` thay vì ghi đè bằng bản gốc.
+- **Quản lý dữ liệu (Cài đặt → Dữ liệu):** Đổi vị trí thư mục lưu trữ dữ liệu an toàn lúc khởi động, xác nhận trước khi đồng bộ lại toàn bộ lịch sử từ điện thoại, và nhập lịch sử/tệp đính kèm cục bộ từ Zalo PC (`transcript.jsonl` / `.zip` / thư mục) — xem [docs/DATA.md](docs/DATA.md).
 
 ---
+
+## Tạo nhạc chuông và kết nối tài khoản AI
+
+- Vào **Cài đặt → Âm thanh → Nhạc chuông → Chọn tệp** để mở MP3, WAV PCM hoặc FLAC (tối đa 128 MiB, một hoặc hai kênh). Kéo hai tay nắm trên dạng sóng để chọn điểm đầu và cuối. Kéo phần giữa để di chuyển cả đoạn, hoặc nhấn vào vị trí khác trên dạng sóng để chuyển nhanh. Bạn có thể nhập mốc thời gian theo giây, chỉnh âm lượng và bật hiệu ứng âm thanh lớn dần ở đầu, nhỏ dần ở cuối rồi nghe thử. Nếu để trống mốc cuối, Zalux lấy tối đa 30 giây từ mốc đầu. **Lưu và dùng** tạo bản WAV mới, giữ nguyên tệp gốc. Mỗi đoạn dài tối đa 60 giây trong giờ đầu của bản thu.
+- Trong **Cài đặt → Hệ thống → @AI → API / Local**, chọn nhà cung cấp, đặt tên cho kết nối rồi nhập khoá API. Chọn **Lấy danh sách Model** hoặc nhập mã model thủ công, sau đó chọn **Lưu và sử dụng**. Máy chủ cục bộ có thể để trống khoá.
+- Chọn **+ Nhà cung cấp** để thêm dịch vụ khác. Để dùng hai khoá của cùng nhà cung cấp, chọn model của kết nối đó rồi bấm **+ Khoá API** và đặt tên khác, chẳng hạn *Cá nhân* và *Công việc*. Mỗi kết nối có danh sách model riêng. Tìm và chọn model để chuyển cả nhà cung cấp lẫn khoá. Khi gõ `@AI`, bấm tên model trong ô soạn tin để mở lại bộ chọn. Kiểm tra kết nối không thay đổi lựa chọn hiện tại.
+- Vào **Cài đặt → Hệ thống → @AI → Tiếp tục với ChatGPT**. Hoàn tất đăng nhập và cấp quyền trong trình duyệt mặc định, sau đó quay lại Zalux. Tài khoản phải đủ điều kiện [dùng gói ChatGPT trong ứng dụng](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). Không cần cài Codex CLI.
+- **Google Gemini** xuất hiện khi bản dựng có mã ứng dụng Google OAuth. Chế độ này sử dụng hạn mức dự án Gemini API. Nếu bản dựng chưa hỗ trợ đăng nhập Google, bạn vẫn có thể chọn Gemini và nhập khoá API.
+- Khi đăng nhập qua trình duyệt, Zalux mã hoá thông tin phiên bằng kho khoá hệ điều hành và gọi trực tiếp API của nhà cung cấp. Chọn **Đăng xuất** để thu hồi phiên. **Đổi kết nối → API / Local** chỉ đổi chế độ, vẫn giữ thông tin đăng nhập.
+- Chế độ tài khoản mặc định tắt. Khi dùng ChatGPT qua trình duyệt, `@AI` hỗ trợ đọc tệp, ảnh, tin nhắn được trích dẫn và tra cứu hội thoại như chế độ API / Local. Câu hỏi, ngữ cảnh, nội dung tệp và kết quả tra cứu có thể được gửi đến OpenAI. Bạn có thể tắt tìm kiếm web và tìm chéo hội thoại trong phần quyền truy cập. Hội thoại ẩn hoặc có mã PIN luôn bị chặn. Gemini chỉ nhận câu hỏi và văn bản được trích dẫn.
+- Nếu trình duyệt báo `3p_login_workspace_scope_denied`, quay lại Zalux và huỷ lần đăng nhập đang chờ. Chọn **Đổi kết nối → Tài khoản ChatGPT khác** để đăng ký tài khoản mới, hoặc chọn đúng tài khoản đã lưu. Nếu không gian làm việc giới hạn quyền truy cập, hãy liên hệ quản trị viên.
+- [Codex CLI](https://developers.openai.com/codex/cli/) là lựa chọn bổ sung nếu đã cài trên máy. Zalux kiểm tra phiên riêng bằng `codex login status` sau khi đăng nhập và khi mở lại mục @AI. Mặc định, CLI chỉ nhận câu hỏi và tin trích dẫn. Để dùng `@AI tóm tắt cuộc trò chuyện`, bật **Gửi 20 tin nhắn gần nhất** trong cài đặt @AI. Khi bật, mỗi câu hỏi gửi kèm tối đa 20 tin gần nhất của hội thoại đang mở. CLI có thể lưu lịch sử riêng và dùng hơn 70 MB RAM khi chạy.
+- Zalux đã gỡ Gemini CLI sau khi [Google ngừng hỗ trợ đăng nhập cho người dùng cá nhân](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals). Nếu từng chọn Gemini CLI, hãy chọn lại nhà cung cấp trước khi bật @AI.
+
+**Cấu hình Google cho người phát hành.** Bật [Gemini API và đăng ký OAuth](https://ai.google.dev/gemini-api/docs/oauth) loại Desktop app. Đặt `ZALUX_GOOGLE_DESKTOP_CLIENT_ID` khi biên dịch hoặc trong GitHub Actions Variables của repo. Có thể đặt thêm `ZALUX_GOOGLE_QUOTA_PROJECT` nếu dự án yêu cầu. Nếu cấu hình Google đòi hỏi client secret khi đổi mã, tiến trình Zalux cần nhận `ZALUX_GOOGLE_DESKTOP_CLIENT_SECRET` lúc chạy. Không đưa bí mật vào mã nguồn hoặc gói cài đặt. Kiểm thử quyền truy cập và hạn mức của dự án trước khi phát hành.
+
+### Dùng @AI miễn phí trong Zalux Mod
+
+Mở **Cài đặt → Hệ thống → @AI**, bật trợ lý và chọn **Đổi kết nối → API / Local** nếu đang ở chế độ tài khoản. Chọn **+ Nhà cung cấp** để thêm kết nối mới mà không ảnh hưởng các khoá đã lưu.
+
+**Z.ai · Flash miễn phí** phù hợp khi máy ít RAM. Bạn cần sao chép khoá một lần.
+
+1. Chọn **Z.ai · Flash miễn phí**. Zalux điền sẵn địa chỉ và model `glm-4.7-flash`.
+2. Nhấn [Tạo khoá Z.ai](https://z.ai/manage-apikey/apikey-list) để mở trình duyệt. Đăng ký hoặc đăng nhập, tạo **Standard API Key** và sao chép khoá. Giữ kín khoá, đừng dán vào hội thoại.
+3. Quay lại Zalux, dán vào **API Key**, nhấn **Kiểm tra kết nối** rồi **Lưu và sử dụng**. Nếu model đầu tiên không khả dụng, thử `glm-4.5-flash`. Khi gặp lỗi 429, chờ rồi thử lại.
+4. Trong ô soạn tin, thử `@AI Viết lời chúc sinh nhật ngắn gọn`.
+
+Z.ai có thể nhận câu hỏi, ngữ cảnh, tệp và kết quả tra cứu của trợ lý. Tránh gửi dữ liệu riêng tư. Xem [hướng dẫn tạo khoá](https://docs.z.ai/guides/overview/quick-start), [điều khoản](https://docs.z.ai/legal-agreement/terms-of-use) và [bảng giá](https://docs.z.ai/guides/overview/pricing). Hạn mức và giá có thể thay đổi. FlashX có tính phí.
+
+**LM Studio** chạy trên máy, không cần tài khoản đám mây hay trả phí theo lượt gọi.
+
+1. Cài [LM Studio](https://lmstudio.ai/), tải và nạp một model nhỏ phù hợp với RAM của máy. Mở [Developer → Start Server](https://lmstudio.ai/docs/developer/core/server), giữ máy chủ ở localhost.
+2. Trong Zalux chọn **LM Studio**. Để trống **API Key** nếu máy chủ không yêu cầu xác thực. Nhấn **Lấy danh sách Model**, chọn model đã nạp, **Kiểm tra kết nối** rồi **Lưu và sử dụng**.
+3. Khi dùng xong, dỡ model hoặc thoát LM Studio để giải phóng RAM. Zalux không tự chạy LM Studio.
+
 
 ## Điểm nổi bật
 
