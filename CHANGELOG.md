@@ -4,6 +4,27 @@ Tài liệu này ghi nhận đầy đủ ghi chú phát hành của **Zalux Mod*
 
 ---
 
+## [v1.4.0] - 2026-12-21
+
+Bản cập nhật lớn bổ sung trình tạo và cắt nhạc chuông trực quan, hỗ trợ đa kết nối API & đăng nhập tài khoản trực tiếp cho `@AI`, cùng tab **Cài đặt → Dữ liệu** giúp di chuyển thư mục lưu trữ và nhập lịch sử cục bộ từ Zalo PC.
+
+### Điểm mới & Cải tiến
+
+- **Trình tạo & cắt nhạc chuông trong Cài đặt → Âm thanh:** Mở tệp MP3, WAV PCM hoặc FLAC (tối đa 128 MiB, 1–2 kênh), hiển thị dạng sóng để kéo chọn điểm đầu/cuối hoặc di chuyển đoạn cắt (tối đa 60 giây trong giờ đầu), nhập mốc thời gian theo giây, chỉnh âm lượng 10–200%, bật hiệu ứng Fade in/out, nghe thử không chặn giao diện chính và xuất thành tệp WAV mới giữ nguyên tệp gốc.
+- **Quản lý đa kết nối API & đăng nhập tài khoản cho `@AI`:**
+  - Lưu nhiều nhà cung cấp và nhiều khoá API riêng biệt (chọn **+ Nhà cung cấp** hoặc **+ Khoá API**), tìm kiếm và chuyển nhanh model ngay trong Cài đặt hoặc bằng cách bấm tên model trong ô soạn tin `@AI`.
+  - Bổ sung preset **Z.ai · Flash miễn phí** (`glm-4.7-flash` / `glm-4.5-flash`) và hướng dẫn cấu hình **LM Studio** cục bộ.
+  - Hỗ trợ đăng nhập **ChatGPT** trực tiếp qua trình duyệt (OAuth PKCE, hỗ trợ đa tài khoản, dùng Responses API đọc tệp, ảnh, tin trích dẫn và tra cứu hội thoại), hỗ trợ **Codex CLI** (tuỳ chọn gửi 20 tin nhắn gần nhất để tóm tắt hội thoại), sẵn sàng hạ tầng **Google Gemini OAuth** và gỡ bỏ **Gemini CLI** đã ngừng hỗ trợ người dùng cá nhân.
+- **Tab Cài đặt → Dữ liệu mới:**
+  - **Đổi vị trí lưu trữ dữ liệu:** Di chuyển an toàn toàn bộ tài khoản, lịch sử, tệp quản lý và cài đặt sang thư mục/ổ đĩa khác lúc khởi động (xác thực SHA-256 + `PRAGMA quick_check`, tự cập nhật đường dẫn cục bộ, giữ lại bản cũ và hỗ trợ *Khởi động lại* sạch hoặc *Về mặc định*).
+  - **Nhập dữ liệu cục bộ từ Zalo PC:** Hỗ trợ đọc `transcript.jsonl`, tệp `.zip` chứa bản ghi hoặc thư mục đối chiếu tệp đính kèm theo kích thước và mã kiểm tra MD5 (tối đa 64 MiB / 100.000 tin mỗi lượt).
+  - **Đồng bộ từ điện thoại:** Lưu mốc đồng bộ thành công gần nhất theo từng tài khoản, giữ nguyên watermark khi từ chối/huỷ đồng bộ lại toàn bộ và thêm hộp thoại xác nhận trước khi chạy *Đồng bộ lại toàn bộ*.
+- **Ổn định & Kiểm thử:** Chống mang nhầm khoá API khi đổi URL/nhà cung cấp, tránh chạy song song đồng bộ và nhập dữ liệu cục bộ, xử lý tệp chỉ đọc khi di chuyển dữ liệu và mở rộng bộ kiểm thử tự động trên cả Linux, Windows, macOS.
+
+**Full Changelog**: https://github.com/minhkhang1008/zalux-mod/compare/v1.3.5...v1.4.0
+
+---
+
 ## [v1.3.5] - 2026-12-20
 
 - Sửa lỗi khung trắng quanh biểu tượng Zalux Mod trên Dock của macOS. Giữ nguyên vị trí chữ `Zx` và nhãn `MOD` của bản v1.3.4.
