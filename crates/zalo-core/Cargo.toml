@@ -27,6 +27,8 @@ rand = "0.8"
 hex = "0.4"
 flate2 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "default-tls", "cookies", "socks", "system-proxy"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
+http = "1"
 tokio-socks = "0.5"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
 tungstenite = "0.21"

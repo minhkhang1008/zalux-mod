@@ -121,6 +121,8 @@ pub struct Thread {
     pub derived: bool,
     pub unread: i64,
     pub last_ts: i64,
+    /// Cached ts of the server read marker (`clearUnreads[].lastMsgId`); 0 = none.
+    pub read_ts: i64,
     pub presence: String,
     pub pinned: bool,
     /// Thứ tự ghim từ server (`pinconvers/list`), `None` khi chưa ghim hoặc chưa có thứ tự.
@@ -518,6 +520,98 @@ fn parse_jsonish(s: &str) -> Value {
     serde_json::from_str::<Value>(s).unwrap_or(Value::Null)
 }
 
+/// Chỉ các nhãn placeholder thật của Zalo (hoặc JSON thô/chuỗi rỗng) mới bị loại
+/// khi tìm tên file (#220/#226) — tên file thật bắt đầu bằng `[` như `[HD] Hop dong.pdf`
+/// KHÔNG bị xoá nhầm.
+pub(crate) fn is_file_placeholder(s: &str) -> bool {
+    matches!(
+        s.trim().to_lowercase().as_str(),
+        "" | "[tệp]"
+            | "[tập tin]"
+            | "[file]"
+            | "[ảnh]"
+            | "[photo]"
+            | "[video]"
+            | "[tin nhắn]"
+            | "[thư mục]"
+            | "[folder]"
+            | "[âm thanh]"
+            | "[voice]"
+            | "[sticker]"
+    ) || looks_like_raw_json(s)
+}
+
+/// Percent-decode một path segment sang UTF-8 (`%20` → khoảng trắng, …).
+fn percent_decode_utf8(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%' && i + 2 < bytes.len()).then(|| {
+            u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..=i + 2]).unwrap_or(""), 16).ok()
+        });
+        match decoded {
+            Some(Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            _ => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Tên file cho attachment `share.file`/`chat.file` (#220): ưu tiên
+/// `c.title|fileName|fName|name` → `params.fileName|fName|title|name` →
+/// text (không placeholder/JSON thô) → segment cuối của **URL path** trong
+/// `href` (đã percent-decode). Tuyệt đối không quét scheme/host nên không
+/// bao giờ trả hostname kiểu `*.dlfl.vn` làm tên file.
+pub(crate) fn resolve_file_attachment_title(
+    c: &Value,
+    params: &Value,
+    text: &str,
+    href: &str,
+) -> String {
+    let valid = |s: &str| -> Option<String> {
+        let s = s.trim();
+        if s.is_empty() || is_file_placeholder(s) {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    };
+    for key in ["title", "fileName", "fName", "name"] {
+        if let Some(v) = valid(&str_of(c, key)) {
+            return v;
+        }
+    }
+    for key in ["fileName", "fName", "title", "name"] {
+        if let Some(v) = valid(&str_of(params, key)) {
+            return v;
+        }
+    }
+    let t = text.trim();
+    if !t.is_empty() && !is_file_placeholder(t) && !looks_like_raw_json(t) {
+        return t.to_string();
+    }
+    if let Ok(u) = reqwest::Url::parse(href.trim()) {
+        if let Some(seg) = u
+            .path()
+            .rsplit('/')
+            .find(|s| !s.is_empty() && s.contains('.'))
+        {
+            let decoded = percent_decode_utf8(seg);
+            if let Some(v) = valid(&decoded) {
+                return v;
+            }
+        }
+    }
+    String::new()
+}
+
 /// URL ảnh sticker tĩnh trên CDN Zalo (host `*.zadn.vn` — `photo_thumb` cho phép).
 pub fn sticker_url(id: i64, size: u32) -> String {
     format!("https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid={id}&size={size}")
@@ -775,6 +869,22 @@ fn parse_labels_value(v: &Value) -> LabelState {
     LabelState { version, labels }
 }
 
+/// Trích hash PIN MD5 cấp tài khoản từ phản hồi `hiddenconvers/get-all`
+/// (trường `pin`, hoặc lồng `/data/pin`): trim + lowercase, chỉ nhận chuỗi
+/// đúng 32 ký tự hex hợp lệ.
+pub(crate) fn extract_hidden_pin_hash(v: &Value) -> Option<String> {
+    let raw = v
+        .get("pin")
+        .or_else(|| v.pointer("/data/pin"))
+        .and_then(|x| x.as_str())?;
+    let lowered = raw.trim().to_ascii_lowercase();
+    if lowered.len() == 32 && lowered.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(lowered)
+    } else {
+        None
+    }
+}
+
 fn extract_id_list(v: &Value, keys: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let collect_arr = |arr: &[Value], out: &mut Vec<String>| {
@@ -842,9 +952,10 @@ pub fn threads_local_instant() -> Vec<Thread> {
     {
         cache_send2me_id(Some(cloud_id));
     }
+    let left_groups = core().db.hidden_left_groups();
     let mut out: Vec<Thread> = convs
         .into_iter()
-        .filter(|r| !r.id.trim().is_empty() && r.id != "0")
+        .filter(|r| !r.id.trim().is_empty() && r.id != "0" && !left_groups.contains(&r.id))
         .map(|r| {
             let is_group = r.conv_type == "group";
             let is_oa = r.conv_type == "oa";
@@ -920,6 +1031,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 derived: false,
                 unread: r.unread.max(0),
                 last_ts,
+                read_ts: 0,
                 presence: String::new(),
                 pinned: r.pinned,
                 pin_order: None,
@@ -963,6 +1075,60 @@ fn aux_thread_cache() -> &'static Mutex<(String, Vec<String>, Vec<String>, Vec<S
     AUX_THREAD_CACHE.get_or_init(|| Mutex::new((String::new(), Vec::new(), Vec::new(), Vec::new())))
 }
 
+/// Id trần cho pin cache: bỏ `group_`/`group/` và tiền tố `g`/`u` (kèm số) lặp.
+fn pin_cache_clean_id(tid: &str) -> String {
+    let mut base = tid.trim().to_string();
+    loop {
+        let stripped = base
+            .strip_prefix("group_")
+            .or_else(|| base.strip_prefix("group/"))
+            .map(str::trim);
+        match stripped {
+            Some(s) if !s.is_empty() => base = s.to_string(),
+            _ => break,
+        }
+    }
+    let stripped = base.trim_start_matches(['g', 'u']);
+    if stripped.len() != base.len()
+        && !stripped.is_empty()
+        && stripped.chars().all(|c| c.is_ascii_digit())
+    {
+        base = stripped.to_string();
+    }
+    base
+}
+
+fn apply_aux_pin_update(list: &mut Vec<String>, tid: &str, is_group: bool, pinned: bool) {
+    let clean = pin_cache_clean_id(tid);
+    if clean.is_empty() {
+        return;
+    }
+    let variants = [
+        tid.trim().to_string(),
+        clean.clone(),
+        format!("u{clean}"),
+        format!("g{clean}"),
+        format!("group_{clean}"),
+        format!("group/{clean}"),
+    ];
+    list.retain(|p| !variants.iter().any(|v| v == p));
+    if pinned {
+        let prefix = if is_group { 'g' } else { 'u' };
+        list.insert(0, format!("{prefix}{clean}"));
+    }
+}
+
+/// Cập nhật cache ghim phụ (`aux_thread_cache().1`) ngay sau khi
+/// `set_pin_conversation` thành công (#224): bỏ ghim → xoá mọi biến thể
+/// `tid`/`u{tid}`/`g{tid}`; ghim → chèn wire id đúng loại lên đầu. Nhờ vậy
+/// lần `get_pin_conversations()` lỗi tạm thời sau đó không hồi sinh cờ ghim cũ.
+pub(crate) fn update_aux_pin_cache(tid: &str, is_group: bool, pinned: bool) {
+    let Ok(mut g) = aux_thread_cache().lock() else {
+        return;
+    };
+    apply_aux_pin_update(&mut g.1, tid, is_group, pinned);
+}
+
 async fn threads_inner() -> Result<Vec<Thread>, String> {
     let (threads, pins, hidden_res, archived_res, labels_res) = tokio::join!(
         core().threads(),
@@ -1002,9 +1168,20 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
         out
     });
     let hidden_ok = hidden_res.is_ok();
-    let parsed_hidden: Option<Vec<String>> = hidden_res
-        .ok()
-        .map(|v| extract_id_list(&v, &["threads", "hidden_convers", "conversations", "data"]));
+    let (parsed_hidden, parsed_hidden_pin): (Option<Vec<String>>, Option<String>) =
+        match hidden_res {
+            Ok(v) => {
+                let pin = extract_hidden_pin_hash(&v);
+                (
+                    Some(extract_id_list(
+                        &v,
+                        &["threads", "hidden_convers", "conversations", "data"],
+                    )),
+                    pin,
+                )
+            }
+            Err(_) => (None, None),
+        };
     let parsed_archived: Option<Vec<String>> = archived_res
         .ok()
         .map(|v| extract_id_list(&v, &["ids", "items", "conversations", "threads", "data"]));
@@ -1035,9 +1212,6 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
     if pins_ok {
         core().sync_pinned_flags(&pin_ids);
     }
-    if hidden_ok {
-        core().sync_hidden_flags(&hidden_ids);
-    }
     // Trạng thái tắt thông báo đã được `core().threads()` đồng bộ chuẩn (lọc hết hạn +
     // chuẩn hoá id) vào `v["muted"]` và `db.server_muted_ids()`.
     let server_muted = core().db.server_muted_ids();
@@ -1059,6 +1233,13 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
                 labels: default_label_palette(),
             }),
     };
+    // Đồng bộ cờ hidden + PIN server vào SQLite TRƯỚC khi nạp `local_pin_ids`
+    // để lượt đầu tiên đã có `pin_protected` đúng cho hội thoại ẩn từ mobile
+    // (#190) và gỡ cờ cũ của hội thoại đã bỏ ẩn trên mobile (#191). Chỉ khi
+    // API hidden thành công — lỗi tạm thời giữ nguyên fallback cache.
+    if hidden_ok {
+        core().sync_hidden_flags(&hidden_ids, parsed_hidden_pin.as_deref());
+    }
     // Mật mã ẩn cục bộ (4 chữ số): hội thoại ẩn có mật mã mới hiện ở search.
     let local_pin_ids: std::collections::HashSet<String> = core()
         .thread_pin_ids()
@@ -1084,12 +1265,12 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
                     }
                 }
             }
-            if hidden_ids.iter().any(|h| h == &t.id) {
-                t.hidden = true;
+            if hidden_ok {
+                // Danh sách server là chân lý: kể cả trường hợp gỡ ẩn (xoá
+                // `hidden=true` cũ từ cache) lẫn đặt ẩn.
+                t.hidden = hidden_ids.iter().any(|h| h == &t.id);
             }
-            if local_pin_ids.contains(&t.id) {
-                t.pin_protected = true;
-            }
+            t.pin_protected = t.hidden && local_pin_ids.contains(&t.id);
             if archived_ids.iter().any(|a| a == &t.id) {
                 t.archived = true;
             }
@@ -1125,6 +1306,8 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
         }
         missing_pins.push((raw_id, is_group, idx));
     }
+    let left_groups = core().db.hidden_left_groups();
+    missing_pins.retain(|(id, is_group, _)| !is_group || !left_groups.contains(id));
     if !missing_pins.is_empty() {
         let mut user_meta: HashMap<String, (String, String)> = HashMap::new();
         if !missing_pin_users.is_empty() {
@@ -1187,6 +1370,8 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
         }
     }
 
+    let left_groups = core().db.hidden_left_groups();
+    out.retain(|t| !left_groups.contains(&t.id));
     sort_threads(&mut out);
     Ok(out)
 }
@@ -1807,26 +1992,10 @@ pub fn message_from_row(v: &Value) -> Message {
                 Some(v @ Value::Object(_)) => v.clone(),
                 _ => Value::Null,
             };
-            let title = str_of(&c, "title");
             let href = str_of(&c, "href");
-            // Title trống hoặc là placeholder label → lấy tên file từ path href.
-            let title = if title.is_empty() || title.starts_with('[') {
-                let from_text = text.trim();
-                let from_text = if from_text.starts_with('[') { "" } else { from_text };
-                let path = href.split(['?', '#']).next().unwrap_or("");
-                let from_href = path
-                    .rsplit('/')
-                    .find(|s| !s.is_empty() && s.contains('.'))
-                    .unwrap_or("")
-                    .to_string();
-                if !from_text.is_empty() {
-                    from_text.to_string()
-                } else {
-                    from_href
-                }
-            } else {
-                title
-            };
+            // Tên file thật từ c/params/text, cuối cùng mới tới URL path của
+            // href — không quét host và không xoá nhầm tên bắt đầu bằng `[` (#220/#226).
+            let title = resolve_file_attachment_title(&c, &params, &text, &href);
             let file_desc = {
                 let d = str_of(&c, "description");
                 if looks_like_raw_json(&d) { String::new() } else { d }
@@ -4683,7 +4852,20 @@ pub async fn parse_link_preview(url: &str) -> Result<serde_json::Value, String> 
 
 pub async fn conv(tid: &str, kind: &str, on: bool) -> Result<(), String> {
     match kind {
-        "pin" => core().set_pin_conversation(tid, on).await.map(|_| ()),
+        "pin" => {
+            let clean = pin_cache_clean_id(tid);
+            let gids = core().db.group_ids();
+            let is_group = gids.contains(tid)
+                || gids.contains(&clean)
+                || core().db.conversation_type(&clean).as_deref() == Some("group")
+                || tid.trim().strip_prefix('g').is_some_and(|r| {
+                    !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
+                });
+            core()
+                .set_pin_conversation(tid, on)
+                .await
+                .map(|_| update_aux_pin_cache(tid, is_group, on))
+        }
         "mute" => core()
             .set_mute(tid, if on { 1 } else { 3 }, -1)
             .await
@@ -4828,6 +5010,12 @@ pub fn filter_messages_global(
             Some((tid, message_from_row(v)))
         })
         .collect()
+}
+
+/// Hội thoại có tin chưa đọc nhắc mình theo `mentions[].uid` lưu trong SQLite (blocking).
+/// `threads`: `(id, unread, read_ts, last_ts)`.
+pub fn threads_with_unread_mention(threads: &[(String, i64, i64, i64)], own_uid: &str) -> Vec<String> {
+    core().threads_with_unread_mention(threads, own_uid)
 }
 
 pub async fn set_alias(uid: &str, alias: &str) -> Result<(), String> {
@@ -5269,6 +5457,76 @@ pub fn set_video_device(path: &str) {
     zalo_app::call::set_video_device(&shared().core, path);
 }
 
+/// Bộ lọc webcam + lật gương đã lưu cho Cài đặt (`(filter_key, mirror)`).
+pub fn saved_camera_filter() -> (String, bool) {
+    zalo_app::call::saved_camera_filter_pref(&shared().core)
+}
+
+/// Lưu bộ lọc webcam + lật gương (áp dụng cho preview Cài đặt và cuộc gọi sau).
+pub fn set_camera_filter(filter: &str, mirror: bool) {
+    zalo_app::call::set_camera_filter_pref(&shared().core, filter, mirror);
+}
+
+/// Chế độ tách nền AI webcam + đường dẫn ảnh nền tuỳ chọn đã lưu (`(bg_mode_key, custom_image_path)`).
+pub fn saved_camera_background() -> (String, String) {
+    zalo_app::call::saved_camera_background_pref(&shared().core)
+}
+
+/// Lưu chế độ tách nền AI webcam + đường dẫn ảnh nền tuỳ chọn (áp dụng cho preview và cuộc gọi).
+pub fn set_camera_background(mode: &str, image_path: &str) {
+    zalo_app::call::set_camera_background_pref(&shared().core, mode, image_path);
+}
+
+/// Lưu pref micro/loa vào `zcall-devices.json` ngay cả khi chưa trong cuộc
+/// gọi; nếu đang có cuộc gọi 1-1 thì chuyển thiết bị nóng luôn.
+pub fn set_audio_device_prefs(input: Option<&str>, output: Option<&str>) {
+    zalo_app::call_engine::save_audio_device_pref(
+        &shared().core.data_dir,
+        input,
+        output,
+    );
+    let _ = shared().core.call.set_audio_device(
+        input.map(str::to_string),
+        output.map(str::to_string),
+    );
+}
+
+/// Bắt đầu xem trước webcam nhẹ cho Cài đặt (MJPEG 640x360 @15fps, cùng
+/// bộ lọc/lật gương với cuộc gọi thật — WYSIWYG).
+pub fn start_settings_camera_preview(
+    device: &str,
+    filter: &str,
+    mirror: bool,
+) -> Result<zalo_app::call_video::SettingsCameraPreview, String> {
+    zalo_app::call::start_settings_camera_preview(device, filter, mirror)
+}
+
+/// Bắt đầu xem trước webcam cho Cài đặt kèm bộ lọc màu, lật gương và tách nền AI (WYSIWYG).
+pub fn start_settings_camera_preview_with_bg(
+    device: &str,
+    filter: &str,
+    mirror: bool,
+    bg_mode: &str,
+    bg_image: &str,
+) -> Result<zalo_app::call_video::SettingsCameraPreview, String> {
+    zalo_app::call::start_settings_camera_preview_with_bg(
+        &shared().core,
+        device,
+        filter,
+        mirror,
+        bg_mode,
+        bg_image,
+    )
+}
+
+// Bin chỉ phụ thuộc `zalo-app`; facade `zalo_app::call` re-export đúng các
+// item `zalo_media::audio_test::{...}` / `zalo_media::video::WebcamFilter` / `WebcamBackground`.
+#[allow(unused_imports)]
+pub use zalo_app::call::{
+    play_pcm_sample, play_test_tone, record_mic_sample, LiveMicLoopback, MicSample,
+    WebcamBackground, WebcamFilter,
+};
+
 pub async fn group_set_video_device(path: String) -> Result<Value, String> {
     zalo_app::call::set_video_device(&shared().core, &path);
     zalo_app::group_engine::restart_camera_if_on(&shared().core).await
@@ -5403,6 +5661,7 @@ fn thread_from_value(v: &Value, pin_ids: &[String], mute_ids: &[String]) -> Thre
         last_sender: str_of(v, "lastSender"),
         label_ids: Vec::new(),
         last_ts: num_of(v, "lastTs"),
+        read_ts: num_of(v, "readTs"),
         unread: num_of(v, "unread"),
         pin_protected: false,
         avatar: {
@@ -5972,6 +6231,17 @@ pub async fn group_remove_members(gid: &str, members: &[String]) -> Result<(), S
 
 pub async fn group_leave(gid: &str, silent: bool) -> Result<(), String> {
     core().group_leave(gid, silent).await.map(|_| ())
+}
+
+pub async fn group_leave_with_options(
+    gid: &str,
+    silent: bool,
+    delete_chat: bool,
+) -> Result<(), String> {
+    core()
+        .group_leave_with_options(gid, silent, delete_chat)
+        .await
+        .map(|_| ())
 }
 
 pub async fn group_disperse(gid: &str) -> Result<(), String> {
@@ -9331,6 +9601,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_title_keeps_bracket_names_and_never_uses_host() {
+        let title_of = |title: &str, text: &str, href: &str| {
+            message_from_row(&serde_json::json!({
+                "msg_type": "share.file",
+                "text": text,
+                "content": serde_json::json!({ "title": title, "href": href }).to_string(),
+            }))
+            .attachment
+            .unwrap()
+            .title
+        };
+        let cdn = "https://file-stal-21.dlfl.vn/gr/abc/def";
+        for name in ["[IAPUCH] Bao cao.v1.pdf", "File_Tai_lieu.vn.ct.vn.1.pdf"] {
+            assert_eq!(title_of(name, "", cdn), name);
+        }
+        assert_eq!(title_of("[Tệp]", "[Tệp]", cdn), "");
+        assert_eq!(title_of("", "[Tệp]", "https://f/x/r.zip?k=1"), "r.zip");
+    }
+
+    #[test]
     fn oa_maincontent_text_only_message_flattens_to_plain_text() {
         // Payload ZInstant thật: customMsg chỉ có dòng fallback, chữ thật ở
         // bundle_data.mainContent.description -> phải thành tin chữ thường (#166).
@@ -10770,6 +11060,68 @@ mod tests {
     }
 
     #[test]
+    fn resolve_file_attachment_title_keeps_bracket_and_multidot_names() {
+        // Tên thật bắt đầu bằng `[` giữ nguyên (#220).
+        let c = serde_json::json!({"title": "[HD] Bao cao Q4.pdf", "href": "https://f45-zpg-r.dlfl.vn/abc123"});
+        assert_eq!(
+            resolve_file_attachment_title(&c, &serde_json::json!({}), "", "https://f45-zpg-r.dlfl.vn/abc123"),
+            "[HD] Bao cao Q4.pdf"
+        );
+        let c = serde_json::json!({"title": "bao.cao.2026.v1.pdf"});
+        assert_eq!(
+            resolve_file_attachment_title(&c, &serde_json::json!({}), "", ""),
+            "bao.cao.2026.v1.pdf"
+        );
+        // params.fileName thắng href host-trần; tuyệt đối không ra hostname.
+        let c = serde_json::json!({"title": "", "href": "https://f45-zpg-r.dlfl.vn/abc123"});
+        let p = serde_json::json!({"fileName": "tai_lieu.pdf"});
+        assert_eq!(
+            resolve_file_attachment_title(&c, &p, "", "https://f45-zpg-r.dlfl.vn/abc123"),
+            "tai_lieu.pdf"
+        );
+        // Placeholder `[Tệp]` → segment cuối của URL path, percent-decode.
+        let c = serde_json::json!({"title": "[Tệp]"});
+        assert_eq!(
+            resolve_file_attachment_title(&c, &serde_json::json!({}), "[Tệp]", "https://f45-zpg-r.dlfl.vn/path/Bao%20cao.pdf?sig=1"),
+            "Bao cao.pdf"
+        );
+        // href không đuôi: không bao giờ trả hostname.
+        let out = resolve_file_attachment_title(
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            "",
+            "https://f45-zpg-r.dlfl.vn/abc123noext",
+        );
+        assert_ne!(out, "f45-zpg-r.dlfl.vn");
+        assert!(!is_file_placeholder("[HD] hop_dong.pdf"));
+        assert!(is_file_placeholder(" [File] "));
+    }
+
+    #[test]
+    fn update_aux_pin_cache_unpins_all_variants_and_pins_at_head() {
+        let mut pins = vec![
+            "g555".to_string(),
+            "555".to_string(),
+            "group_555".to_string(),
+            "u777".to_string(),
+        ];
+        apply_aux_pin_update(&mut pins, "555", true, false);
+        assert_eq!(
+            pins,
+            vec!["u777".to_string()],
+            "bỏ ghim phải xoá mọi biến thể g/ trần/group_ khỏi cache pin"
+        );
+        apply_aux_pin_update(&mut pins, "group_555", true, true);
+        assert_eq!(
+            pins,
+            vec!["g555".to_string(), "u777".to_string()],
+            "ghim nhóm phải chèn g<id> lên đầu cache"
+        );
+        apply_aux_pin_update(&mut pins, "u777", false, false);
+        assert_eq!(pins, vec!["g555".to_string()]);
+    }
+
+    #[test]
     fn compact_raw_for_ram_drops_giant_rich_html_and_preserves_ui_metadata() {
         let giant_oa = format!(r#"{{"zinstantData":"{}"}}"#, "x".repeat(4096));
         assert!(compact_raw_for_ram(giant_oa.clone(), true).is_empty());
@@ -10989,6 +11341,25 @@ mod tests {
             "content": row["content"].clone(),
         }));
         assert!(recalled.quote.is_none());
+    }
+
+    #[test]
+    fn extract_hidden_pin_hash_reads_top_or_nested_and_rejects_invalid() {
+        // MD5 của "123456" — chỉ là dữ liệu mẫu 32-hex hợp lệ.
+        let md5 = "e10adc3949ba59abbe56e057f20f883e";
+        assert_eq!(
+            extract_hidden_pin_hash(&json!({ "pin": md5, "threads": [] })).as_deref(),
+            Some(md5)
+        );
+        assert_eq!(
+            extract_hidden_pin_hash(&json!({ "data": { "pin": md5.to_uppercase() } })).as_deref(),
+            Some(md5),
+            "nested /data/pin + lowercase"
+        );
+        assert_eq!(extract_hidden_pin_hash(&json!({ "pin": "" })), None);
+        assert_eq!(extract_hidden_pin_hash(&json!({ "pin": "0" })), None);
+        assert_eq!(extract_hidden_pin_hash(&json!({ "pin": "khong-phai-hex" })), None);
+        assert_eq!(extract_hidden_pin_hash(&json!({ "threads": [] })), None);
     }
 
     #[test]

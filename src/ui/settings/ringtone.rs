@@ -145,7 +145,7 @@ impl SettingsModalView {
                     }
                     Ok(Ok(Output::Preview(clip))) => {
                         if seq != view.playing_seq || !view.store.read(cx).settings_open
-                            || view.tab != SettingsTab::Sound || view.sound_sub != 0 {
+                            || view.tab != SettingsTab::Sound || view.audio_call_section != 1 {
                             return;
                         }
                         let clip_path = clip.to_path_buf();
@@ -157,7 +157,7 @@ impl SettingsModalView {
                                 let still_active = seq == view.playing_seq
                                     && view.store.read(cx).settings_open
                                     && view.tab == SettingsTab::Sound
-                                    && view.sound_sub == 0;
+                                    && view.audio_call_section == 1;
                                 if !still_active {
                                     if matches!(play_res, Ok(Ok(_))) {
                                         std::mem::drop(crate::app::tokio_rt().spawn_blocking(move || {

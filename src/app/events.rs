@@ -487,6 +487,20 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                 }
             });
         }
+        "call-audio-device" => {
+            let msg = match payload.get("device").and_then(|x| x.as_str()) {
+                Some("mic") => crate::i18n::tr(
+                    "Không dùng được micro. Người bên kia sẽ không nghe thấy bạn.",
+                    "Microphone unavailable. The other side cannot hear you.",
+                ),
+                Some("speaker") => crate::i18n::tr(
+                    "Không dùng được loa. Bạn sẽ không nghe thấy cuộc gọi.",
+                    "Speaker unavailable. You will not hear the call.",
+                ),
+                _ => return,
+            };
+            store.update(cx, |s, cx| s.show_toast(msg, true, cx));
+        }
         "group-call-state" => handle_group_call_state(store, payload, cx),
         "group-call-video" => {
             // `ActiveCallWindowView` đã tự poll khung hình live 30-60Hz độc lập;
@@ -561,6 +575,34 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             crate::ui::info::clear_person_cache();
             refresh_friends_silent(store.clone(), cx);
             chat_actions::load_threads(store.clone(), cx);
+        }
+        "hidden-changed" => {
+            let (logged_in, sess_gen) = {
+                let s = store.read(cx);
+                (s.logged_in, s.session_gen)
+            };
+            if !logged_in {
+                return;
+            }
+            // Ẩn/bỏ ẩn từ điện thoại: nạp lại danh sách hội thoại để đồng bộ
+            // cờ hidden + PIN server ngay, không cần restart app (#191/#190).
+            let store_hidden = store.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                chat_actions::load_threads_async(store_hidden.clone(), cx).await;
+                // Dọn `unlocked_hidden` của các thread không còn ẩn sau reload.
+                store_hidden.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    let before = s.unlocked_hidden.len();
+                    s.unlocked_hidden
+                        .retain(|id| s.threads.iter().any(|t| &t.id == id && t.hidden));
+                    if s.unlocked_hidden.len() != before {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         "alias-changed" => {
             if !store.read(cx).logged_in {
@@ -1065,7 +1107,11 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     if state == "incoming" {
         system::sound::start_ringtone_loop();
     } else {
-        system::sound::stop_ringtone_loop();
+        if matches!(state, "calling" | "ringing") {
+            system::sound::start_ringback_loop();
+        } else {
+            system::sound::stop_ringtone_loop();
+        }
         system::notification::close_incoming_call_notification();
     }
 
@@ -1382,7 +1428,11 @@ fn handle_group_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
     if state == "incoming" {
         system::sound::start_ringtone_loop();
     } else {
-        system::sound::stop_ringtone_loop();
+        if matches!(state.as_str(), "calling" | "ringing") {
+            system::sound::start_ringback_loop();
+        } else {
+            system::sound::stop_ringtone_loop();
+        }
         system::notification::close_incoming_call_notification();
     }
     let mut g = GroupUi {
@@ -1767,6 +1817,30 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
 // Sự kiện hội thoại realtime (`chat-event`)
 // ---------------------------------------------------------------------------
 
+/// Có bắn desktop notification/âm báo cho tin nhắn đến này không (#197):
+/// chỉ khi là tin CỦA NGƯỜI KHÁC, app không khoá, không phải offline replay
+/// (WS `cmd 510..=529`), chưa được đọc ở thiết bị khác (`already_seen`), và
+/// là tin mới nhất của hội thoại. Tin replay/đã xem vẫn lưu DB + cập nhật
+/// danh sách/unread cục bộ như cũ, chỉ không spam thông báo lúc khởi động.
+pub(crate) fn should_notify_incoming_message(
+    mine: bool,
+    app_locked: bool,
+    is_replay: bool,
+    already_seen: bool,
+    is_latest_in_thread: bool,
+) -> bool {
+    !(mine || app_locked || is_replay || already_seen || !is_latest_in_thread)
+}
+
+/// Chỉ coi tin nhắn mới đến trong hội thoại đang mở là "đã đọc ngay"
+/// khi hội thoại đó đang active, app không khoá, VÀ cửa sổ chính đang focus (#214).
+pub(crate) fn should_treat_active_thread_as_read(
+    is_active_thread: bool,
+    window_focused: bool,
+) -> bool {
+    is_active_thread && window_focused
+}
+
 pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     if !store.read(cx).logged_in {
         return;
@@ -1791,9 +1865,13 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
     if !matches!(kind, "typing" | "typing_stop" | "presence") {
         api::invalidate_thread_msg_cache(&tid);
     }
-    let active = store.read(cx).active.as_deref() == Some(tid.as_str())
+    let is_active_thread = store.read(cx).active.as_deref() == Some(tid.as_str())
         && !store.read(cx).app_lock.locked()
         && !store.read(cx).background_hibernated;
+    let is_actively_viewing = should_treat_active_thread_as_read(
+        is_active_thread,
+        crate::system::tray::window_focused(),
+    );
 
     match kind {
         "message" => {
@@ -1804,17 +1882,32 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             if from_me {
                 m.mine = true;
             }
-            if active && !m.mine && store.read(cx).typing_until > 0 {
+            if is_active_thread && !m.mine && store.read(cx).typing_until > 0 {
                 store.update(cx, |s, cx| {
                     s.typing_until = 0;
                     cx.notify();
                 });
             }
 
-            let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
+            let is_latest_in_thread =
+                update_thread_from_message(store, &tid, &m, is_actively_viewing, cx);
 
-            // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
-            if !m.mine && !store.read(cx).app_lock.locked() {
+            // Desktop notification + âm báo: bỏ qua tin của chính mình, hội
+            // thoại tắt thông báo, tin offline replay/đã xem/tin cũ không
+            // phải mới nhất của hội thoại (#197).
+            let is_replay = payload.get("replay").and_then(|v| v.as_bool()).unwrap_or(false);
+            let already_seen = payload
+                .get("already_seen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let app_locked = store.read(cx).app_lock.locked();
+            if should_notify_incoming_message(
+                m.mine,
+                app_locked,
+                is_replay,
+                already_seen,
+                is_latest_in_thread,
+            ) {
                 let payload_is_group = payload
                     .get("is_group")
                     .and_then(|v| v.as_bool())
@@ -1864,7 +1957,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     sender,
                     text: api::preview_text(&m),
                     is_group: payload_is_group,
-                    active_thread: active,
+                    active_thread: is_active_thread,
                     ..Default::default()
                 };
                 let missing = found_thread.is_none();
@@ -1892,7 +1985,9 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
 
             let is_sys_msg = crate::ui::rows::is_system(&m);
             let is_local_group_event_msg = m.kind == "group.event";
-            if active {
+            if is_active_thread {
+                let msg_is_mine = m.mine;
+                let msg_ts = m.ts;
                 store.update(cx, |s, cx| {
                     let is_call_msg = m.kind == "chat.recommended"
                         || m.attachment.as_ref().is_some_and(|a| a.kind == "call");
@@ -1986,11 +2081,23 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     cx.notify();
                 });
 
-                let tid2 = tid.clone();
-                spawn_bg(async move {
-                    let _ = api::mark_seen(&tid2).await;
-                    api::clear_unread_local(&tid2).await;
-                });
+                if is_actively_viewing {
+                    let tid2 = tid.clone();
+                    spawn_bg(async move {
+                        let _ = api::mark_seen(&tid2).await;
+                        api::clear_unread_local(&tid2).await;
+                    });
+                } else if msg_is_mine && is_latest_in_thread {
+                    let tid2 = tid.clone();
+                    spawn_bg(async move {
+                        api::clear_unread_local_if_latest(&tid2, msg_ts).await;
+                    });
+                } else if !msg_is_mine {
+                    let tid2 = tid.clone();
+                    spawn_bg(async move {
+                        api::mark_delivered_bg(&tid2).await;
+                    });
+                }
             } else if m.mine && is_latest_in_thread {
                 let tid2 = tid.clone();
                 let msg_ts = m.ts;
@@ -2212,7 +2319,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
         }
         "clear_unread" => {
             store.update(cx, |s, cx| {
-                let mut changed = s.unread_mentions.remove(&tid);
+                let mut changed = s.clear_unread_mention(&tid);
                 for th in s.threads.iter_mut() {
                     if th.id == tid && th.unread > 0 {
                         th.unread = 0;
@@ -2230,7 +2337,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             // Luôn xoá RAM cache tin nhắn của thread để khi người dùng mở lại hội thoại đó
             // trạng thái 1 tick / 2 tick Đã xem đọc từ SQLite không bị lệch do cache cũ.
             api::invalidate_thread_msg_cache(&tid);
-            if !active {
+            if !is_active_thread {
                 return;
             }
             let ts = payload.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -2291,7 +2398,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     s.me.uid.clone()
                 }
             };
-            if !active {
+            if !is_active_thread {
                 // Chỉ hiển thị cảm xúc ở danh sách hội thoại khi NGƯỜI KHÁC thả cảm xúc vào TIN NHẮN CỦA MÌNH
                 // (không hiện khi chính mình thả hoặc người khác thả cho tin của người thứ ba).
                 let target_mine = payload
@@ -2424,7 +2531,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             if ids.is_empty() {
                 return;
             }
-            if active {
+            if is_active_thread {
                 let gone: HashSet<String> = ids.into_iter().collect();
                 let tid_sync = tid.clone();
                 store.update(cx, |s, cx| {
@@ -2502,7 +2609,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 return;
             }
             let gone: HashSet<String> = ids.into_iter().collect();
-            if active {
+            if is_active_thread {
                 let changed = store.update(cx, |s, cx| {
                     let lang = s.lang();
                     let recalled_label =
@@ -2592,7 +2699,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             .detach();
         }
         "typing" => {
-            if active {
+            if is_active_thread {
                 let until = now_ms() as u64 + 9000;
                 store.update(cx, |s, cx| {
                     s.typing_until = until;
@@ -2614,7 +2721,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             }
         }
         "typing_stop" => {
-            if active && store.read(cx).typing_until > 0 {
+            if is_active_thread && store.read(cx).typing_until > 0 {
                 store.update(cx, |s, cx| {
                     s.typing_until = 0;
                     cx.notify();
@@ -2677,11 +2784,6 @@ pub fn update_thread_from_message(
         } else {
             s.my_uid.clone()
         };
-        let my_name = if !s.me.name.trim().is_empty() {
-            s.me.name.trim().to_string()
-        } else {
-            s.account.trim().to_string()
-        };
         for t in s.threads.iter_mut() {
             if t.id == tid {
                 found = true;
@@ -2715,9 +2817,9 @@ pub fn update_thread_from_message(
             }
         }
         if active || (m.mine && is_latest) {
-            s.unread_mentions.remove(tid);
+            s.clear_unread_mention(tid);
         } else if !m.mine
-            && crate::app::store::message_mentions_me(m, &my_uid, &my_name, is_group_thread)
+            && crate::app::store::message_mentions_me(m, &my_uid, is_group_thread)
         {
             s.unread_mentions.insert(tid.to_string());
         }
@@ -3625,5 +3727,42 @@ mod notification_sender_tests {
             resolve_notification_sender_name(&threads, &friends, "9999", "9999", "Khách lạ", false),
             "Khách lạ"
         );
+    }
+}
+
+#[cfg(test)]
+mod should_notify_incoming_message_tests {
+    use super::should_notify_incoming_message;
+
+    #[test]
+    fn notify_only_for_latest_unseen_live_message_from_peer() {
+        // (mine, app_locked, is_replay, already_seen, is_latest_in_thread)
+        // Tin mới duy nhất đủ điều kiện: của người khác, app mở, live,
+        // chưa xem, mới nhất hội thoại -> bắn thông báo.
+        assert!(should_notify_incoming_message(false, false, false, false, true));
+        // Tin của chính mình.
+        assert!(!should_notify_incoming_message(true, false, false, false, true));
+        // App đang khoá.
+        assert!(!should_notify_incoming_message(false, true, false, false, true));
+        // Offline replay (cmd 510..=529) lúc khởi động.
+        assert!(!should_notify_incoming_message(false, false, true, false, true));
+        // Đã đọc trên thiết bị khác.
+        assert!(!should_notify_incoming_message(false, false, false, true, true));
+        // Backfill cũ, không phải tin mới nhất của hội thoại.
+        assert!(!should_notify_incoming_message(false, false, false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod active_thread_read_tests {
+    use super::should_treat_active_thread_as_read;
+
+    #[test]
+    fn active_thread_only_marked_read_when_window_focused() {
+        // (is_active_thread, window_focused): chỉ tổ hợp cả hai đều true mới coi là đã đọc ngay.
+        assert!(should_treat_active_thread_as_read(true, true));
+        assert!(!should_treat_active_thread_as_read(true, false));
+        assert!(!should_treat_active_thread_as_read(false, true));
+        assert!(!should_treat_active_thread_as_read(false, false));
     }
 }

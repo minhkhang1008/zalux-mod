@@ -894,6 +894,17 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 );
                 continue;
             }
+            // Ẩn/bỏ ẩn hội thoại từ điện thoại (vd `add_hidden_convers`,
+            // `del_hidden_convers`, `update_hidden_convers`, `update_pin_hidden`):
+            // phát `hidden-changed` để UI đồng bộ lại realtime (#191/#190).
+            let act_type_lower = act_type.to_ascii_lowercase();
+            if act_type_lower.contains("hidden")
+                || act_type_lower.contains("hide_convers")
+                || act_type_lower.contains("hidden_convers")
+            {
+                core.emit("hidden-changed", json!({ "source": act_type }));
+                continue;
+            }
             if let Some(ev) = parse_group_event(content) {
                 dispatch_group_event(core, &effective_me_uid, &ev, act_type);
                 continue;
@@ -1544,12 +1555,18 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             if !inserted {
                 continue;
             }
-            if !mine {
+            // Hàng đợi offline (1-1 `510`, nhóm `511`, OA `512..=529`): tin
+            // replay lúc khởi động đã được xử lý ở thiết bị khác — UI không
+            // được bắn desktop notification/âm báo cho các tin này (#197).
+            let is_offline_replay = (510..=529).contains(&ws_cmd);
+            let unread_bumped = if !mine {
                 // Tin chưa đọc cục bộ: tăng bộ đếm registry (tin sau mốc đọc
                 // mới tính — `bump_unread` tự guard theo `last_seen_ts`), để
                 // số đếm sống qua restart kể cả UI không nạp threads.
-                core.db.bump_unread(&thread, ts);
-            }
+                core.db.bump_unread(&thread, ts)
+            } else {
+                false
+            };
             // Phát `chat-event` cho MỌI tin mới chèn vào DB (kể cả `mine == true` gửi từ
             // điện thoại vào My Documents / 1-1 / nhóm, thẻ cuộc gọi, bình chọn…) để đồng bộ
             // đa thiết bị tức thì và xoá cache RAM hội thoại (`handle_chat_event` đã chống trùng).
@@ -1568,6 +1585,8 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                     "msgId": msg_id,
                     "cliMsgId": cli_msg_id,
                     "is_group": is_group_push,
+                    "replay": is_offline_replay,
+                    "already_seen": !mine && !unread_bumped,
                 }),
             );
             if pin_action {
@@ -2132,6 +2151,18 @@ fn dispatch_group_event(
         }
     }
     core.db.merge_group_ids(std::slice::from_ref(&ev.group_id));
+    if ev.act == "leave"
+        && !effective_me_uid.is_empty()
+        && ev.update_members.iter().any(|(uid, _)| uid == effective_me_uid)
+    {
+        // Dùng đồng hồ cục bộ nhất quán với `groups_fetch_started` trong `chat.rs`
+        // để tránh lệch đồng hồ giữa máy chủ và thiết bị làm cửa sổ 60s bị bỏ qua sớm.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(ev.ts);
+        core.db.mark_group_left_if_not_kept(&ev.group_id, now_ms);
+    }
 
     let names_map = core.db.user_names();
     let is_me_actor = !ev.source_id.is_empty()
@@ -3032,6 +3063,49 @@ mod tests {
     }
 
     #[test]
+    fn chat_event_flags_offline_replay_and_already_seen() {
+        let (core, mut rx, _dir) = core_with_events();
+        let mk = |cmd: u64, mid: &str, ts: i64| {
+            json!({"cmd": cmd, "subCmd": 0, "data": {"msgs": [{
+                "uidFrom": "friend_flags",
+                "idTo": "me1",
+                "msgType": "webchat",
+                "content": "tin cờ replay",
+                "ts": ts.to_string(),
+                "msgId": mid,
+                "dName": "Bạn cờ",
+            }]}})
+        };
+
+        // cmd 501 (live): không phải replay, tin mới chưa xem -> đã bump unread.
+        dispatch_chat(&core, "me1", &mk(501, "f501", 1_700_000_100_000));
+        let (_, payload) = rx.try_recv().expect("phải emit chat-event");
+        assert_eq!(payload["type"], "message");
+        assert_eq!(payload["replay"], false, "cmd 501 live không phải replay");
+        assert_eq!(payload["already_seen"], false, "tin mới phải bump unread");
+
+        // cmd 510 (hàng đợi offline): replay = true dù tin vẫn chưa đọc cục bộ.
+        dispatch_chat(&core, "me1", &mk(510, "f510", 1_700_000_200_000));
+        let (_, payload) = rx.try_recv().expect("phải emit chat-event");
+        assert_eq!(payload["replay"], true, "cmd 510 phải gắn replay");
+        assert_eq!(
+            payload["already_seen"], false,
+            "tin replay mới hơn mốc đọc vẫn bump unread cục bộ"
+        );
+
+        // Đã đọc hội thoại (mốc `last_seen_ts` >= ts của tin tới):
+        // `bump_unread` không tăng nữa -> already_seen = true.
+        core.db.mark_thread_read("friend_flags");
+        dispatch_chat(&core, "me1", &mk(510, "f510old", 1_700_000_150_000));
+        let (_, payload) = rx.try_recv().expect("phải emit chat-event");
+        assert_eq!(payload["replay"], true);
+        assert_eq!(
+            payload["already_seen"], true,
+            "tin cũ hơn mốc đọc phải already_seen (đọc trên thiết bị khác)"
+        );
+    }
+
+    #[test]
     fn chat_reaction_in_message_stream_applies_reaction_instead_of_caching_bubble() {
         let (core, mut rx, _dir) = core_with_events();
         assert!(core.db.cache_message(
@@ -3787,6 +3861,29 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "update_alias không được phát đôi sự kiện alias-changed"
+        );
+    }
+
+    #[test]
+    fn hidden_convers_control_emits_hidden_changed() {
+        let (core, mut rx, _dir) = core_with_events();
+        let pkt = json!({
+            "data": {
+                "controls": [{
+                    "content": {
+                        "act_type": "del_hidden_convers",
+                        "data": r#"{"threadId":"1003001"}"#
+                    }
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt);
+        let (ev, payload) = rx.try_recv().expect("del_hidden_convers phải emit hidden-changed");
+        assert_eq!(ev, "hidden-changed");
+        assert_eq!(payload["source"], "del_hidden_convers");
+        assert!(
+            rx.try_recv().is_err(),
+            "del_hidden_convers không được phát đôi sự kiện hidden-changed"
         );
     }
 

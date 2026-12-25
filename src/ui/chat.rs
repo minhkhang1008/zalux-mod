@@ -18,9 +18,10 @@ use std::time::Duration;
 use gpui::prelude::*;
 use crate::ui::zoom::{logical, px};
 use gpui::{
-    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, ExternalPaths, Focusable,
+    AnimationExt as _, AnyElement, App, AsyncApp, Context, ElementId, Entity, ExternalPaths,
     FollowMode, FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState,
-    MouseButton, ObjectFit, Render, SharedString, Subscription, Window, canvas, div, img, list,
+    MouseButton, ObjectFit, Render, ScrollHandle, SharedString, Subscription, Window, canvas,
+    div, img, list,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -36,7 +37,7 @@ use crate::i18n::{Lang, t};
 use crate::ui::bubbles::active_upload;
 use crate::ui::common::{
     fmt_rel_time, fmt_time, icon_btn, now_ms, presence_text, render_avatar, render_group_avatar,
-    render_inline_preview_text, render_picker_sticker_img,
+    render_inline_preview_text, render_picker_sticker_img, vertical_scrollbar,
 };
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::rich::{ensure_greeting_stickers, extract_first_url};
@@ -90,6 +91,9 @@ pub struct ChatPaneView {
     chat_search_input: Entity<InputState>,
     list_state: ListState,
     search_list_open: bool,
+    search_list_scroll: ScrollHandle,
+    last_synced_search: (String, usize, usize),
+    last_search_list_open: bool,
     last_chat_search_query: String,
     pinned_expanded: bool,
     last_search_open: bool,
@@ -125,6 +129,11 @@ pub struct ChatPaneView {
     /// Chiều cao thực tế của thanh đáy (Composer / Multi-select bar) đo được ở frame gần nhất
     /// để `stream_stage` trượt chìm mượt vào sau chatbox và `BottomPad` / FAB / Picker tự căn theo.
     composer_height: Rc<Cell<f32>>,
+    /// Trạng thái tự cuộn khi kéo chọn gần mép danh sách (#199): hướng cuộn
+    /// (-1 lên / 0 không / +1 xuống), tung độ chuột (logical px) và cờ vòng lặp.
+    select_edge_dir: Rc<Cell<i32>>,
+    select_cursor_y: Rc<Cell<f32>>,
+    select_autoscroll_running: Rc<Cell<bool>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -264,7 +273,7 @@ impl ChatPaneView {
         }));
 
         // Phản ứng với sự kiện cuộn & cập nhật từ AppStore
-        let sub_store_events = cx.subscribe(&store, |this, store, event: &AppEvent, cx| match event {
+        let sub_store_events = cx.subscribe_in(&store, window, |this, store, event: &AppEvent, window, cx| match event {
             AppEvent::ScrollChatBottom => {
                 this.is_scrolled_up = false;
                 this.list_state.set_follow_mode(FollowMode::Tail);
@@ -314,6 +323,14 @@ impl ChatPaneView {
                 cx.notify();
             }
             AppEvent::ZoomChanged => this.list_state.remeasure(),
+            AppEvent::FocusChatSearch => {
+                // Focus SAU khi thanh tìm kiếm thực sự được render/mount trong cây GPUI:
+                // defer một nhịp để tránh mất focus khi hộp vừa mở (#192).
+                let input = this.chat_search_input.clone();
+                cx.defer_in(window, move |_, window, cx| {
+                    input.update(cx, |inp, cx| inp.focus(window, cx));
+                });
+            }
             AppEvent::StateChanged => {
                 cx.notify();
             }
@@ -331,6 +348,9 @@ impl ChatPaneView {
             chat_search_input,
             list_state,
             search_list_open: false,
+            search_list_scroll: ScrollHandle::new(),
+            last_synced_search: (String::new(), 0, 0),
+            last_search_list_open: false,
             last_chat_search_query: String::new(),
             pinned_expanded: false,
             last_search_open: false,
@@ -359,6 +379,9 @@ impl ChatPaneView {
             last_scroll_sig: None,
             last_scroll_seq: 0,
             composer_height: Rc::new(Cell::new(102.0)),
+            select_edge_dir: Rc::new(Cell::new(0)),
+            select_cursor_y: Rc::new(Cell::new(f32::INFINITY)),
+            select_autoscroll_running: Rc::new(Cell::new(false)),
             _subscriptions: subscriptions,
         }
     }
@@ -373,6 +396,8 @@ impl ChatPaneView {
             self.last_active_tid = active;
             self.pinned_expanded = false;
             self.search_list_open = false;
+            self.last_synced_search = (String::new(), 0, 0);
+            self.last_search_list_open = false;
             self.last_chat_search_query.clear();
             self.is_scrolled_up = false;
             self.prev_entry_count = 0;
@@ -387,10 +412,16 @@ impl ChatPaneView {
             }
         }
         if search_open && !self.last_search_open {
-            let fh = self.chat_search_input.focus_handle(cx);
-            window.focus(&fh, cx);
+            // Defer focus tới sau khi thanh tìm kiếm mount xong (#192): focus đồng bộ ngay
+            // trong lúc render dễ trượt vì phần tử chưa vào cây.
+            let input = self.chat_search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                input.update(cx, |inp, cx| inp.focus(window, cx));
+            });
         } else if !search_open && self.last_search_open {
             self.search_list_open = false;
+            self.last_synced_search = (String::new(), 0, 0);
+            self.last_search_list_open = false;
             if !self.chat_search_input.read(cx).value().is_empty() {
                 self.chat_search_input.update(cx, |inp, cx| {
                     inp.set_value("", window, cx);
@@ -532,10 +563,11 @@ impl ChatPaneView {
         };
 
         // 4. Thanh tin ghim (1 dòng gọn + dropdown nổi phủ trên stream_stage, KHÔNG đẩy khung chat)
-        let (pinned_bar, pinned_dropdown) = if !pinned.is_empty() && !pinned_hidden {
-            let (bar, drop) = self.render_pinned_bar(&pinned, pinned_index, lang, pal, cx);
-            (Some(bar), drop)
-        } else {
+        let (pinned_bar, pinned_dropdown) =
+            if !pinned.is_empty() && !pinned_hidden && !chat_search_open {
+                let (bar, drop) = self.render_pinned_bar(&pinned, pinned_index, lang, pal, cx);
+                (Some(bar), drop)
+            } else {
             (None, None)
         };
 
@@ -783,6 +815,7 @@ impl ChatPaneView {
         let overlay_bottom_offset = (composer_h - bottom_clip_inset).max(0.0);
 
         let entries_rc = self.cached_entries.clone();
+        let entries_drag = entries_rc.clone();
         let store_item = self.store.clone();
         let bottom_pad_h = overlay_bottom_offset + 12.0;
         let msg_list = list(self.list_state.clone(), move |ix, window, cx| {
@@ -968,6 +1001,19 @@ impl ChatPaneView {
             });
 
         let st_wheel = self.store.clone();
+        // Kéo chọn tin nhắn (#199): thả chuột (trong/ngoài vùng) thì kết thúc
+        // kéo; di chuyển sát mép trên/dưới khi đang kéo thì tự cuộn mượt.
+        let st_drag_up = self.store.clone();
+        let edge_dir_up = self.select_edge_dir.clone();
+        let st_drag_up_out = self.store.clone();
+        let edge_dir_up_out = self.select_edge_dir.clone();
+        let st_drag_move = self.store.clone();
+        let edge_dir_move_out = self.select_edge_dir.clone();
+        let list_state_move = self.list_state.clone();
+        let edge_dir_move = self.select_edge_dir.clone();
+        let cursor_y_move = self.select_cursor_y.clone();
+        let autoscroll_running_move = self.select_autoscroll_running.clone();
+        let entries_move = entries_drag.clone();
         let mut stream_stage = div()
             .id("chat-stream-stage")
             .absolute()
@@ -978,6 +1024,104 @@ impl ChatPaneView {
             .overflow_hidden()
             .on_scroll(move |_, _, cx| {
                 crate::ui::bubbles::clear_msg_hover(&st_wheel, cx);
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                edge_dir_up.set(0);
+                if st_drag_up.read(cx).select_drag_active {
+                    chat_actions::end_drag_select_msg(st_drag_up.clone(), cx);
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                edge_dir_up_out.set(0);
+                if st_drag_up_out.read(cx).select_drag_active {
+                    chat_actions::end_drag_select_msg(st_drag_up_out.clone(), cx);
+                }
+            })
+            .on_mouse_exit(move |_, _, _cx| {
+                edge_dir_move_out.set(0);
+            })
+            .on_mouse_move(move |ev, _, cx| {
+                if ev.pressed_button != Some(MouseButton::Left)
+                    || !st_drag_move.read(cx).select_drag_active
+                {
+                    edge_dir_move.set(0);
+                    return;
+                }
+                let bounds = list_state_move.viewport_bounds();
+                let top = logical(bounds.top());
+                let bottom = logical(bounds.bottom());
+                if bottom <= top {
+                    return;
+                }
+                let y = logical(ev.position.y);
+                cursor_y_move.set(y);
+                let dir = if y - top <= 56.0 {
+                    -1
+                } else if bottom - y <= 56.0 {
+                    1
+                } else {
+                    0
+                };
+                edge_dir_move.set(dir);
+                if dir == 0 || autoscroll_running_move.get() {
+                    return;
+                }
+                autoscroll_running_move.set(true);
+                let store_loop = st_drag_move.clone();
+                let list_state_loop = list_state_move.clone();
+                let edge_dir_loop = edge_dir_move.clone();
+                let cursor_y_loop = cursor_y_move.clone();
+                let running_loop = autoscroll_running_move.clone();
+                let entries_loop = entries_move.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        let still_drag = cx.update(|cx| {
+                            store_loop.read(cx).select_drag_active
+                        });
+                        let dir = edge_dir_loop.get();
+                        if !still_drag || dir == 0 {
+                            if !still_drag {
+                                edge_dir_loop.set(0);
+                            }
+                            break;
+                        }
+                        if list_state_loop.item_count() != entries_loop.len() {
+                            break;
+                        }
+                        if list_state_loop.is_following_tail() && dir > 0 {
+                            break;
+                        }
+                        list_state_loop.scroll_by(px(dir as f32 * 28.0));
+                        // Mở rộng chọn tới hàng tin vừa trôi dưới con trỏ.
+                        let cy = cursor_y_loop.get();
+                        let top_ix = list_state_loop.logical_scroll_top().item_ix;
+                        let count = list_state_loop.item_count();
+                        let mut hit_idx: Option<usize> = None;
+                        for ix in top_ix..(top_ix + 40).min(count) {
+                            if let Some(b) = list_state_loop.bounds_for_item(ix) {
+                                if logical(b.top()) <= cy && cy <= logical(b.bottom()) {
+                                    if let Some(ChatListEntry::Row(Row::Msg { idx, .. })) =
+                                        entries_loop.get(ix)
+                                    {
+                                        hit_idx = Some(*idx);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(hit) = hit_idx {
+                            let st = store_loop.clone();
+                            cx.update(|cx| {
+                                chat_actions::extend_drag_select_msg(st, hit, cx);
+                            });
+                        }
+                    }
+                    running_loop.set(false);
+                })
+                .detach();
             })
             .child(msg_list)
             .child(
@@ -1253,6 +1397,26 @@ impl ChatPaneView {
                         .child(bar),
                 )
             })
+            .when_some(search_bar, |el, bar| {
+                // Thanh tìm Ctrl+F phủ nổi tuyệt đối trên khung chat: KHÔNG chiếm chiều cao
+                // layout nên `chat_canvas` không bị đẩy xuống mỗi khi mở/đóng tìm kiếm.
+                el.child(
+                    gpui::deferred(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .child(bar),
+                    )
+                    .with_priority(18),
+                )
+            })
             .child(bottom_overlay);
 
         // 7. Root ChatPane + kéo-thả tệp/ảnh trên toàn khung hội thoại (#29) + Dropdown ChatMenu
@@ -1281,7 +1445,6 @@ impl ChatPaneView {
                 }
             })
             .child(header)
-            .when_some(search_bar, |el, bar| el.child(bar))
             .when_some(e2ee_banner, |el, bar| el.child(bar))
             .child(chat_canvas);
 
@@ -1601,17 +1764,22 @@ impl ChatPaneView {
             ));
         }
 
-        // 1. Tìm trong hội thoại (Ctrl+F)
+        // 1. Tìm trong hội thoại (`Ctrl+F` trên Windows/Linux, `Cmd+F` trên macOS — #192)
+        let search_tip: &'static str = if cfg!(target_os = "macos") {
+            t(lang, "Tìm kiếm tin nhắn (Cmd+F)", "Search messages (Cmd+F)")
+        } else {
+            t(lang, "Tìm kiếm tin nhắn (Ctrl+F)", "Search messages (Ctrl+F)")
+        };
         let st_search = self.store.clone();
         actions = actions.child(header_action_btn(
             "chat-hdr-search",
-            t(lang, "Tìm kiếm tin nhắn (Ctrl+F)", "Search messages (Ctrl+F)"),
+            search_tip,
             IconKind::Search,
             16.0,
             chat_search_open,
             pal,
             move |cx| {
-                st_search.update(cx, |s, cx| {
+                let opened = st_search.update(cx, |s, cx| {
                     s.chat_search_open = !s.chat_search_open;
                     if !s.chat_search_open {
                         s.chat_search_q.clear();
@@ -1619,7 +1787,14 @@ impl ChatPaneView {
                         s.chat_search_idx = 0;
                     }
                     cx.notify();
+                    s.chat_search_open
                 });
+                if opened {
+                    // Mở hộp tìm kiếm kèm focus tức thì vào ô tìm kiếm (#192).
+                    st_search.update(cx, |_, cx| {
+                        cx.emit(AppEvent::FocusChatSearch);
+                    });
+                }
             },
         ));
 
@@ -1816,14 +1991,34 @@ impl ChatPaneView {
         let st_next = self.store.clone();
         let st_close = self.store.clone();
         let show_list = self.search_list_open;
+        let clamped_idx = if total > 0 { idx.min(total - 1) } else { 0 };
+
+        // Tự động cuộn danh sách kết quả bám theo tin đang chọn mỗi khi chỉ số đổi
+        // (nút ↑/↓, phím mũi tên hay Enter) hoặc danh sách vừa có kết quả/mở lại.
+        let was_list_open = self.last_search_list_open;
+        if show_list && total > 0 {
+            let sync_key = (q.clone(), total, clamped_idx);
+            if sync_key != self.last_synced_search || !was_list_open {
+                self.last_synced_search = sync_key;
+                self.search_list_scroll.scroll_to_item(clamped_idx);
+                // Lên lịch cuộn lại một nhịp sau layout để chắc chắn khớp toạ độ
+                // cả khi danh sách vừa nạp kết quả mới (0 -> N) hoặc vừa mở lại.
+                let handle = self.search_list_scroll.clone();
+                cx.defer(move |_| {
+                    handle.scroll_to_item(clamped_idx);
+                });
+            }
+        }
+        self.last_search_list_open = show_list && total > 0;
 
         let mut bar = div()
             .w_full()
             .px(px(12.0))
             .py(px(7.0))
-            .bg(pal.surface)
+            .bg(pal.glass)
             .border_b_1()
-            .border_color(pal.border)
+            .border_color(pal.border_strong)
+            .shadow_md()
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -1832,6 +2027,39 @@ impl ChatPaneView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "down"
+                            && !this.store.read(cx).chat_search_hits.is_empty()
+                        {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            chat_actions::chat_search_step(this.store.clone(), 1, cx);
+                        } else if ev.keystroke.key == "up"
+                            && !this.store.read(cx).chat_search_hits.is_empty()
+                        {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            chat_actions::chat_search_step(this.store.clone(), -1, cx);
+                        } else if ev.keystroke.key == "escape" {
+                            // `Esc` đóng thanh tìm kiếm và trả focus về ô soạn tin (#192).
+                            // `Enter` (kèm `Shift` để lùi) nhảy kết quả được xử lý qua
+                            // `InputEvent::PressEnter` của chính ô nhập liệu.
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            this.search_list_open = false;
+                            this.store.update(cx, |s, cx| {
+                                s.chat_search_open = false;
+                                s.chat_search_q.clear();
+                                s.chat_search_hits.clear();
+                                s.chat_search_idx = 0;
+                                cx.notify();
+                            });
+                            this.store.update(cx, |_, cx| {
+                                cx.emit(AppEvent::FocusComposer);
+                            });
+                            cx.notify();
+                        }
+                    }))
                     .child(Input::new(&self.chat_search_input).small().appearance(false)),
             );
 
@@ -1842,30 +2070,33 @@ impl ChatPaneView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if total == 0 { pal.danger } else { pal.muted })
                     .whitespace_nowrap()
+                    .flex_shrink_0()
                     .child(count_label),
             );
         }
 
         bar = bar
-            .child(icon_btn(
+            .child(header_action_btn(
                 "chat-srch-prev",
+                t(lang, "Tin cũ hơn", "Older message"),
                 IconKind::ChevronUp,
                 14.5,
                 false,
                 pal,
-                move |_, cx| {
+                move |cx| {
                     if total > 0 {
                         chat_actions::chat_search_step(st_prev.clone(), 1, cx);
                     }
                 },
             ))
-            .child(icon_btn(
+            .child(header_action_btn(
                 "chat-srch-next",
+                t(lang, "Tin mới hơn", "Newer message"),
                 IconKind::ChevronDown,
                 14.5,
                 false,
                 pal,
-                move |_, cx| {
+                move |cx| {
                     if total > 0 {
                         chat_actions::chat_search_step(st_next.clone(), -1, cx);
                     }
@@ -1889,6 +2120,8 @@ impl ChatPaneView {
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if show_list { pal.accent_fg } else { pal.text2 })
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.search_list_open = !this.search_list_open;
@@ -1921,18 +2154,16 @@ impl ChatPaneView {
             let mut list_box = div()
                 .id("chat-search-hits-list")
                 .w_full()
-                .max_h(px(230.0))
+                .max_h(px(260.0))
                 .overflow_y_scroll()
-                .bg(pal.surface)
-                .border_b_1()
-                .border_color(pal.border_strong)
+                .track_scroll(&self.search_list_scroll)
                 .px(px(10.0))
                 .py(px(6.0))
                 .flex()
                 .flex_col()
                 .gap(px(4.0));
 
-            for (hi, h) in hits.iter().take(8).enumerate() {
+            for (hi, h) in hits.iter().enumerate() {
                 let mid = h.msg_id.clone();
                 let cid = h.cli_id.clone();
                 let ts = h.ts;
@@ -1947,7 +2178,7 @@ impl ChatPaneView {
                 let snippet: String = h.text.chars().take(96).collect();
                 let body_fb = h.text.clone();
                 let who_fb = who.clone();
-                let active_hit = hi == idx;
+                let active_hit = hi == clamped_idx;
 
                 list_box = list_box.child(
                     div()
@@ -1958,7 +2189,7 @@ impl ChatPaneView {
                         .rounded(px(8.0))
                         .bg(if active_hit { pal.accent_soft } else { pal.surface2 })
                         .border_1()
-                        .border_color(if active_hit { pal.accent2 } else { pal.border })
+                        .border_color(if active_hit { pal.accent } else { pal.border })
                         .cursor_pointer()
                         .hover(move |s| s.bg(pal.surface3))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1995,20 +2226,36 @@ impl ChatPaneView {
                         .gap(px(2.0))
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
-                                .justify_between()
+                                .gap(px(6.0))
                                 .child(
                                     div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.accent_fg)
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .child(format!("#{}", hi + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.accent_fg)
+                                        .whitespace_nowrap()
+                                        .truncate()
                                         .child(who),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(pal.faint)
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
                                         .child(when),
                                 ),
                         )
@@ -2021,7 +2268,25 @@ impl ChatPaneView {
                         ),
                 );
             }
-            wrap = wrap.child(list_box);
+            let dropdown = div()
+                .relative()
+                .mx(px(12.0))
+                .mt(px(4.0))
+                .rounded(px(12.0))
+                .bg(pal.glass)
+                .border_1()
+                .border_color(pal.border_strong)
+                .shadow_lg()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(list_box)
+                .child(vertical_scrollbar(
+                    "chat-search-hits-scrollbar",
+                    &self.search_list_scroll,
+                    pal,
+                ));
+            wrap = wrap.child(dropdown);
         }
 
         wrap.into_any_element()
@@ -2767,6 +3032,9 @@ impl ChatPaneView {
                         s.chat_menu = false;
                         s.chat_search_open = true;
                         cx.notify();
+                    });
+                    st_srch.update(cx, |_, cx| {
+                        cx.emit(AppEvent::FocusChatSearch);
                     });
                 }),
             ));

@@ -180,6 +180,43 @@ fn magnetic_pos(x: f32, left: f32, width: f32, last: usize) -> (f32, usize) {
     (pulled, snapped as usize)
 }
 
+/// Phiên bản gọn của [`SteppedSlider`] cho hàng công cụ chật (toolbar):
+/// dùng cùng model/track/vật lý lò xo/tooltip kéo, chỉ ẩn label, ô giá trị
+/// và nút reset, chiều cao 28px. Không thêm field nào vào `SteppedSlider`
+/// để các call-site hiện có (wallpaper/settings) nguyên vẹn.
+#[derive(IntoElement)]
+#[allow(clippy::type_complexity)]
+pub struct CompactSteppedSlider {
+    pub id: ElementId,
+    pub scale: Scale,
+    pub steps: &'static [i16],
+    pub value: i16,
+    pub default: i16,
+    pub format: fn(i16, Lang) -> String,
+    pub on_change: Rc<dyn Fn(i16, &mut App)>,
+    pub disabled: bool,
+    pub pal: Palette,
+    pub lang: Lang,
+}
+
+struct SliderSpec {
+    id: ElementId,
+    label: &'static str,
+    inline: bool,
+    percent_input_max: Option<i16>,
+    scale: Scale,
+    steps: &'static [i16],
+    value: i16,
+    default: i16,
+    format: fn(i16, Lang) -> String,
+    on_change: OnChange,
+    release_only: bool,
+    disabled: bool,
+    pal: Palette,
+    lang: Lang,
+    compact: bool,
+}
+
 impl RenderOnce for SteppedSlider {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
@@ -198,6 +235,90 @@ impl RenderOnce for SteppedSlider {
             pal,
             lang,
         } = self;
+        render_slider(
+            SliderSpec {
+                id,
+                label,
+                inline,
+                percent_input_max,
+                steps,
+                scale,
+                value,
+                default,
+                format,
+                on_change,
+                release_only,
+                disabled,
+                pal,
+                lang,
+                compact: false,
+            },
+            window,
+            cx,
+        )
+    }
+}
+
+impl RenderOnce for CompactSteppedSlider {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            scale,
+            steps,
+            value,
+            default,
+            format,
+            on_change,
+            disabled,
+            pal,
+            lang,
+        } = self;
+        render_slider(
+            SliderSpec {
+                id,
+                label: "",
+                inline: true,
+                percent_input_max: None,
+                steps,
+                scale,
+                value,
+                default,
+                format,
+                on_change,
+                release_only: false,
+                disabled,
+                pal,
+                lang,
+                compact: true,
+            },
+            window,
+            cx,
+        )
+    }
+}
+
+fn render_slider(
+    spec: SliderSpec,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::AnyElement {
+    let SliderSpec {
+        id,
+        label,
+        inline,
+        percent_input_max,
+        steps,
+        scale,
+        value,
+        default,
+        format,
+        on_change,
+        release_only,
+        disabled,
+        pal,
+        lang,
+        compact,
+    } = spec;
         if steps.len() < 2 {
             return div().into_any_element();
         }
@@ -332,9 +453,15 @@ impl RenderOnce for SteppedSlider {
             .w_full()
             .flex()
             .items_center()
-            .h(px(if inline { 33.0 } else { 46.0 }))
-            .gap(px(10.0))
-            .when(!inline, |row| {
+            .h(px(if compact {
+                28.0
+            } else if inline {
+                33.0
+            } else {
+                46.0
+            }))
+            .gap(px(if compact { 0.0 } else { 10.0 }))
+            .when(!inline && !compact, |row| {
                 row.px(px(12.0)).child(
                     div()
                         .w(px(74.0))
@@ -349,10 +476,13 @@ impl RenderOnce for SteppedSlider {
                 div()
                     .relative()
                     // Align the first dot with the leading edge of the settings controls.
-                    .when(inline, |track| track.ml(px(5.0 - track::TRACK_PAD_X)))
+                    // Compact không trừ margin âm để chấm nằm cân đối trong khung cấp sẵn.
+                    .when(inline && !compact, |track| {
+                        track.ml(px(5.0 - track::TRACK_PAD_X))
+                    })
                     .flex_1()
                     .min_w_0()
-                    .h(px(36.0))
+                    .h(px(if compact { 28.0 } else { 36.0 }))
                     .flex()
                     .items_center()
                     .when(!disabled, |d| d.cursor_pointer())
@@ -456,79 +586,80 @@ impl RenderOnce for SteppedSlider {
                         .size_full(),
                     ),
             )
-            .child(if let Some(editor) = &model.read(cx).editor {
-                editor.render(model.clone(), pal)
-            } else {
-                div()
-                    .id("slider-value")
-                    .w(px(56.0))
-                    .h(px(24.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.5))
-                    .bg(if modified {
-                        pal.accent_soft
-                    } else {
-                        pal.surface
-                    })
-                    .border_1()
-                    .border_color(if modified {
-                        pal.accent_border
-                    } else {
-                        pal.border
-                    })
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .font_features(FontFeatures(vec![("tnum".into(), 1)].into()))
-                    .text_color(if modified { pal.accent_fg } else { pal.text2 })
-                    .when_some(percent_input_max.filter(|_| !disabled), |badge, max| {
-                        badge
-                            .cursor_text()
-                            .aria_label(label)
-                            .hover(|s| s.border_color(pal.accent))
-                            .on_click(move |_, window, cx| {
-                                model_edit.update(cx, |m, cx| m.begin_edit(max, window, cx));
-                            })
-                    })
-                    .child(value_text)
-                    .into_any_element()
+            .when(!compact, |row| {
+                row.child(if let Some(editor) = &model.read(cx).editor {
+                    editor.render(model.clone(), pal)
+                } else {
+                    div()
+                        .id("slider-value")
+                        .w(px(56.0))
+                        .h(px(24.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.5))
+                        .bg(if modified {
+                            pal.accent_soft
+                        } else {
+                            pal.surface
+                        })
+                        .border_1()
+                        .border_color(if modified {
+                            pal.accent_border
+                        } else {
+                            pal.border
+                        })
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_features(FontFeatures(vec![("tnum".into(), 1)].into()))
+                        .text_color(if modified { pal.accent_fg } else { pal.text2 })
+                        .when_some(percent_input_max.filter(|_| !disabled), |badge, max| {
+                            badge
+                                .cursor_text()
+                                .aria_label(label)
+                                .hover(|s| s.border_color(pal.accent))
+                                .on_click(move |_, window, cx| {
+                                    model_edit.update(cx, |m, cx| m.begin_edit(max, window, cx));
+                                })
+                        })
+                        .child(value_text)
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .id("reset")
+                        .size(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .opacity(if can_reset { 1.0 } else { 0.26 })
+                        .aria_label(t(lang, "Đặt lại", "Reset"))
+                        .when(can_reset, |d| {
+                            d.cursor_pointer()
+                                .hover(move |h| h.bg(pal.accent_soft).border_color(pal.accent_border))
+                                .on_click(move |_, window, cx| {
+                                    let emit = model_reset.update(cx, |m, _| {
+                                        m.dragging = false;
+                                        m.lock_to(reset_idx, true)
+                                    });
+                                    if let Some((cb, val)) = emit {
+                                        cb(val, cx);
+                                    }
+                                    window.refresh();
+                                })
+                        })
+                        .child(icon(
+                            IconKind::Refresh,
+                            14.0,
+                            if can_reset { pal.accent_fg } else { pal.faint },
+                        )),
+                )
             })
-            .child(
-                div()
-                    .id("reset")
-                    .size(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .opacity(if can_reset { 1.0 } else { 0.26 })
-                    .aria_label(t(lang, "Đặt lại", "Reset"))
-                    .when(can_reset, |d| {
-                        d.cursor_pointer()
-                            .hover(move |h| h.bg(pal.accent_soft).border_color(pal.accent_border))
-                            .on_click(move |_, window, cx| {
-                                let emit = model_reset.update(cx, |m, _| {
-                                    m.dragging = false;
-                                    m.lock_to(reset_idx, true)
-                                });
-                                if let Some((cb, val)) = emit {
-                                    cb(val, cx);
-                                }
-                                window.refresh();
-                            })
-                    })
-                    .child(icon(
-                        IconKind::Refresh,
-                        14.0,
-                        if can_reset { pal.accent_fg } else { pal.faint },
-                    )),
-            )
             .into_any_element()
-    }
 }
 
 #[cfg(test)]

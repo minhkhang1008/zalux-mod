@@ -42,6 +42,8 @@ pub struct ThreadInteractionStat {
 pub(crate) struct ThreadDeleteCutoff {
     row_id: i64,
     preview_ts: i64,
+    preview_mid: String,
+    preview_cid: String,
 }
 
 #[derive(Clone)]
@@ -252,6 +254,24 @@ fn build_fts5_query(query: &str) -> Option<String> {
 }
 
 const MAX_DELETED_TOMBSTONES: usize = 10_000;
+
+// Conversation deletion must match a known message, not a timestamp: two
+// distinct messages can arrive at exactly the same time.
+fn thread_tombstone_keys<'a>(
+    tid: &'a str,
+    mid: Option<&'a str>,
+    cid: Option<&'a str>,
+) -> impl Iterator<Item = String> + 'a {
+    let tid = tid.trim();
+    [
+        ("mid", valid_msg_id(mid)),
+        ("cid", valid_msg_id(cid)),
+    ]
+    .into_iter()
+    .filter_map(move |(kind, id)| {
+        id.map(|id| format!("thread-delete:{}:{tid}:{kind}:{id}", tid.len()))
+    })
+}
 
 fn next_tombstone_clock_us() -> i64 {
     static LAST_US: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -1438,6 +1458,34 @@ fn update_message_reactions_by_ids(
     ok
 }
 
+/// Khớp token `@<token_no_at>` đứng độc lập (không dính chữ/số trước `@` hoặc sau token),
+/// không phân biệt hoa thường — tránh nhận nhầm `"mail@all.com"` là `@all`.
+fn has_standalone_at_token(haystack: &str, token_no_at: &str) -> bool {
+    if token_no_at.is_empty() {
+        return false;
+    }
+    let hay = haystack.to_lowercase();
+    let needle = format!("@{}", token_no_at.to_lowercase());
+    let mut from = 0usize;
+    while let Some(pos) = hay[from..].find(&needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        let before_ok = hay[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let after_ok = hay[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
 fn content_mentions_uid(content: &str, uid: &str) -> bool {
     if content.is_empty() || (!content.contains("uid") && !content.contains("mentions")) {
         return false;
@@ -1456,42 +1504,29 @@ fn content_mentions_uid(content: &str, uid: &str) -> bool {
         }
         false
     };
-    if let Ok(v) = serde_json::from_str::<Value>(content) {
-        if let Some(arr) = v.get("mentions").and_then(Value::as_array) {
-            if check_arr(arr) {
-                return true;
-            }
+    // `mentions` có thể là mảng hoặc chuỗi JSON của mảng.
+    let check_val = |m: &Value| -> bool {
+        match m {
+            Value::Array(arr) => check_arr(arr),
+            Value::String(s) => matches!(serde_json::from_str::<Value>(s), Ok(Value::Array(arr)) if check_arr(&arr)),
+            _ => false,
         }
-        if let Some(pm) = v.pointer("/propertyExt/mentions") {
-            match pm {
-                Value::Array(arr) if check_arr(arr) => return true,
-                Value::String(s) => {
-                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s) {
-                        if check_arr(&arr) {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if content.contains("\"uid\":\"-1\"")
-        || content.contains("\"uid\": \"-1\"")
-        || content.contains("\"uid\":-1")
-        || content.contains("\"uid\": -1")
-        || content.contains("\\\"uid\\\":\\\"-1\\\"")
-    {
+    };
+    // Chỉ so khớp nguyên giá trị uid sau khi parse (không dò chuỗi con: uid 999 không được khớp 9990).
+    let Ok(v) = serde_json::from_str::<Value>(content) else {
+        return false;
+    };
+    if v.get("mentions").is_some_and(check_val) {
         return true;
     }
-    if !target.is_empty() {
-        return content.contains(&format!("\"uid\":\"{target}\""))
-            || content.contains(&format!("\"uid\": \"{target}\""))
-            || content.contains(&format!("\"uid\":{target}"))
-            || content.contains(&format!("\"uid\": {target}"))
-            || content.contains(&format!("\\\"uid\\\":\\\"{target}\\\""));
+    match v.get("propertyExt") {
+        Some(ext @ Value::Object(_)) => ext.get("mentions").is_some_and(check_val),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+            .ok()
+            .and_then(|ext| ext.get("mentions").map(check_val))
+            .unwrap_or(false),
+        _ => false,
     }
-    false
 }
 
 impl Db {
@@ -1736,13 +1771,6 @@ impl Db {
             }
         }
 
-        let deleted_snapshot: std::collections::HashSet<String> = self
-            .deleted_ids
-            .lock()
-            .ok()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
         // Chia nhỏ 500 dòng/transaction để mỗi lần giữ Mutex DB chỉ tốn ~1–3ms,
         // giúp UI đọc hội thoại/tin nhắn mượt mà ngay cả khi sync hàng trăm nghìn tin ở nền.
         const SUB_CHUNK: usize = 500;
@@ -1865,10 +1893,7 @@ impl Db {
                     }
                     let clean_mid = valid_msg_id(r.msg_id.as_deref());
                     let clean_cid = valid_msg_id(r.cli_msg_id.as_deref());
-                    let is_tombstoned = !deleted_snapshot.is_empty()
-                        && (clean_mid.is_some_and(|m| deleted_snapshot.contains(m))
-                            || clean_cid.is_some_and(|c| deleted_snapshot.contains(c))
-                            || (r.ts > 0 && deleted_snapshot.contains(&format!("ts:{tid}:{}", r.ts))));
+                    let is_tombstoned = self.is_message_deleted(tid, clean_mid, clean_cid, r.ts);
                     if clean_mid.is_some_and(|m| batch_delete_ids.contains(m))
                         || clean_cid.is_some_and(|c| batch_delete_ids.contains(c))
                         || is_tombstoned
@@ -2099,7 +2124,14 @@ impl Db {
                             rusqlite::params![tid],
                         );
                     }
-                    if c.last_ts > 0 {
+                    if c.last_ts > 0
+                        && !self.is_message_deleted(
+                            tid,
+                            Some(&c.last_msg_id),
+                            Some(&c.last_cli_msg_id),
+                            c.last_ts,
+                        )
+                    {
                         let _ = tx.execute(
                             "UPDATE conversations SET
                                 last_text = CASE WHEN ?2 >= last_ts AND trim(?3) != '' THEN ?3 ELSE last_text END,
@@ -3097,6 +3129,10 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let Ok(conn) = self.lock() else {
             return false;
         };
+        // A conversation deletion may have committed while waiting for the writer.
+        if self.is_message_deleted(thread_id, clean_mid, clean_cid, ts) {
+            return false;
+        }
 
         let maybe_upgrade_sender =
             |conn: &rusqlite::Connection, row_id: i64, new_sender: &str, new_uid: &str| -> bool {
@@ -3655,7 +3691,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 return true;
             }
         }
-        false
+        thread_tombstone_keys(thread_id, msg_id, cli_msg_id).any(|key| dg.contains(&key))
     }
 
     /// Kiểm tra O(1) trên RAM xem tin có đang bị chuyển vào thùng rác hoặc ẩn cục bộ không
@@ -4680,7 +4716,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
         &self,
         mode: &str,
         own_uid: &str,
-        own_name: &str,
+        _own_name: &str,
         limit: usize,
     ) -> Result<Vec<Value>, String> {
         if limit == 0 {
@@ -4693,7 +4729,6 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let cap = limit.min(120);
         let mut out = Vec::new();
         let uid = own_uid.trim();
-        let uname_low = own_name.trim().to_lowercase();
 
         let sql = match mode {
             "reactions" => {
@@ -4744,9 +4779,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 "mentions" => {
                     let tl = text.to_lowercase();
                     let tf = fold_vi_diacritics(&tl);
-                    let by_text = tl.contains("@all")
-                        || tf.contains("@tat ca")
-                        || (!uname_low.is_empty() && tl.contains(&format!("@{uname_low}")));
+                    // Không so `@<tên mình>`: người khác trùng tên sẽ bị nhận nhầm; nhắc tên thật đi qua `mentions[].uid`.
+                    let by_text = has_standalone_at_token(&tl, "all")
+                        || has_standalone_at_token(&tf, "tat ca");
                     let by_content = content_mentions_uid(&content, uid);
                     by_text || by_content
                 }
@@ -5267,6 +5302,80 @@ fn merge_call_content(old: &str, new: &str) -> String {
         }
     }
 
+    pub fn left_groups(&self) -> std::collections::HashMap<String, i64> {
+        self.setting("left_groups")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Tập nhóm đã rời cần **ẩn** khỏi sidebar (`left_at > 0`).
+    /// Giá trị `0` đánh dấu người dùng rời nhóm nhưng chọn **giữ lại hội thoại để xem lại**.
+    pub fn hidden_left_groups(&self) -> std::collections::HashSet<String> {
+        self.left_groups()
+            .into_iter()
+            .filter_map(|(id, ts)| (ts > 0).then_some(id))
+            .collect()
+    }
+
+    fn save_left_groups(&self, left: &std::collections::HashMap<String, i64>) {
+        if let Ok(s) = serde_json::to_string(left) {
+            self.set_setting("left_groups", &s);
+        }
+    }
+
+    pub fn mark_group_left(&self, id: &str, left_at_ms: i64) {
+        let id = id.trim();
+        if id.is_empty() || id == "0" {
+            return;
+        }
+        let mut left = self.left_groups();
+        left.insert(id.to_string(), left_at_ms.max(1));
+        self.save_left_groups(&left);
+    }
+
+    /// Đánh dấu nhóm đã rời nhưng người dùng chọn giữ lại hội thoại để xem lại tin cũ (`0`).
+    pub fn mark_group_left_keep_visible(&self, id: &str) {
+        let id = id.trim();
+        if id.is_empty() || id == "0" {
+            return;
+        }
+        let mut left = self.left_groups();
+        left.insert(id.to_string(), 0);
+        self.save_left_groups(&left);
+    }
+
+    /// Dùng cho sự kiện WS `leave` (từ thiết bị khác hoặc echo): chỉ ẩn nếu người dùng trên máy
+    /// này không chủ động chọn giữ lại hội thoại (`0`).
+    pub fn mark_group_left_if_not_kept(&self, id: &str, left_at_ms: i64) {
+        let id = id.trim();
+        if id.is_empty() || id == "0" {
+            return;
+        }
+        let mut left = self.left_groups();
+        if left.get(id).copied() == Some(0) {
+            return;
+        }
+        left.insert(id.to_string(), left_at_ms.max(1));
+        self.save_left_groups(&left);
+    }
+
+    pub fn clear_rejoined_groups(
+        &self,
+        joined: &std::collections::HashSet<String>,
+        fetch_started_ms: i64,
+    ) {
+        const SERVER_LAG_MS: i64 = 60_000;
+        let mut left = self.left_groups();
+        let before = left.len();
+        left.retain(|id, left_at| {
+            !joined.contains(id)
+                || (*left_at > 0 && fetch_started_ms.saturating_sub(*left_at) < SERVER_LAG_MS)
+        });
+        if left.len() != before {
+            self.save_left_groups(&left);
+        }
+    }
+
     /// Gộp thêm id nhóm (additive, không mất registry cũ): `getlg/v3` là
     /// phản hồi incremental nên mỗi lượt chỉ trả một phần; id nhóm còn từ
     /// `isGroup` của preload, `conv_type=2` của sync-v2 và msgKey `group/`
@@ -5475,40 +5584,6 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
                     .unwrap_or(trimmed);
                 let _ = stmt.execute(rusqlite::params![trimmed, stripped]);
-            }
-        }
-        let _ = tx.commit();
-    }
-
-    /// Đồng bộ cờ `hidden` trong bảng `conversations` với danh sách hội thoại ẩn chính thức từ server
-    /// (`/api/hiddenconvers/get-all`) để mọi truy vấn cục bộ (kể cả hàng rào bảo mật `@AI`) luôn nhất quán
-    /// với các hội thoại được ẩn trên điện thoại hoặc thiết bị khác.
-    pub fn sync_hidden_flags(&self, hidden_ids: &[String]) {
-        let Ok(mut conn) = self.lock() else { return };
-        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        else {
-            return;
-        };
-        let now = now_seconds();
-        let _ = tx.execute("UPDATE conversations SET hidden = 0 WHERE hidden != 0", []);
-        if let Ok(mut stmt) = tx.prepare_cached(
-            "INSERT INTO conversations (id, hidden, updated_at) VALUES (?1, 1, ?2)
-             ON CONFLICT(id) DO UPDATE SET hidden = 1, updated_at = ?2",
-        ) {
-            for raw in hidden_ids {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed == "0" {
-                    continue;
-                }
-                let stripped = trimmed
-                    .strip_prefix('u')
-                    .or_else(|| trimmed.strip_prefix('g'))
-                    .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-                    .unwrap_or(trimmed);
-                let _ = stmt.execute(rusqlite::params![stripped, now]);
-                if stripped != trimmed {
-                    let _ = stmt.execute(rusqlite::params![trimmed, now]);
-                }
             }
         }
         let _ = tx.commit();
@@ -5746,6 +5821,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
             }
         };
         let Ok(conn) = self.lock() else { return };
+        if self.is_message_deleted(id, Some(msg_id), Some(cli_msg_id), ts) {
+            return;
+        }
         let now = now_seconds();
         let _ = conn.execute(
             "INSERT INTO conversations (id, conv_type, last_text, last_msg_type, last_ts, last_msg_id, last_cli_msg_id, updated_at)
@@ -6103,12 +6181,16 @@ fn merge_call_content(old: &str, new: &str) -> String {
         self.with_read(|conn| {
             conn.query_row(
                 "SELECT COALESCE((SELECT MAX(id) FROM messages), 0),
-                        COALESCE((SELECT last_ts FROM conversations WHERE id = ?1), 0)",
+                        COALESCE((SELECT last_ts FROM conversations WHERE id = ?1), 0),
+                        COALESCE((SELECT last_msg_id FROM conversations WHERE id = ?1), ''),
+                        COALESCE((SELECT last_cli_msg_id FROM conversations WHERE id = ?1), '')",
                 [tid],
                 |r| {
                     Ok(ThreadDeleteCutoff {
                         row_id: r.get(0)?,
                         preview_ts: r.get(1)?,
+                        preview_mid: r.get(2)?,
+                        preview_cid: r.get(3)?,
                     })
                 },
             )
@@ -6130,6 +6212,55 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
+        // Retain exact IDs for recent deleted messages and for the old preview, even
+        // when the preview has no corresponding history row. Share the existing
+        // bounded, per-account tombstone store.
+        let mut keys = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT msg_id, cli_msg_id FROM (
+                         SELECT id, msg_id, cli_msg_id FROM messages
+                         WHERE thread_id = ?1 AND id <= ?2
+                           AND (COALESCE(msg_id, '') NOT IN ('', '0') OR
+                                COALESCE(cli_msg_id, '') NOT IN ('', '0'))
+                         ORDER BY id DESC LIMIT ?3
+                     ) ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![tid, cutoff.row_id, (MAX_DELETED_TOMBSTONES / 2) as i64],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (mid, cid) = row.map_err(|e| e.to_string())?;
+                keys.extend(thread_tombstone_keys(tid, mid.as_deref(), cid.as_deref()));
+            }
+        }
+        keys.extend(thread_tombstone_keys(
+            tid,
+            Some(&cutoff.preview_mid),
+            Some(&cutoff.preview_cid),
+        ));
+        if !keys.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO deleted_tombstones (tomb_key, deleted_at) VALUES (?1, ?2)
+                 ON CONFLICT(tomb_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+            ).map_err(|e| e.to_string())?;
+            for key in &keys {
+                stmt.execute(rusqlite::params![key, next_tombstone_clock_us()])
+                    .map_err(|e| e.to_string())?;
+            }
+            tx.execute(
+                "DELETE FROM deleted_tombstones WHERE tomb_key IN (
+                     SELECT tomb_key FROM deleted_tombstones ORDER BY deleted_at DESC
+                     LIMIT -1 OFFSET ?1
+                 )",
+                [MAX_DELETED_TOMBSTONES as i64],
+            ).map_err(|e| e.to_string())?;
+        }
         tx.execute(
             "DELETE FROM messages WHERE thread_id = ?1 AND id <= ?2",
             rusqlite::params![tid, cutoff.row_id],
@@ -6141,7 +6272,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
             rusqlite::params![tid, cutoff.preview_ts],
         )
         .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())?;
+        if !keys.is_empty() {
+            if let Ok(mut deleted) = self.deleted_ids.lock() {
+                *deleted = load_deleted_ids_from_conn(&conn);
+            }
+        }
+        Ok(())
     }
 
     /// Cờ trạng thái hội thoại (ẩn/tắt thông báo/ghim/số chưa đọc). `None`
@@ -6268,6 +6405,104 @@ fn merge_call_content(old: &str, new: &str) -> String {
             .collect()
     }
 
+    /// Chuẩn hoá hash PIN MD5 cấp tài khoản từ server (`hiddenconvers/get-all`):
+    /// trim + lowercase, chỉ nhận đúng 32 ký tự hex (bỏ qua rỗng / `"0"` / sai dạng).
+    fn normalize_server_pin_md5(pin: Option<&str>) -> Option<String> {
+        let lowered = pin?.trim().to_ascii_lowercase();
+        if lowered.len() == 32 && lowered.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(lowered)
+        } else {
+            None
+        }
+    }
+
+    /// Đồng bộ cờ `hidden` trong DB với danh sách chính thức từ server
+    /// (`/api/hiddenconvers/get-all`), trong 1 transaction duy nhất:
+    /// - Bước A (#191): gỡ `hidden=1` cũ của mọi hội thoại đã được bỏ ẩn trên
+    ///   thiết bị khác, đặt `hidden=1` cho danh sách server, và xoá sạch PIN
+    ///   cục bộ của các hội thoại không còn ẩn.
+    /// - Bước B (#190): lưu hash PIN MD5 cấp tài khoản từ server vào
+    ///   `settings["server_hidden_pin_md5"]` và gán (`pin_salt=''`,
+    ///   `pin_hash=<md5>`) cho hội thoại ẩn chưa có PIN cục bộ; khi PIN server
+    ///   thay đổi thì gán lại cho toàn bộ hội thoại ẩn. Nhờ
+    ///   `vault::verify_pin_hash("", md5, pin)` nên lần nhập đúng PIN đầu tiên
+    ///   sẽ tự nâng cấp dòng đó lên Argon2id.
+    pub fn sync_hidden_flags(&self, hidden_ids: &[String], server_pin_md5: Option<&str>) {
+        let mut clean_ids: Vec<String> = Vec::with_capacity(hidden_ids.len());
+        let mut seen = std::collections::HashSet::new();
+        for raw in hidden_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                continue;
+            }
+            let stripped = trimmed
+                .strip_prefix('u')
+                .or_else(|| trimmed.strip_prefix('g'))
+                .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(trimmed);
+            if !stripped.is_empty() && stripped != "0" && seen.insert(stripped.to_string()) {
+                clean_ids.push(stripped.to_string());
+            }
+            // Giữ cả ID gốc để các truy vấn @AI loại trừ cả hai dạng ID.
+            if stripped != "0" && trimmed != stripped && seen.insert(trimmed.to_string()) {
+                clean_ids.push(trimmed.to_string());
+            }
+        }
+        let Ok(mut conn) = self.lock() else { return };
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        let prev_server_pin: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'server_hidden_pin_md5'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let next_server_pin = Self::normalize_server_pin_md5(server_pin_md5);
+        // Bước A: server là chân lý cho cờ hidden.
+        let _ = tx.execute("UPDATE conversations SET hidden = 0 WHERE hidden != 0", []);
+        if !clean_ids.is_empty() {
+            let now = now_seconds();
+            if let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT INTO conversations (id, hidden, updated_at) VALUES (?1, 1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET hidden = 1, updated_at = excluded.updated_at",
+            ) {
+                for id in &clean_ids {
+                    let _ = stmt.execute(rusqlite::params![id, now]);
+                }
+            }
+        }
+        let _ = tx.execute(
+            "UPDATE conversations SET pin_salt = '', pin_hash = ''
+             WHERE hidden = 0 AND (COALESCE(pin_hash, '') != '' OR COALESCE(pin_salt, '') != '')",
+            [],
+        );
+        // Bước B: PIN server cấp tài khoản cho các hội thoại đang ẩn.
+        if let Some(ref new_md5) = next_server_pin {
+            let _ = tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('server_hidden_pin_md5', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![new_md5],
+            );
+            let pin_changed = prev_server_pin.as_deref() != Some(new_md5.as_str());
+            if pin_changed {
+                let _ = tx.execute(
+                    "UPDATE conversations SET pin_salt = '', pin_hash = ?1 WHERE hidden = 1",
+                    rusqlite::params![new_md5],
+                );
+            } else {
+                let _ = tx.execute(
+                    "UPDATE conversations SET pin_salt = '', pin_hash = ?1
+                     WHERE hidden = 1 AND COALESCE(pin_hash, '') = ''",
+                    rusqlite::params![new_md5],
+                );
+            }
+        }
+        let _ = tx.commit();
+    }
+
     /// Tên hiển thị đã lưu trong `conversations.name` cho `thread_id`,
     /// bỏ qua chuỗi rỗng hoặc ID thô (uid số thuần / globalId 32 ký tự).
     pub fn conversation_name(&self, thread_id: &str) -> Option<String> {
@@ -6349,7 +6584,17 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             }) {
                 Ok((salt, hash)) => {
-                    if !salt.trim().is_empty() && !hash.trim().is_empty() {
+                    let salt_trimmed = salt.trim();
+                    let hash_trimmed = hash.trim();
+                    // [CRIT-05] fail-closed: cần hash không rỗng; salt rỗng chỉ
+                    // hợp lệ khi hash là MD5 32-hex cấp tài khoản từ server
+                    // (`sync_hidden_flags` Bước B, `pin_salt=''` + `pin_hash=<md5>`)
+                    // để `vault::verify_pin_hash("", md5, pin)` xác thực được.
+                    let has_salted_hash = !salt_trimmed.is_empty() && !hash_trimmed.is_empty();
+                    let has_server_md5 = salt_trimmed.is_empty()
+                        && hash_trimmed.len() == 32
+                        && hash_trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+                    if has_salted_hash || has_server_md5 {
                         Ok(Some((salt, hash)))
                     } else {
                         Ok(None)
@@ -8010,13 +8255,71 @@ fn merge_call_content(old: &str, new: &str) -> String {
         Ok(())
     }
 
+    /// Of `threads` (`thread_id`, unread count, server read-marker ts, `last_ts` at capture), returns
+    /// those with an unread incoming message (after `max(last_seen_ts, read marker)`, up to `last_ts`)
+    /// whose `mentions[].uid` is `own_uid` or `"-1"` (@All), to restore mention badges after restart.
+    /// Without any read marker only the latest `unread` messages are scanned, so mentions already
+    /// read on another device stay cleared.
+    pub fn threads_with_unread_mention(
+        &self,
+        threads: &[(String, i64, i64, i64)],
+        own_uid: &str,
+    ) -> Vec<String> {
+        // Chặn trên số tin quét mỗi nhóm để không quét hàng chục nghìn tin trên nhóm đông.
+        const MAX_MENTION_SCAN: i64 = 500;
+        self.with_bg_read(|conn| {
+            // Window over the same rows the unread count covers; visibility only gates matching.
+            let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT COALESCE(w.content, '') FROM (
+                    SELECT m.content, m.trashed, m.hidden FROM messages m
+                    WHERE m.thread_id = ?1
+                      AND m.ts > ?2
+                      AND m.ts <= ?4
+                      AND COALESCE(m.direction, '') NOT IN ('me', 'out', 'self')
+                      AND COALESCE(m.msg_type, '') NOT IN ('chat.delete', 'chat.undo')
+                    ORDER BY m.ts DESC LIMIT ?3
+                 ) w
+                 WHERE COALESCE(w.trashed, 0) = 0 AND COALESCE(w.hidden, 0) = 0",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(mut seen_stmt) =
+                conn.prepare_cached("SELECT COALESCE(last_seen_ts, 0) FROM conversations WHERE id = ?1")
+            else {
+                return Vec::new();
+            };
+            threads
+                .iter()
+                .filter(|(tid, unread, read_ts, upto_ts)| {
+                    if *unread <= 0 {
+                        return false;
+                    }
+                    let seen: i64 = seen_stmt.query_row([tid], |r| r.get(0)).unwrap_or(0);
+                    let since = seen.max(*read_ts);
+                    let limit = if since > 0 {
+                        MAX_MENTION_SCAN
+                    } else {
+                        (*unread).min(MAX_MENTION_SCAN)
+                    };
+                    // Cap at the ts captured with `unread` so later arrivals cannot shift the window.
+                    let upto = if *upto_ts > 0 { *upto_ts } else { i64::MAX };
+                    stmt.query_map(rusqlite::params![tid, since, limit, upto], |r| r.get::<_, String>(0))
+                        .map(|rows| rows.flatten().any(|c| content_mentions_uid(&c, own_uid)))
+                        .unwrap_or(false)
+                })
+                .map(|(tid, ..)| tid.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// Tổng hợp các sự kiện thực tế từ lịch sử tin nhắn cục bộ để nạp vào màn Thông báo:
     /// - Nhắc hẹn (`chat.ecard` reminder / `create_reminder` / `local_todos`)
     /// - Cuộc gọi nhỡ & cuộc gọi gần đây (`chat.recommended` `recommened.calltime`)
     /// - Bình chọn nhóm (`group.poll`)
     /// - Kết bạn mới (`templateId=16321` / `new_friend`)
     /// - Tin nhắc tên (`@All` hoặc `@<my_name>`)
-    pub fn recent_activity_events(&self, my_name: &str, limit: usize) -> Vec<Value> {
+    pub fn recent_activity_events(&self, _my_name: &str, limit: usize) -> Vec<Value> {
         let mut out: Vec<Value> = Vec::new();
         let mut seen = std::collections::HashSet::<String>::new();
         let owner_uid_opt = self.current_owner_uid();
@@ -8087,8 +8390,6 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     .and_then(|mut st| st.query_row([], |r| r.get::<_, String>(0)))
                     .unwrap_or_default()
             });
-            let me_low = my_name.trim().to_lowercase();
-            let me_folded = fold_vi_diacritics(&me_low);
             if let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT m.thread_id, COALESCE(m.msg_id, ''), COALESCE(m.cli_msg_id, ''),
                         COALESCE(m.sender, ''), COALESCE(m.text, ''), m.ts, m.direction,
@@ -8122,12 +8423,10 @@ fn merge_call_content(old: &str, new: &str) -> String {
                         }
                         let low = text.to_lowercase();
                         let folded = fold_vi_diacritics(&low);
-                        let mentioned = low.contains("@all")
-                            || folded.contains("@tat ca")
-                            || content_mentions_uid(&content, &my_uid)
-                            || (!me_low.is_empty()
-                                && (low.contains(&format!("@{me_low}"))
-                                    || folded.contains(&format!("@{me_folded}"))));
+                        // Chỉ theo uid (không so tên): người khác trùng tên không được tính là nhắc mình.
+                        let mentioned = has_standalone_at_token(&low, "all")
+                            || has_standalone_at_token(&folded, "tat ca")
+                            || content_mentions_uid(&content, &my_uid);
                         if mentioned {
                             let key = format!("mention:{tid}:{ts}");
                             if !seen.insert(key.clone()) {
@@ -10378,6 +10677,33 @@ mod tests {
     }
 
     #[test]
+    fn left_groups_survive_stale_lists_and_clear_on_rejoin() {
+        let dir = TempDir::new("leftgroups");
+        let db = Db::open(&dir.0).expect("open db");
+        db.mark_group_left("111", 1_000_000);
+        db.mark_group_left("222", 1_000_000);
+        let joined: std::collections::HashSet<String> = ["111".to_string()].into();
+
+        db.clear_rejoined_groups(&joined, 999_000);
+        db.clear_rejoined_groups(&joined, 1_005_000);
+        assert_eq!(db.left_groups().len(), 2);
+
+        db.clear_rejoined_groups(&joined, 1_060_000);
+        let left = db.left_groups();
+        assert!(!left.contains_key("111"));
+        assert!(left.contains_key("222"));
+
+        // Rời nhóm nhưng chọn giữ lại hội thoại để xem lại: không bị ẩn bởi echo WS `leave`.
+        db.mark_group_left_keep_visible("333");
+        assert!(!db.hidden_left_groups().contains("333"));
+        db.mark_group_left_if_not_kept("333", 1_100_000);
+        assert!(!db.hidden_left_groups().contains("333"));
+        // Xoá hội thoại về sau sẽ ẩn hẳn nhóm.
+        db.mark_group_left("333", 1_120_000);
+        assert!(db.hidden_left_groups().contains("333"));
+    }
+
+    #[test]
     fn merge_group_ids_adds_without_losing_old_registry() {
         let dir = TempDir::new("mergegroupids");
         let db = Db::open(&dir.0).expect("open db");
@@ -10483,6 +10809,7 @@ mod tests {
             .delete_thread_local("oa1", cutoff, db.current_db_gen())
             .unwrap_err();
         assert!(err.contains("cannot remove preview"));
+        assert!(!db.is_message_deleted("oa1", Some("100"), None, 1000));
         assert_eq!(db.history("oa1", None, None, 10).unwrap().len(), 1);
         assert_eq!(db.conversations()[0].last_msg_id, "100");
     }
@@ -11049,16 +11376,183 @@ mod tests {
     }
 
     #[test]
+    fn threads_with_unread_mention_uses_uid_within_unread_window() {
+        let dir = TempDir::new("unread-mention-restore");
+        let db = Db::open(&dir.0).expect("open db");
+        let tag_me = r#"{"mentions":[{"uid":"999","pos":0,"len":5}]}"#;
+        let tag_other = r#"{"mentions":[{"uid":"888","pos":0,"len":5}]}"#;
+        let tag_all = r#"{"mentions":[{"uid":"-1","pos":0,"len":4}]}"#;
+        // g_me: tag mình rồi 1 tin thường -> unread=2 thấy tag, unread=1 thì tag đã đọc.
+        db.cache_message("g_me", "peer", "An", "@Tuấn ơi", 1000, Some("a1"), None, "webchat", tag_me);
+        db.cache_message("g_me", "peer", "An", "tin thường", 2000, Some("a2"), None, "webchat", "");
+        // g_other: tag người khác trùng tên.
+        db.cache_message("g_other", "peer", "Bình", "@Tuấn ơi", 1000, Some("b1"), None, "webchat", tag_other);
+        // g_all: @All.
+        db.cache_message("g_all", "peer", "Chi", "@All họp", 1000, Some("c1"), None, "webchat", tag_all);
+        // g_mine: tin của chính mình có mentions uid mình -> không tính.
+        db.cache_message("g_mine", "me", "", "@Tuấn", 1000, Some("d1"), None, "webchat", tag_me);
+
+        let qb = |items: &[(&str, i64, i64, i64)]| {
+            let v: Vec<(String, i64, i64, i64)> =
+                items.iter().map(|(t, n, r, u)| (t.to_string(), *n, *r, *u)).collect();
+            let mut hits = db.threads_with_unread_mention(&v, "999");
+            hits.sort();
+            hits
+        };
+        let q = |items: &[(&str, i64)]| {
+            let v: Vec<(&str, i64, i64, i64)> = items.iter().map(|(t, n)| (*t, *n, 0, 0)).collect();
+            qb(&v)
+        };
+        let set_hidden = |mid: &str| {
+            db.lock()
+                .unwrap()
+                .execute("UPDATE messages SET hidden = 1 WHERE msg_id = ?1", [mid])
+                .unwrap();
+        };
+        assert_eq!(
+            q(&[("g_me", 2), ("g_other", 1), ("g_all", 1), ("g_mine", 1)]),
+            vec!["g_all".to_string(), "g_me".to_string()]
+        );
+        assert!(q(&[("g_me", 1)]).is_empty(), "tag nằm ngoài cửa sổ chưa đọc");
+        assert!(q(&[("g_me", 0)]).is_empty());
+        // A message newer than the captured last_ts must not push the mention out of the window.
+        assert_eq!(qb(&[("g_me", 1, 0, 1000)]), vec!["g_me".to_string()]);
+        // Server read marker after the mention -> already read.
+        assert!(qb(&[("g_me", 2, 1500, 0)]).is_empty(), "mention before server read marker");
+
+        // Hidden messages still occupy unread window slots; a hidden mention yields no badge.
+        db.cache_message("g_hid", "peer", "An", "@Tuấn ơi", 1000, Some("h1"), None, "webchat", tag_me);
+        db.cache_message("g_hid", "peer", "An", "tin ẩn", 2000, Some("h2"), None, "webchat", "");
+        set_hidden("h2");
+        assert!(q(&[("g_hid", 1)]).is_empty(), "hidden message counts toward the unread window");
+        assert_eq!(q(&[("g_hid", 2)]), vec!["g_hid".to_string()]);
+        set_hidden("h1");
+        assert!(q(&[("g_hid", 2)]).is_empty(), "hidden mention yields no badge");
+
+        // Có mốc đọc: xét mọi tin sau `last_seen_ts`, không giới hạn theo số unread.
+        db.cache_message("g_seen", "peer", "An", "@Tuấn ơi", 1000, Some("e1"), None, "webchat", tag_me);
+        db.cache_message("g_seen", "peer", "An", "tin 2", 2000, Some("e2"), None, "webchat", "");
+        db.cache_message("g_seen", "peer", "An", "tin 3", 3000, Some("e3"), None, "webchat", "");
+        let set_seen = |ts: i64| {
+            db.lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO conversations (id, updated_at, last_seen_ts) VALUES ('g_seen', 0, ?1)
+                     ON CONFLICT(id) DO UPDATE SET last_seen_ts = ?1",
+                    [ts],
+                )
+                .unwrap();
+        };
+        set_seen(500);
+        assert_eq!(q(&[("g_seen", 1)]), vec!["g_seen".to_string()]);
+        set_seen(1500);
+        assert!(q(&[("g_seen", 5)]).is_empty(), "nhắc tên trước mốc đọc đã được đọc");
+    }
+
+    #[test]
+    fn has_standalone_at_token_rejects_email_and_matches_words() {
+        assert!(!has_standalone_at_token("mail@all.com", "all"));
+        assert!(has_standalone_at_token("@All họp", "all"));
+        assert!(has_standalone_at_token("chào @tat ca!", "tat ca"));
+        assert!(!has_standalone_at_token("x@all", "all"));
+        assert!(!has_standalone_at_token("@all1", "all"));
+        assert!(!has_standalone_at_token("@all_", "all"));
+        assert!(has_standalone_at_token("@all, nhé", "all"));
+    }
+
+    #[test]
+    fn threads_with_unread_mention_caps_scan_at_500_even_with_since() {
+        let dir = TempDir::new("unread-mention-cap");
+        let db = Db::open(&dir.0).expect("open db");
+        let tag_me = r#"{"mentions":[{"uid":"999","pos":0,"len":5}]}"#;
+        // g_old: mention ts=10 + 500 tin thường ts=11..=510 -> nằm ngoài cửa sổ 500 mới nhất.
+        db.cache_message("g_old", "peer", "An", "@Tuấn cũ", 10, Some("old0"), None, "webchat", tag_me);
+        for i in 1..=500i64 {
+            db.cache_message(
+                "g_old",
+                "peer",
+                "An",
+                "tin thường",
+                10 + i,
+                Some(&format!("old{i}")),
+                None,
+                "webchat",
+                "",
+            );
+        }
+        // g_new: mention ts=100 + 50 tin thường ts=101..=150 -> vẫn trong cửa sổ 500.
+        db.cache_message("g_new", "peer", "Bình", "@Tuấn mới", 100, Some("new0"), None, "webchat", tag_me);
+        for i in 1..=50i64 {
+            db.cache_message(
+                "g_new",
+                "peer",
+                "Bình",
+                "tin thường",
+                100 + i,
+                Some(&format!("new{i}")),
+                None,
+                "webchat",
+                "",
+            );
+        }
+        for tid in ["g_old", "g_new"] {
+            db.lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO conversations (id, updated_at, last_seen_ts) VALUES (?1, 0, 1)
+                     ON CONFLICT(id) DO UPDATE SET last_seen_ts = 1",
+                    [tid],
+                )
+                .unwrap();
+        }
+        let v = vec![
+            ("g_old".to_string(), 501i64, 0i64, 0i64),
+            ("g_new".to_string(), 51i64, 0i64, 0i64),
+        ];
+        let mut hits = db.threads_with_unread_mention(&v, "999");
+        hits.sort();
+        assert_eq!(hits, vec!["g_new".to_string()]);
+    }
+
+    #[test]
+    fn content_mentions_uid_matches_whole_uid_only() {
+        assert!(content_mentions_uid(r#"{"mentions":[{"uid":999,"pos":0,"len":3}]}"#, "999"));
+        assert!(!content_mentions_uid(r#"{"mentions":[{"uid":9990,"pos":0,"len":3}]}"#, "999"));
+        assert!(!content_mentions_uid(r#"{"mentions":[{"uid":"9990","pos":0,"len":3}]}"#, "999"));
+        assert!(!content_mentions_uid(r#"{"mentions":[{"uid":-10,"pos":0,"len":3}]}"#, "999"));
+        assert!(content_mentions_uid(r#"{"mentions":[{"uid":-1,"pos":0,"len":4}]}"#, ""));
+        // `propertyExt` dạng object với `mentions` là chuỗi JSON, và `propertyExt` là chuỗi JSON.
+        assert!(content_mentions_uid(
+            r#"{"propertyExt":{"mentions":"[{\"uid\":\"999\",\"pos\":0,\"len\":3}]"}}"#,
+            "999"
+        ));
+        assert!(!content_mentions_uid(
+            r#"{"propertyExt":{"mentions":"[{\"uid\":\"9990\",\"pos\":0,\"len\":3}]"}}"#,
+            "999"
+        ));
+        assert!(content_mentions_uid(
+            r#"{"propertyExt":"{\"mentions\":[{\"uid\":\"999\",\"pos\":0,\"len\":3}]}"}"#,
+            "999"
+        ));
+        // `uid` ở chỗ khác (không phải mảng mentions) không được tính.
+        assert!(!content_mentions_uid(r#"{"quote":{"uid":"999"}}"#, "999"));
+    }
+
+    #[test]
     fn filter_messages_global_finds_mentions_and_reactions() {
         let dir = TempDir::new("filter-global");
         let db = Db::open(&dir.0).expect("open db");
-        db.cache_message("g1", "peer", "An", "Chào @Tuấn vào họp nhé", 1000, Some("m1"), None, "webchat", "");
+        let tag_me = r#"{"mentions":[{"uid":"999","pos":5,"len":5}]}"#;
+        let tag_other = r#"{"mentions":[{"uid":"888","pos":0,"len":5}]}"#;
+        db.cache_message("g1", "peer", "An", "Chào @Tuấn vào họp nhé", 1000, Some("m1"), None, "webchat", tag_me);
         db.cache_message("g2", "peer", "Bình", "Thông báo @All gấp", 2000, Some("m2"), None, "webchat", "");
         db.cache_message("t1", "peer", "Chi", "Tin thường có tim", 3000, Some("m3"), None, "webchat", "");
+        // Tag một "Tuấn" khác (uid 888) trùng tên mình -> không được tính là nhắc mình.
+        db.cache_message("g1", "peer", "Dũng", "@Tuấn khác trùng tên", 4000, Some("m4"), None, "webchat", tag_other);
         assert!(db.apply_reaction("m3", "❤️", "u1", false));
 
         let mentions = db.filter_messages_global("mentions", "999", "Tuấn", 20).expect("mentions");
-        assert_eq!(mentions.len(), 2);
+        assert_eq!(mentions.len(), 2, "{mentions:?}");
         assert_eq!(mentions[0]["msgId"], "m2");
         assert_eq!(mentions[1]["msgId"], "m1");
 
@@ -11087,7 +11581,7 @@ mod tests {
             "g1",
             "them",
             "Bình",
-            "Chào @Dô La nhé",
+            "Chào @All nhé",
             1_765_000_002_000,
             Some("m2"),
             None,
@@ -11680,6 +12174,66 @@ mod tests {
     }
 
     #[test]
+    fn sync_hidden_flags_unhides_on_server_and_clears_local_pin() {
+        let dir = TempDir::new("hidden-unhide");
+        let db = Db::open(&dir.0).expect("open db");
+        db.remember_conversation("1002001", "An", "", "user");
+        db.set_conversation_flags("1002001", Some(true), None, None, None);
+        db.set_conversation_pin("1002001", Some("2580"));
+        assert!(db.is_conversation_hidden("1002001").unwrap_or(false));
+        assert!(db.conversation_pin_ids().iter().any(|id| id == "1002001"));
+
+        // Bỏ ẩn trên điện thoại: server không còn trả thread này nữa.
+        db.sync_hidden_flags(&[], None);
+
+        assert!(!db.is_conversation_hidden("1002001").unwrap_or(true));
+        let row = db
+            .conversations()
+            .into_iter()
+            .find(|c| c.id == "1002001")
+            .expect("row 1002001");
+        assert!(!row.hidden);
+        assert_eq!(db.verify_conversation_pin_status("1002001").unwrap(), None);
+        assert!(!db.conversation_pin_ids().iter().any(|id| id == "1002001"));
+    }
+
+    #[test]
+    fn sync_hidden_flags_assigns_server_md5_pin_and_tracks_pin_change() {
+        let dir = TempDir::new("hidden-server-pin");
+        let db = Db::open(&dir.0).expect("open db");
+        db.remember_conversation("1002002", "Bình", "", "user");
+        let md5_2580 = format!("{:x}", md5::compute(b"2580"));
+        let md5_9999 = format!("{:x}", md5::compute(b"9999"));
+
+        db.sync_hidden_flags(&["u1002002".to_string()], Some(&md5_2580));
+
+        assert!(db.is_conversation_hidden("1002002").unwrap_or(false));
+        assert!(db.is_conversation_hidden("u1002002").unwrap_or(false));
+        assert!(db.conversation_pin_ids().iter().any(|id| id == "1002002"));
+        assert_eq!(
+            db.setting("server_hidden_pin_md5").as_deref(),
+            Some(md5_2580.as_str())
+        );
+        let (salt, hash) = db
+            .verify_conversation_pin_status("1002002")
+            .unwrap()
+            .expect("server MD5 pin");
+        assert_eq!(salt, "");
+        assert_eq!(hash, md5_2580);
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "2580"), (true, true));
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "0000"), (false, false));
+
+        // Đổi PIN trên điện thoại: PIN mới có hiệu lực, PIN cũ bị từ chối.
+        db.sync_hidden_flags(&["1002002".to_string()], Some(&md5_9999));
+        let (salt, hash) = db
+            .verify_conversation_pin_status("1002002")
+            .unwrap()
+            .expect("server MD5 pin mới");
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "9999"), (true, true));
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "2580"), (false, false));
+    }
+
+    #[test]
     fn upgrade_oa_conversations_from_messages_separates_oa_from_friends() {
         let dir = TempDir::new("upgrade-oa");
         let db = Db::open(&dir.0).expect("open db");
@@ -12092,7 +12646,7 @@ mod tests {
             Some("m_other"),
             Some("c_other"),
             "webchat",
-            ""
+            r#"{"mentions":[{"uid":"u1","pos":25,"len":3}]}"#
         ));
 
         // FTS5 tìm khớp cả không dấu lẫn có dấu.

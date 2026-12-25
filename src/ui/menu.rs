@@ -19,7 +19,7 @@ use gpui::{
 
 use crate::api;
 use crate::app::{
-    AppStore, MsgPreviewModalState, ReminderDetailState, SideCtxTarget, SideMediaKind,
+    AppEvent, AppStore, MsgPreviewModalState, ReminderDetailState, SideCtxTarget, SideMediaKind,
     chat_actions, social_actions, spawn_bg,
 };
 use crate::i18n::t;
@@ -335,6 +335,9 @@ fn pick_media_url(a: &api::Attachment) -> String {
 }
 
 fn media_file_name(a: &api::Attachment, label: &str, url: &str) -> String {
+    if a.kind == "file" {
+        return m::file_name_hint("file", &a.title, url);
+    }
     let t = a.title.trim();
     if !t.is_empty()
         && !t.starts_with('[')
@@ -1758,7 +1761,10 @@ pub fn render_side_context_menu(
                     cnt += 1;
                 }
                 if *kind == SideMediaKind::Photo {
-                    cnt += 1;
+                    cnt += 1; // Xoay 90°
+                    if store.read(cx).shell_settings.ocr_enabled {
+                        cnt += 1; // Quét chữ từ ảnh (OCR)
+                    }
                 }
             }
             if !url.is_empty() {
@@ -2105,6 +2111,28 @@ pub fn render_side_context_menu(
                             close_side_menu(&st_rot, cx);
                             st_rot.update(cx, |s, cx| {
                                 s.lightbox_rotate_request = true;
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+
+                // 1d. Quét chữ từ ảnh (OCR) — chỉ ảnh trong Lightbox khi OCR đang bật.
+                if kind == SideMediaKind::Photo && store.read(cx).shell_settings.ocr_enabled {
+                    let st_ocr = store.clone();
+                    panel = panel.child(ctx_row(
+                        "sctx-media-ocr",
+                        IconKind::ScanText,
+                        t(lang, "Quét chữ từ ảnh (OCR)", "Extract text (OCR)"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| {
+                            close_side_menu(&st_ocr, cx);
+                            st_ocr.update(cx, |_, cx| {
+                                cx.emit(AppEvent::LightboxRunOcr);
                                 cx.notify();
                             });
                         },
@@ -3565,6 +3593,20 @@ pub fn render_message_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_menu_keeps_bracketed_file_name() {
+        let msg = api::Message {
+            attachment: Some(api::Attachment {
+                kind: "file".into(),
+                url: "https://file-stal-21.dlfl.vn/gr/abc/def".into(),
+                title: "[IAPUCH] a.v1.pdf".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(media_menu_of(&msg).unwrap().name, "[IAPUCH] a.v1.pdf");
+    }
 
     #[test]
     fn album_menu_keeps_save_all_and_offers_the_selected_original_photo() {

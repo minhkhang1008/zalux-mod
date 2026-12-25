@@ -1,1553 +1,1777 @@
-//! Facade OCR ảnh và trích xuất văn bản PDF cục bộ đa nền tảng với mức chiếm dụng RAM gần bằng 0 khi nghỉ:
-//! - **macOS:** Liên kết trực tiếp `Vision.framework` (`VNRecognizeTextRequest` mức `Accurate`, hỗ trợ
-//!   `vi-VN` + `en-US`) và `PDFKit.framework` (`PDFDocument` / `PDFPage`), bọc toàn bộ trong
-//!   `objc2::rc::autoreleasepool` (kèm pool con theo từng trang PDF) để giải phóng 100% bộ nhớ Objective-C
-//!   ngay khi hàm trả về.
-//! - **Linux / Windows:** `recognize_image_text` trả thông báo hướng dẫn dùng model hỗ trợ Vision;
-//!   `extract_pdf_pages` dùng bộ phân tích PDF thuần Rust (`std`, có giải nén `FlateDecode` RFC 1951 an toàn,
-//!   giới hạn bộ đệm nghiêm ngặt, hỗ trợ chuỗi PDF literal/hex và UTF-16BE tiếng Việt) mà không cần thêm crate ngoài.
+//! Façade OCR cục bộ 100% offline (Slice S8, Trụ cột C1, issue #17).
+//!
+//! - macOS: Apple Vision native (`VNRecognizeTextRequest`, `vi-VN`/`en-US`,
+//!   sửa lỗi ngôn ngữ bật) — sẵn sàng ngay, 0 MB tải thêm.
+//! - Linux/Windows: 100% Pure Rust ONNX inference bằng `tract-onnx` chạy bộ
+//!   mô hình PP-OCRv5 Mobile tiếng Việt, tải theo yêu cầu qua HTTPS với
+//!   xác thực SHA-256 bắt buộc trước khi atomic rename vào
+//!   `<shell_data_dir>/models/ocr/ppocrv5/`.
+//!
+//! Mọi hàm nặng (Vision/ONNX) đều chạy trên `tokio::task::spawn_blocking`
+//! để không bao giờ chặn luồng UI GPUI.
 
-use std::fs;
-use std::path::Path;
+#[cfg(not(target_os = "macos"))]
+use std::io::Write as _;
+use std::time::Instant;
 
-/// Giới hạn kích thước tệp ảnh đầu vào cho OCR cục bộ (20 MB) để ngăn cấp phát bitmap khổng lồ.
-pub const MAX_OCR_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
-/// Giới hạn số ký tự tối đa trả về từ OCR một ảnh.
-pub const MAX_OCR_TEXT_CHARS: usize = 32_000;
-/// Giới hạn kích thước tệp PDF đầu vào (32 MB).
-pub const MAX_PDF_FILE_BYTES: u64 = 32 * 1024 * 1024;
-/// Giới hạn số ký tự tối đa trả về cho mỗi lần trích xuất trang PDF.
-pub const MAX_PDF_TEXT_CHARS: usize = 24_000;
-/// Giới hạn số trang PDF đọc tối đa trong một lần gọi.
-pub const MAX_PDF_PAGES_PER_CALL: usize = 15;
+use sha2::{Digest, Sha256};
 
-const PDF_TRUNCATION_NOTICE: &str =
-    "\n...[Đã cắt bớt, gọi tiếp start_page tiếp theo để đọc thêm]";
-
-/// Kết quả trích xuất văn bản phân trang từ tệp PDF.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PdfExtractResult {
-    pub total_pages: usize,
-    pub start_page: usize, // 1-based
-    pub end_page: usize,   // 1-based inclusive (0 nếu PDF không có trang nào)
+/// Một dòng chữ OCR: toạ độ chuẩn hoá `[0.0..=1.0]` gốc TRÊN-TRÁI `(x, y, w, h)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcrLine {
     pub text: String,
+    pub bbox_norm: (f32, f32, f32, f32),
+    pub confidence: f32,
 }
 
-#[cfg(target_os = "macos")]
-#[link(name = "Vision", kind = "framework")]
-extern "C" {}
+/// Kết quả nhận diện đầy đủ của một ảnh (dùng chung cho S8 + S9).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcrResult {
+    pub lines: Vec<OcrLine>,
+    pub full_text: String,
+    pub engine_name: &'static str,
+    pub elapsed_ms: u32,
+    /// Gợi ý tải thêm gói ngôn ngữ khi độ tin cậy thấp và còn gói chưa cài.
+    pub low_confidence_hint: bool,
+}
 
-#[cfg(target_os = "macos")]
-#[link(name = "PDFKit", kind = "framework")]
-extern "C" {}
+/// Gói ngôn ngữ PP-OCRv5 Mobile (mỗi gói = 1 rec ONNX + 1 dict, dùng chung
+/// detector). macOS không dùng gói này (Apple Vision tự đa ngôn ngữ).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OcrLangPack {
+    #[default]
+    ViLatin,
+    CjkJa,
+    Korean,
+    Cyrillic,
+    Thai,
+}
 
-/// Kiểm tra tệp tồn tại, là tệp thường, không rỗng và không vượt quá ngưỡng dung lượng `max_bytes`.
-fn validate_input_file(path: &Path, max_bytes: u64, kind_label: &str) -> Result<u64, String> {
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("Không tìm thấy hoặc không mở được {kind_label}: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("Đường dẫn không phải tệp hợp lệ ({kind_label})"));
+impl OcrLangPack {
+    pub const ALL: [OcrLangPack; 5] = [
+        OcrLangPack::ViLatin,
+        OcrLangPack::CjkJa,
+        OcrLangPack::Korean,
+        OcrLangPack::Cyrillic,
+        OcrLangPack::Thai,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            OcrLangPack::ViLatin => "vi",
+            OcrLangPack::CjkJa => "cjk",
+            OcrLangPack::Korean => "ko",
+            OcrLangPack::Cyrillic => "cyr",
+            OcrLangPack::Thai => "th",
+        }
     }
-    let len = meta.len();
-    if len == 0 {
-        return Err(format!("Tệp {kind_label} rỗng (0 byte)"));
+
+    pub fn short_label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (OcrLangPack::ViLatin, false) => "Việt·Anh",
+            (OcrLangPack::ViLatin, true) => "Vi·En",
+            (OcrLangPack::CjkJa, false) => "Trung·Nhật",
+            (OcrLangPack::CjkJa, true) => "CJK·JP",
+            (OcrLangPack::Korean, false) => "Hàn",
+            (OcrLangPack::Korean, true) => "KR",
+            (OcrLangPack::Cyrillic, false) => "Nga",
+            (OcrLangPack::Cyrillic, true) => "Cyrillic",
+            (OcrLangPack::Thai, false) => "Thái",
+            (OcrLangPack::Thai, true) => "Thai",
+        }
     }
-    if len > max_bytes {
+
+    pub fn full_label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (OcrLangPack::ViLatin, false) => "Tiếng Việt · Anh · Latin",
+            (OcrLangPack::ViLatin, true) => "Vietnamese · English · Latin",
+            (OcrLangPack::CjkJa, false) => "Tiếng Trung · Nhật · Anh",
+            (OcrLangPack::CjkJa, true) => "Chinese · Japanese · English",
+            (OcrLangPack::Korean, false) => "Tiếng Hàn · Anh",
+            (OcrLangPack::Korean, true) => "Korean · English",
+            (OcrLangPack::Cyrillic, false) => "Tiếng Nga · Cyrillic",
+            (OcrLangPack::Cyrillic, true) => "Russian · Cyrillic",
+            (OcrLangPack::Thai, false) => "Tiếng Thái · Anh",
+            (OcrLangPack::Thai, true) => "Thai · English",
+        }
+    }
+
+    pub fn engine_name(self) -> &'static str {
+        match self {
+            OcrLangPack::ViLatin => "PP-OCRv5 Vi",
+            OcrLangPack::CjkJa => "PP-OCRv5 CJK",
+            OcrLangPack::Korean => "PP-OCRv5 KR",
+            OcrLangPack::Cyrillic => "PP-OCRv5 Cyr",
+            OcrLangPack::Thai => "PP-OCRv5 TH",
+        }
+    }
+
+    /// Dung lượng rec+dict của gói (khi detector dùng chung đã có), MB xấp xỉ.
+    pub fn extra_size_mb(self) -> u16 {
+        match self {
+            OcrLangPack::ViLatin => 8,
+            OcrLangPack::CjkJa => 17,
+            OcrLangPack::Korean => 14,
+            OcrLangPack::Cyrillic => 8,
+            OcrLangPack::Thai => 8,
+        }
+    }
+
+    /// Dung lượng cần tải thêm để cài gói: cộng ~5 MB detector nếu chưa có.
+    pub fn download_size_mb(self) -> u16 {
+        #[cfg(target_os = "macos")]
+        let det_present = false;
+        #[cfg(not(target_os = "macos"))]
+        let det_present = cached_install_mask() & (1 << 5) != 0;
+        self.extra_size_mb() + if det_present { 0 } else { 5 }
+    }
+
+    /// Tổng byte detector+rec+dict của gói (tiến độ tải ban đầu ở tầng app).
+    pub fn download_total_bytes(self) -> u64 {
+        det_model_file().size_bytes + rec_model_file(self).size_bytes + dict_model_file(self).size_bytes
+    }
+}
+
+/// Lựa chọn ngôn ngữ khi nhận diện: tự động chọn gói tốt nhất đã cài, hoặc
+/// ép một gói cụ thể.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OcrLangChoice {
+    #[default]
+    Auto,
+    Pack(OcrLangPack),
+}
+
+/// Khả năng OCR hiện tại của hệ thống.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OcrCapability {
+    Ready {
+        engine_name: &'static str,
+        model_size_mb: u16,
+    },
+    NeedsModelDownload {
+        size_mb: u16,
+    },
+    Unsupported(String),
+}
+
+/// Tiến độ tải một tệp mô hình (phát qua callback, throttle ở tầng tải).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OcrDownloadProgress {
+    pub file_index: u8,
+    pub file_total: u8,
+    pub file_name: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub failed: Option<String>,
+    /// Gói ngôn ngữ đang tải (`None` cho các luồng cũ/khởi tạo mặc định).
+    pub pack: Option<OcrLangPack>,
+}
+
+pub const DET_FILE: &str = "ppocrv5_det.onnx";
+pub const REC_FILE: &str = "ppocrv5_vi_rec.onnx";
+pub const DICT_FILE: &str = "vi_dict.txt";
+
+/// Manifest mô hình PP-OCRv5 Mobile tiếng Việt (Apache-2.0) với SHA-256 đã
+/// kiểm chứng thực tế. Chỉ URL `https://` và SHA-256 hex 64 ký tự mới hợp lệ.
+#[allow(dead_code)]
+struct ModelFile {
+    name: &'static str,
+    size_bytes: u64,
+    sha256: &'static str,
+    urls: &'static [&'static str],
+}
+
+const DET_HF_OFFICIAL: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/main/inference.onnx";
+const DET_HF_MIRROR: &str = "https://huggingface.co/dekthedev/PP-OCRv5-mobile-rec-vi-synth-RK3588/resolve/main/ppocrv5_det.onnx";
+const REC_HF_MIRROR: &str = "https://huggingface.co/dekthedev/PP-OCRv5-mobile-rec-vi-synth-RK3588/resolve/main/ppocrv5_vi_rec.onnx";
+const DICT_HF_MIRROR: &str = "https://huggingface.co/dekthedev/PP-OCRv5-mobile-rec-vi-synth-RK3588/resolve/main/vi_dict.txt";
+
+#[allow(dead_code)]
+const MODEL_FILES: [ModelFile; 3] = [
+    ModelFile {
+        name: DET_FILE,
+        size_bytes: 4_826_518,
+        sha256: "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
+        urls: &[DET_HF_OFFICIAL, DET_HF_MIRROR],
+    },
+    ModelFile {
+        name: REC_FILE,
+        size_bytes: 8_068_048,
+        sha256: "7b024adc9b764447ed81704bf845c84ceb493bdf69b2f0053af2d29c184b84a3",
+        urls: &[REC_HF_MIRROR],
+    },
+    ModelFile {
+        name: DICT_FILE,
+        size_bytes: 2_976,
+        sha256: "0081e7f08724242c40ca7be750260c158c2431a120db5f7e1bdff8a5afaba76d",
+        urls: &[DICT_HF_MIRROR],
+    },
+];
+
+pub const CJK_REC_FILE: &str = "ppocrv5_cjk_rec.onnx";
+pub const CJK_DICT_FILE: &str = "cjk_inference.yml";
+pub const KO_REC_FILE: &str = "ppocrv5_ko_rec.onnx";
+pub const KO_DICT_FILE: &str = "ko_inference.yml";
+pub const CYR_REC_FILE: &str = "ppocrv5_cyr_rec.onnx";
+pub const CYR_DICT_FILE: &str = "cyr_inference.yml";
+pub const TH_REC_FILE: &str = "ppocrv5_th_rec.onnx";
+pub const TH_DICT_FILE: &str = "th_inference.yml";
+
+#[allow(dead_code)]
+const CJK_REC_HF: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
+#[allow(dead_code)]
+const CJK_DICT_HF: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
+#[allow(dead_code)]
+const KO_REC_HF: &str = "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
+#[allow(dead_code)]
+const KO_DICT_HF: &str =
+    "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
+#[allow(dead_code)]
+const CYR_REC_HF: &str = "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
+#[allow(dead_code)]
+const CYR_DICT_HF: &str =
+    "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
+#[allow(dead_code)]
+const TH_REC_HF: &str =
+    "https://huggingface.co/PaddlePaddle/th_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
+#[allow(dead_code)]
+const TH_DICT_HF: &str =
+    "https://huggingface.co/PaddlePaddle/th_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
+
+#[allow(dead_code)]
+const CJK_REC: ModelFile = ModelFile {
+    name: CJK_REC_FILE,
+    size_bytes: 16_534_782,
+    sha256: "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
+    urls: &[CJK_REC_HF],
+};
+#[allow(dead_code)]
+const CJK_DICT: ModelFile = ModelFile {
+    name: CJK_DICT_FILE,
+    size_bytes: 148_345,
+    sha256: "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e",
+    urls: &[CJK_DICT_HF],
+};
+#[allow(dead_code)]
+const KO_REC: ModelFile = ModelFile {
+    name: KO_REC_FILE,
+    size_bytes: 13_418_787,
+    sha256: "92f0b7785e64fc9090106a241cf4c1eb97472824558272751b88a2a4476d3a08",
+    urls: &[KO_REC_HF],
+};
+#[allow(dead_code)]
+const KO_DICT: ModelFile = ModelFile {
+    name: KO_DICT_FILE,
+    size_bytes: 96_039,
+    sha256: "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998",
+    urls: &[KO_DICT_HF],
+};
+#[allow(dead_code)]
+const CYR_REC: ModelFile = ModelFile {
+    name: CYR_REC_FILE,
+    size_bytes: 8_048_799,
+    sha256: "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5",
+    urls: &[CYR_REC_HF],
+};
+#[allow(dead_code)]
+const CYR_DICT: ModelFile = ModelFile {
+    name: CYR_DICT_FILE,
+    size_bytes: 6_991,
+    sha256: "5c76cc91fa98410178a09f498db10050d0ec1634a660053d3005ab7be581f501",
+    urls: &[CYR_DICT_HF],
+};
+#[allow(dead_code)]
+const TH_REC: ModelFile = ModelFile {
+    name: TH_REC_FILE,
+    size_bytes: 7_891_015,
+    sha256: "27618be66018f8598ac0a526a593f9f1cebf794e7eded93428e8fb016e537f5f",
+    urls: &[TH_REC_HF],
+};
+#[allow(dead_code)]
+const TH_DICT: ModelFile = ModelFile {
+    name: TH_DICT_FILE,
+    size_bytes: 4_667,
+    sha256: "f6ba7fefc38ca1ff398ddafa75d67d16e0b3757c4e6c833adffee98a981766c9",
+    urls: &[TH_DICT_HF],
+};
+
+#[allow(dead_code)]
+fn det_model_file() -> &'static ModelFile {
+    &MODEL_FILES[0]
+}
+
+#[allow(dead_code)]
+fn rec_model_file(pack: OcrLangPack) -> &'static ModelFile {
+    match pack {
+        OcrLangPack::ViLatin => &MODEL_FILES[1],
+        OcrLangPack::CjkJa => &CJK_REC,
+        OcrLangPack::Korean => &KO_REC,
+        OcrLangPack::Cyrillic => &CYR_REC,
+        OcrLangPack::Thai => &TH_REC,
+    }
+}
+
+#[allow(dead_code)]
+fn dict_model_file(pack: OcrLangPack) -> &'static ModelFile {
+    match pack {
+        OcrLangPack::ViLatin => &MODEL_FILES[2],
+        OcrLangPack::CjkJa => &CJK_DICT,
+        OcrLangPack::Korean => &KO_DICT,
+        OcrLangPack::Cyrillic => &CYR_DICT,
+        OcrLangPack::Thai => &TH_DICT,
+    }
+}
+
+#[allow(dead_code)]
+fn all_model_files() -> Vec<&'static ModelFile> {
+    let mut out = vec![det_model_file()];
+    for p in OcrLangPack::ALL {
+        out.push(rec_model_file(p));
+        out.push(dict_model_file(p));
+    }
+    out
+}
+
+/// Thư mục chứa mô hình OCR: `<shell_data_dir>/models/ocr/ppocrv5`.
+pub fn model_dir() -> std::path::PathBuf {
+    crate::system::window_state::shell_data_dir()
+        .join("models")
+        .join("ocr")
+        .join("ppocrv5")
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    let s = s.trim();
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Xác thực SHA-256 (hex lowercase) của `bytes` so với mã kỳ vọng.
+pub fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> bool {
+    if !is_valid_sha256_hex(expected_hex) {
+        return false;
+    }
+    sha256_hex(bytes).eq_ignore_ascii_case(expected_hex.trim())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn file_has_expected_sha256(path: &std::path::Path, expected_hex: &str) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| verify_sha256_bytes(&bytes, expected_hex))
+}
+
+#[cfg(not(target_os = "macos"))]
+static INSTALL_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::path::PathBuf, u8)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(not(target_os = "macos"))]
+fn install_cache() -> &'static std::sync::Mutex<Option<(std::path::PathBuf, u8)>> {
+    INSTALL_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn file_present_with_size(dir: &std::path::Path, f: &ModelFile) -> bool {
+    dir.join(f.name)
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == f.size_bytes)
+}
+
+/// Quét đĩa một lần: bit `0..=4` = gói theo [`OcrLangPack::ALL`] cài đủ
+/// det+rec+dict đúng `size_bytes`; bit `5` = detector có mặt đúng kích thước.
+#[cfg(not(target_os = "macos"))]
+fn scan_install_mask(dir: &std::path::Path) -> u8 {
+    let mut mask: u8 = 0;
+    let det = det_model_file();
+    let det_ok = file_present_with_size(dir, det);
+    if det_ok {
+        mask |= 1 << 5;
+    }
+    for (i, pack) in OcrLangPack::ALL.iter().enumerate() {
+        let ok = det_ok
+            && file_present_with_size(dir, rec_model_file(*pack))
+            && file_present_with_size(dir, dict_model_file(*pack));
+        if ok {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
+/// Bitmask trạng thái cài đặt từ RAM (0 syscall khi cache khớp `model_dir()`);
+/// chỉ quét đĩa khi cache rỗng hoặc thư mục mô hình đổi.
+#[cfg(not(target_os = "macos"))]
+fn cached_install_mask() -> u8 {
+    let dir = model_dir();
+    let mut guard = install_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*guard {
+        Some((cached_dir, mask)) if *cached_dir == dir => *mask,
+        _ => {
+            let mask = scan_install_mask(&dir);
+            *guard = Some((dir, mask));
+            mask
+        }
+    }
+}
+
+/// Làm mới cache trạng thái cài đặt (gọi sau tải/xoá mô hình). macOS no-op.
+pub fn invalidate_install_cache() {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut guard = install_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+}
+
+/// Kiểm tra một gói ngôn ngữ đã cài đủ detector+rec+dict đúng kích thước
+/// kỳ vọng chưa. macOS luôn coi như đã cài (Apple Vision đa ngôn ngữ có sẵn).
+pub fn is_pack_installed(pack: OcrLangPack) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pack;
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let idx = OcrLangPack::ALL
+            .iter()
+            .position(|p| *p == pack)
+            .unwrap_or(usize::MAX);
+        idx != usize::MAX && cached_install_mask() & (1u8 << idx) != 0
+    }
+}
+
+/// Mọi gói ngôn ngữ đã cài (thứ tự [`OcrLangPack::ALL`], ViLatin đứng đầu).
+pub fn installed_packs() -> Vec<OcrLangPack> {
+    OcrLangPack::ALL
+        .into_iter()
+        .filter(|p| is_pack_installed(*p))
+        .collect()
+}
+
+/// Khả năng OCR hiện tại: macOS luôn sẵn sàng (Apple Vision 0 MB); các hệ
+/// điều hành khác sẵn sàng khi bất kỳ gói ngôn ngữ nào đã cài (ưu tiên
+/// ViLatin nếu có, không thì gói đầu tiên trong danh sách đã cài).
+pub fn capability() -> OcrCapability {
+    #[cfg(target_os = "macos")]
+    {
+        OcrCapability::Ready {
+            engine_name: "Apple Vision",
+            model_size_mb: 0,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let installed = installed_packs();
+        if let Some(pack) = installed
+            .iter()
+            .find(|p| **p == OcrLangPack::ViLatin)
+            .or_else(|| installed.first())
+        {
+            OcrCapability::Ready {
+                engine_name: pack.engine_name(),
+                // Tổng dung lượng tại máy gồm detector dùng chung (~5 MB).
+                model_size_mb: pack.extra_size_mb() + 5,
+            }
+        } else {
+            OcrCapability::NeedsModelDownload {
+                size_mb: OcrLangPack::ViLatin.download_size_mb(),
+            }
+        }
+    }
+}
+
+/// Giải phóng mọi session ONNX đã nạp trong RAM (gọi sau khi tải/xoá mô hình
+/// để lần OCR tiếp theo nạp lại mô hình mới).
+pub fn clear_runtime_cache() {
+    invalidate_install_cache();
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(mut g) = runtime_cache().lock() {
+            *g = OcrRuntimeCache::default();
+        }
+    }
+}
+
+/// Tải bộ mô hình PP-OCRv5 tuần tự qua HTTPS, streaming + SHA-256,
+/// atomic rename. Trên macOS trả `Ok(())` ngay (không cần tải gì).
+/// API cũ: tương đương tải gói Tiếng Việt (ViLatin).
+pub async fn download_models<F>(on_progress: F) -> Result<(), String>
+where
+    F: Fn(OcrDownloadProgress) + Send + Sync + 'static,
+{
+    download_pack(OcrLangPack::ViLatin, on_progress).await
+}
+
+/// Tải một gói ngôn ngữ: detector dùng chung + rec + dict của gói (bỏ qua
+/// ngay tệp đã khớp SHA-256), gắn `pack: Some(pack)` vào tiến độ, xong gọi
+/// [`clear_runtime_cache`]. Trên macOS trả `Ok(())` ngay.
+pub async fn download_pack<F>(pack: OcrLangPack, on_progress: F) -> Result<(), String>
+where
+    F: Fn(OcrDownloadProgress) + Send + Sync + 'static,
+{
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pack;
+        let _ = &on_progress;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        download_pack_onnx(pack, on_progress).await
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn download_pack_onnx<F>(pack: OcrLangPack, on_progress: F) -> Result<(), String>
+where
+    F: Fn(OcrDownloadProgress) + Send + Sync + 'static,
+{
+    use std::time::Duration;
+
+    let dir = model_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục mô hình: {e}"))?;
+
+    let client = reqwest::Client::builder()
+        .user_agent("zalux-r/ocr-models")
+        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("Không khởi tạo được HTTP client: {e}"))?;
+
+    let files: [&ModelFile; 3] = [det_model_file(), rec_model_file(pack), dict_model_file(pack)];
+    let total_files = files.len() as u8;
+    let grand_total: u64 = files.iter().map(|f| f.size_bytes).sum();
+    let mut completed_before: u64 = 0;
+    for (idx, file) in files.iter().enumerate() {
+        let file_index = (idx + 1) as u8;
+        let dest = dir.join(file.name);
+        let base = completed_before;
+        let emit = |downloaded: u64, _file_total: u64| {
+            let overall = base.saturating_add(downloaded.min(file.size_bytes));
+            on_progress(OcrDownloadProgress {
+                file_index,
+                file_total: total_files,
+                file_name: file.name.to_string(),
+                downloaded_bytes: overall.min(grand_total),
+                total_bytes: grand_total,
+                failed: None,
+                pack: Some(pack),
+            });
+        };
+
+        // Đã có sẵn và khớp SHA-256 -> bỏ qua nhanh.
+        if dest.is_file() && file_has_expected_sha256(&dest, file.sha256) {
+            emit(file.size_bytes, file.size_bytes);
+            completed_before = completed_before.saturating_add(file.size_bytes);
+            continue;
+        }
+
+        let tmp = dir.join(format!("{}.tmp", file.name));
+        let mut last_error: Option<String> = None;
+        let mut done = false;
+        for url in file.urls {
+            if !url.starts_with("https://") {
+                last_error = Some(format!("URL không hợp lệ (chỉ cho phép https): {url}"));
+                continue;
+            }
+            match download_one(&client, url, &tmp, file, &emit).await {
+                Ok(()) => {
+                    // Atomic rename (Windows: gỡ đích cũ trước nếu rename lỗi).
+                    let renamed = std::fs::rename(&tmp, &dest).or_else(|_| {
+                        let _ = std::fs::remove_file(&dest);
+                        std::fs::rename(&tmp, &dest)
+                    });
+                    match renamed {
+                        Ok(()) => {
+                            done = true;
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            last_error = Some(format!("Không lưu được mô hình {}: {e}", file.name));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    last_error = Some(e);
+                }
+            }
+        }
+        if !done {
+            return Err(last_error.unwrap_or_else(|| {
+                format!("Không tải được tệp mô hình {}", file.name)
+            }));
+        }
+        emit(file.size_bytes, file.size_bytes);
+        completed_before = completed_before.saturating_add(file.size_bytes);
+    }
+
+    clear_runtime_cache();
+    invalidate_install_cache();
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn download_one<F>(
+    client: &reqwest::Client,
+    url: &str,
+    tmp: &std::path::Path,
+    file: &ModelFile,
+    emit: &F,
+) -> Result<(), String>
+where
+    F: Fn(u64, u64),
+{
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Tải {} thất bại: {e}", file.name))?;
+    if !resp.status().is_success() {
         return Err(format!(
-            "Tệp {kind_label} vượt quá giới hạn an toàn RAM ({:.1} MB > {:.0} MB)",
-            len as f64 / (1024.0 * 1024.0),
-            max_bytes as f64 / (1024.0 * 1024.0)
+            "Tải {} thất bại (HTTP {})",
+            file.name,
+            resp.status().as_u16()
         ));
     }
-    Ok(len)
+    let total = resp.content_length().unwrap_or(file.size_bytes);
+    let mut out =
+        std::fs::File::create(tmp).map_err(|e| format!("Không tạo được tệp tạm: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_emit: u64 = 0;
+    emit(0, total);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Lỗi trong khi tải {}: {e}", file.name))?
+    {
+        out.write_all(&chunk)
+            .map_err(|e| format!("Lỗi ghi tệp mô hình: {e}"))?;
+        hasher.update(&chunk);
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        // Throttle ~64KB để không spam UI.
+        if downloaded.saturating_sub(last_emit) >= 65_536 {
+            emit(downloaded, total);
+            last_emit = downloaded;
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("Lỗi hoàn tất ghi tệp mô hình: {e}"))?;
+    drop(out);
+    emit(downloaded, total.max(downloaded));
+
+    let digest = hasher.finalize();
+    let mut actual_hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut actual_hex, "{b:02x}");
+    }
+    if !actual_hex.eq_ignore_ascii_case(file.sha256.trim()) {
+        return Err(format!(
+            "Tệp {} không khớp mã xác thực SHA-256 — đã huỷ bản tải này",
+            file.name
+        ));
+    }
+    Ok(())
 }
 
-/// Cắt chuỗi an toàn trên ranh giới ký tự UTF-8 tối đa `max_chars` ký tự.
-fn truncate_char_boundary(s: &str, max_chars: usize) -> (&str, bool) {
-    if s.len() <= max_chars {
-        return (s, false);
+/// Xoá riêng rec+dict của một gói (và tệp `.tmp` còn sót); nếu không còn
+/// gói nào đã cài thì xoá luôn detector dùng chung. Giải phóng cache RAM.
+pub fn delete_pack(pack: OcrLangPack) -> Result<(), String> {
+    clear_runtime_cache();
+    let dir = model_dir();
+    for file in [rec_model_file(pack), dict_model_file(pack)] {
+        let _ = std::fs::remove_file(dir.join(file.name));
+        let _ = std::fs::remove_file(dir.join(format!("{}.tmp", file.name)));
     }
-    match s.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => (&s[..byte_idx], true),
-        None => (s, false),
+    invalidate_install_cache();
+    if installed_packs().is_empty() {
+        let det = det_model_file();
+        let _ = std::fs::remove_file(dir.join(det.name));
+        let _ = std::fs::remove_file(dir.join(format!("{}.tmp", det.name)));
+        invalidate_install_cache();
     }
+    Ok(())
 }
 
-/// Nhận diện văn bản tiếng Việt + tiếng Anh từ tệp ảnh cục bộ.
-pub fn recognize_image_text(path: &Path) -> Result<String, String> {
-    validate_input_file(path, MAX_OCR_IMAGE_BYTES, "ảnh OCR")?;
-
-    #[cfg(target_os = "macos")]
-    {
-        mac::recognize_image_text_macos(path)
+/// Xoá toàn bộ mô hình mọi gói + detector (API cũ), giải phóng cache RAM.
+pub fn delete_models() -> Result<(), String> {
+    clear_runtime_cache();
+    let dir = model_dir();
+    for file in all_model_files() {
+        let _ = std::fs::remove_file(dir.join(file.name));
+        let _ = std::fs::remove_file(dir.join(format!("{}.tmp", file.name)));
     }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err(
-            "OCR cục bộ hiện chỉ tích hợp sẵn qua Apple Vision trên macOS; hãy dùng model hỗ trợ Vision để đọc ảnh"
-                .into(),
-        )
-    }
+    invalidate_install_cache();
+    Ok(())
 }
 
-/// Trích xuất văn bản từ tệp PDF theo lát trang (`start_page` 1-based, tối đa `max_pages` trong `[1, 15]`).
-pub fn extract_pdf_pages(
-    path: &Path,
-    start_page: usize,
-    max_pages: usize,
-) -> Result<PdfExtractResult, String> {
-    validate_input_file(path, MAX_PDF_FILE_BYTES, "tệp PDF")?;
-    let start_page = start_page.max(1);
-    let max_pages = max_pages.clamp(1, MAX_PDF_PAGES_PER_CALL);
+/// Phát hiện nhanh ảnh có chữ hay không. Chạy trên `spawn_blocking`
+/// (không chặn UI); Linux/Windows chưa có mô hình trả `Ok(false)`
+/// (không tự tải ngầm).
+pub async fn detect_has_text(rgba: image::RgbaImage) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let lines = recognize_macos(&rgba, false)?;
+            Ok(lines
+                .iter()
+                .any(|l| !l.text.trim().is_empty() && l.confidence >= 0.35))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !matches!(capability(), OcrCapability::Ready { .. }) {
+                return Ok(false);
+            }
+            let boxes = det_run(&rgba, 640, 0.55)?;
+            Ok(!boxes.is_empty())
+        }
+    })
+    .await
+    .map_err(|e| format!("Tác vụ phát hiện chữ bị gián đoạn: {e}"))?
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        mac::extract_pdf_pages_macos(path, start_page, max_pages)
-    }
+/// Nhận diện đầy đủ một ảnh RGBA. Chạy hoàn toàn trên `spawn_blocking`.
+/// API cũ: tương đương [`recognize_rgba_with_lang`] với [`OcrLangChoice::Auto`].
+pub async fn recognize_rgba(rgba: image::RgbaImage) -> Result<OcrResult, String> {
+    recognize_rgba_with_lang(rgba, OcrLangChoice::Auto).await
+}
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        fallback_pdf::extract_pdf_pages_pure_rust(path, start_page, max_pages)
-    }
+/// Nhận diện đầy đủ một ảnh RGBA theo lựa chọn ngôn ngữ. Chạy hoàn toàn
+/// trên `spawn_blocking` để không chặn luồng UI.
+pub async fn recognize_rgba_with_lang(
+    rgba: image::RgbaImage,
+    choice: OcrLangChoice,
+) -> Result<OcrResult, String> {
+    tokio::task::spawn_blocking(move || -> Result<OcrResult, String> {
+        let started = Instant::now();
+        #[cfg(target_os = "macos")]
+        {
+            let mut lines = recognize_macos_with_lang(&rgba, true, choice)?;
+            let full_text = sort_and_join_ocr_lines(&mut lines);
+            Ok(OcrResult {
+                lines,
+                full_text,
+                engine_name: "Apple Vision",
+                elapsed_ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+                low_confidence_hint: false,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            recognize_onnx_with_lang(&rgba, started, choice)
+        }
+    })
+    .await
+    .map_err(|e| format!("Tác vụ nhận diện chữ bị gián đoạn: {e}"))?
 }
 
 // ---------------------------------------------------------------------------
-// macOS: Apple Vision + PDFKit bọc hoàn toàn trong autoreleasepool
+// Hàm thuần dùng chung (unit-testable trên MỌI OS)
+// ---------------------------------------------------------------------------
+
+/// Quy ước dictionary PP-OCR: `["<blank>"] + lines + [" "]`.
+pub fn parse_vi_dict(content: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(content.lines().count() + 2);
+    out.push("<blank>".to_string());
+    out.extend(content.lines().map(ToString::to_string));
+    out.push(" ".to_string());
+    out
+}
+
+/// Đọc `character_dict:` từ `inference.yml` của Paddle bằng parser thuần
+/// Rust (không thêm crate YAML): mọi dòng tiếp theo bắt đầu bằng `"  - "`
+/// (dừng ngay khi gặp dòng không bắt đầu như vậy); entry bọc nháy đơn thì
+/// bỏ nháy và gấp `''` thành `'`. Bọc `"<blank>"` đầu và `" "` cuối giống
+/// [`parse_vi_dict`] để khớp output dimension `C` của ONNX.
+pub fn parse_paddle_yml_dict(content: &str) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut lines = content.lines();
+    let mut in_dict = false;
+    for line in lines.by_ref() {
+        if line.trim().contains("character_dict:") {
+            in_dict = true;
+            break;
+        }
+    }
+    if in_dict {
+        for line in lines {
+            if !line.starts_with("  - ") {
+                break;
+            }
+            let v = &line[4..];
+            if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+                entries.push(v[1..v.len() - 1].replace("''", "'"));
+            } else {
+                entries.push(v.to_string());
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(entries.len() + 2);
+    out.push("<blank>".to_string());
+    out.extend(entries);
+    out.push(" ".to_string());
+    out
+}
+
+/// Giải mã CTC tham lam: argmax từng bước, bỏ lặp liên tiếp và `<blank>` (0).
+/// Trả về `(text, confidence)` với confidence là trung bình của các ký tự đã giữ.
+pub fn ctc_greedy_decode(
+    probs: &[f32],
+    steps: usize,
+    classes: usize,
+    chars: &[String],
+) -> (String, f32) {
+    if steps == 0 || classes == 0 {
+        return (String::new(), 0.0);
+    }
+    let max_steps = (probs.len() / classes).min(steps);
+    let mut text = String::new();
+    let mut conf_sum: f32 = 0.0;
+    let mut conf_count: u32 = 0;
+    let mut prev: Option<usize> = None;
+    for t in 0..max_steps {
+        let row = &probs[t * classes..(t + 1) * classes];
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in row.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        if best_idx != 0 && Some(best_idx) != prev {
+            if let Some(ch) = chars.get(best_idx) {
+                text.push_str(ch);
+                conf_sum += best_val.clamp(0.0, 1.0);
+                conf_count += 1;
+            }
+        }
+        prev = Some(best_idx);
+    }
+    let confidence = if conf_count > 0 {
+        conf_sum / conf_count as f32
+    } else {
+        0.0
+    };
+    (text, confidence)
+}
+
+/// Hậu xử lý DB thuần Rust: nhị phân hoá `prob > thresh` trên vùng hợp lệ
+/// `[0..valid_h, 0..valid_w]` (bản đồ có stride `stride_w`), tìm thành phần
+/// liên thông 8-láng giềng, lọc bằng điểm trung bình `box_thresh`, rồi mở
+/// rộng biên (unclip) và chia `scale` để quy về pixel ảnh gốc.
+/// Trả về các hộp `(x0, y0, x1, y1)` theo pixel ảnh gốc, đã sắp xếp.
+pub fn db_extract_boxes(
+    prob: &[f32],
+    stride_w: usize,
+    valid_w: usize,
+    valid_h: usize,
+    scale: f32,
+    thresh: f32,
+    box_thresh: f32,
+) -> Vec<(f32, f32, f32, f32)> {
+    let stride_w = stride_w.max(valid_w).max(1);
+    let valid_w = valid_w.min(stride_w);
+    if valid_w == 0 || valid_h == 0 || prob.is_empty() {
+        return Vec::new();
+    }
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let idx = |x: usize, y: usize| y * stride_w + x;
+    let mut visited = vec![false; valid_h * stride_w];
+    let mut boxes: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+
+    for y in 0..valid_h {
+        for x in 0..valid_w {
+            let start = idx(x, y);
+            if visited[start] || prob.get(start).copied().unwrap_or(0.0) <= thresh {
+                continue;
+            }
+            // BFS/DFS thành phần liên thông 8-láng giềng.
+            stack.clear();
+            stack.push((x, y));
+            visited[start] = true;
+            let (mut min_x, mut min_y) = (x, y);
+            let (mut max_x, mut max_y) = (x, y);
+            while let Some((cx, cy)) = stack.pop() {
+                min_x = min_x.min(cx);
+                min_y = min_y.min(cy);
+                max_x = max_x.max(cx);
+                max_y = max_y.max(cy);
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = cx as i32 + dx;
+                        let ny = cy as i32 + dy;
+                        if nx < 0 || ny < 0 {
+                            continue;
+                        }
+                        let (nx, ny) = (nx as usize, ny as usize);
+                        if nx >= valid_w || ny >= valid_h {
+                            continue;
+                        }
+                        let ni = idx(nx, ny);
+                        if !visited[ni] && prob.get(ni).copied().unwrap_or(0.0) > thresh {
+                            visited[ni] = true;
+                            stack.push((nx, ny));
+                        }
+                    }
+                }
+            }
+            let w = (max_x - min_x + 1) as f32;
+            let h = (max_y - min_y + 1) as f32;
+            if w < 3.0 || h < 3.0 {
+                continue;
+            }
+            // Điểm trung bình trên toàn vùng hộp.
+            let (mut sum, mut count) = (0f32, 0u32);
+            for yy in min_y..=max_y {
+                for xx in min_x..=max_x {
+                    if let Some(&p) = prob.get(idx(xx, yy)) {
+                        sum += p;
+                        count += 1;
+                    }
+                }
+            }
+            let mean = if count > 0 { sum / count as f32 } else { 0.0 };
+            if mean < box_thresh {
+                continue;
+            }
+            // Mở rộng biên DB: d = (w*h*1.5) / (2*(w+h)), kẹp [1, 24].
+            let d = ((w * h * 1.5) / (2.0 * (w + h))).clamp(1.0, 24.0);
+            let x0 = (min_x as f32 - d).clamp(0.0, valid_w as f32) / scale;
+            let y0 = (min_y as f32 - d).clamp(0.0, valid_h as f32) / scale;
+            let x1 = (max_x as f32 + 1.0 + d).clamp(0.0, valid_w as f32) / scale;
+            let y1 = (max_y as f32 + 1.0 + d).clamp(0.0, valid_h as f32) / scale;
+            if x1 > x0 && y1 > y0 {
+                boxes.push((x0, y0, x1, y1));
+            }
+        }
+    }
+    boxes.sort_by(|a, b| {
+        a.1.partial_cmp(&b.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    boxes
+}
+
+fn same_row(a: &OcrLine, b: &OcrLine) -> bool {
+    let (_, ay, _, ah) = a.bbox_norm;
+    let (_, by, _, bh) = b.bbox_norm;
+    let overlap_top = ay.max(by);
+    let overlap_bot = (ay + ah).min(by + bh);
+    let overlap = (overlap_bot - overlap_top).max(0.0);
+    let min_h = ah.min(bh);
+    // Giao nhau dọc > 50% chiều cao nhỏ hơn, hoặc tâm lệch < 50% chiều cao trung bình.
+    if min_h > 0.0 && overlap > 0.5 * min_h {
+        return true;
+    }
+    let ca = ay + ah / 2.0;
+    let cb = by + bh / 2.0;
+    (ca - cb).abs() < 0.5 * ((ah + bh) / 2.0).max(0.001)
+}
+
+/// Sắp xếp dòng trên→dưới, trái→phải trong cùng hàng; ghép `full_text`
+/// (cùng hàng bằng `" "`, khác hàng bằng `"\n"`). Trả về `full_text`.
+pub fn sort_and_join_ocr_lines(lines: &mut Vec<OcrLine>) -> String {
+    lines.sort_by(|a, b| {
+        a.bbox_norm
+            .1
+            .partial_cmp(&b.bbox_norm.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.bbox_norm.0.partial_cmp(&b.bbox_norm.0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    // Gom hàng ngang theo dòng đại diện đầu tiên của hàng.
+    let mut rows: Vec<Vec<OcrLine>> = Vec::new();
+    let sorted = std::mem::take(lines);
+    for line in sorted {
+        if let Some(row) = rows.iter_mut().find(|r| r.first().is_some_and(|f| same_row(f, &line))) {
+            row.push(line);
+        } else {
+            rows.push(vec![line]);
+        }
+    }
+    for row in &mut rows {
+        row.sort_by(|a, b| {
+            a.bbox_norm.0.partial_cmp(&b.bbox_norm.0).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    rows.sort_by(|a, b| {
+        let ya = a.first().map(|l| l.bbox_norm.1).unwrap_or(0.0);
+        let yb = b.first().map(|l| l.bbox_norm.1).unwrap_or(0.0);
+        ya.partial_cmp(&yb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut full = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            full.push('\n');
+        }
+        full.push_str(
+            &row.iter()
+                .map(|l| l.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        lines.extend(row.iter().cloned());
+    }
+    full
+}
+
+/// Chuyển rect Vision (gốc dưới-trái) sang gốc trên-trái + kẹp `[0, 1]`.
+#[allow(dead_code)]
+pub fn vision_rect_to_top_left(x: f64, y: f64, w: f64, h: f64) -> (f32, f32, f32, f32) {
+    let x = x.clamp(0.0, 1.0) as f32;
+    let y_top = (1.0 - (y + h)).clamp(0.0, 1.0) as f32;
+    let w = w.clamp(0.0, 1.0) as f32;
+    let h = h.clamp(0.0, 1.0) as f32;
+    (x, y_top, w, h)
+}
+
+// ---------------------------------------------------------------------------
+// macOS: Apple Vision
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-mod mac {
-    use std::path::Path;
+fn recognize_macos(rgba: &image::RgbaImage, accurate: bool) -> Result<Vec<OcrLine>, String> {
+    recognize_macos_with_lang(rgba, accurate, OcrLangChoice::Auto)
+}
 
-    use objc2::msg_send;
-    use objc2::rc::{autoreleasepool, Allocated, Retained};
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::{NSArray, NSDictionary, NSError, NSString};
-
-    use super::{
-        truncate_char_boundary, PdfExtractResult, MAX_OCR_TEXT_CHARS, MAX_PDF_TEXT_CHARS,
-        PDF_TRUNCATION_NOTICE,
+#[cfg(target_os = "macos")]
+fn recognize_macos_with_lang(
+    rgba: &image::RgbaImage,
+    accurate: bool,
+    choice: OcrLangChoice,
+) -> Result<Vec<OcrLine>, String> {
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::{AnyObject, NSObjectProtocol as _};
+    use objc2::AnyThread as _;
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
+    use objc2_vision::{
+        VNImageOption, VNImageRequestHandler, VNRecognizeTextRequest, VNRequest,
+        VNRequestTextRecognitionLevel,
     };
 
-    fn make_file_nsurl(path: &Path) -> Result<Retained<AnyObject>, String> {
-        let path_str = path
-            .to_str()
-            .ok_or_else(|| "Đường dẫn tệp không phải chuỗi UTF-8 hợp lệ".to_string())?;
-        let url_cls = AnyClass::get(c"NSURL")
-            .ok_or_else(|| "Không nạp được lớp hệ thống NSURL".to_string())?;
-        let ns_path = NSString::from_str(path_str);
-        let url: Option<Retained<AnyObject>> =
-            unsafe { msg_send![url_cls, fileURLWithPath: &*ns_path] };
-        url.ok_or_else(|| "Không khởi tạo được NSURL cho tệp cục bộ".to_string())
-    }
+    autoreleasepool(|_| {
+        let mut png: Vec<u8> = Vec::new();
+        rgba.write_to(
+            &mut std::io::Cursor::new(&mut png),
+            image::ImageFormat::Png,
+        )
+        .map_err(|e| format!("Không mã hoá được ảnh cho Vision: {e}"))?;
+        let data = NSData::with_bytes(&png);
+        let options = NSDictionary::<VNImageOption, AnyObject>::new();
+        let handler = VNImageRequestHandler::initWithData_options(
+            VNImageRequestHandler::alloc(),
+            &data,
+            &options,
+        );
 
-    pub(super) fn recognize_image_text_macos(path: &Path) -> Result<String, String> {
-        autoreleasepool(|_| {
-            let file_url = make_file_nsurl(path)?;
-
-            let req_cls = AnyClass::get(c"VNRecognizeTextRequest").ok_or_else(|| {
-                "Phiên bản macOS hiện tại không hỗ trợ VNRecognizeTextRequest".to_string()
-            })?;
-            let req_alloc: Allocated<AnyObject> = unsafe { msg_send![req_cls, alloc] };
-            let req: Option<Retained<AnyObject>> = unsafe { msg_send![req_alloc, init] };
-            let req = req.ok_or_else(|| {
-                "Không thể khởi tạo yêu cầu nhận diện văn bản Apple Vision".to_string()
-            })?;
-
-            // VNRequestTextRecognitionLevelAccurate = 0 (NSInteger).
-            let (): () = unsafe { msg_send![&req, setRecognitionLevel: 0isize] };
-            let (): () = unsafe { msg_send![&req, setUsesLanguageCorrection: true] };
-            let langs = NSArray::from_retained_slice(&[
-                NSString::from_str("vi-VN"),
-                NSString::from_str("en-US"),
-            ]);
-            let (): () = unsafe { msg_send![&req, setRecognitionLanguages: &*langs] };
-
-            let empty_opts: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
-            let handler_cls = AnyClass::get(c"VNImageRequestHandler")
-                .ok_or_else(|| "Không nạp được lớp VNImageRequestHandler".to_string())?;
-            let handler_alloc: Allocated<AnyObject> = unsafe { msg_send![handler_cls, alloc] };
-            let handler: Option<Retained<AnyObject>> = unsafe {
-                msg_send![handler_alloc, initWithURL: &*file_url, options: &*empty_opts]
+        let request = VNRecognizeTextRequest::new();
+        request.setRecognitionLevel(if accurate {
+            VNRequestTextRecognitionLevel::Accurate
+        } else {
+            VNRequestTextRecognitionLevel::Fast
+        });
+        if accurate {
+            request.setUsesLanguageCorrection(true);
+            // Chỉ dùng các method đã kiểm chứng sẵn trong file này:
+            // setUsesLanguageCorrection / setRecognitionLanguages /
+            // NSArray::from_retained_slice / NSString::from_str.
+            let codes: &[&str] = match choice {
+                OcrLangChoice::Auto => &[
+                    "vi-VN", "en-US", "zh-Hans", "zh-Hant", "ja-JP", "ko-KR", "ru-RU",
+                    "th-TH", "fr-FR", "de-DE", "es-ES",
+                ],
+                OcrLangChoice::Pack(OcrLangPack::ViLatin) => &["vi-VN", "en-US"],
+                OcrLangChoice::Pack(OcrLangPack::CjkJa) => {
+                    &["zh-Hans", "zh-Hant", "ja-JP", "en-US"]
+                }
+                OcrLangChoice::Pack(OcrLangPack::Korean) => &["ko-KR", "en-US"],
+                OcrLangChoice::Pack(OcrLangPack::Cyrillic) => &["ru-RU", "uk-UA", "en-US"],
+                OcrLangChoice::Pack(OcrLangPack::Thai) => &["th-TH", "en-US"],
             };
-            let handler = handler.ok_or_else(|| {
-                "Không khởi tạo được trình đọc ảnh Apple Vision cho tệp này".to_string()
-            })?;
-
-            let requests = NSArray::from_retained_slice(&[req.clone()]);
-            let perform_res: Result<(), Retained<NSError>> =
-                unsafe { msg_send![&handler, performRequests: &*requests, error: _] };
-            if let Err(err) = perform_res {
-                return Err(format!("Apple Vision OCR thất bại: {err}"));
+            let lang_strs: Vec<_> = codes.iter().map(|c| NSString::from_str(c)).collect();
+            let langs = NSArray::from_retained_slice(&lang_strs);
+            request.setRecognitionLanguages(&langs);
+            if choice == OcrLangChoice::Auto
+                && request.respondsToSelector(objc2::sel!(setAutomaticallyDetectsLanguage:))
+            {
+                request.setAutomaticallyDetectsLanguage(true);
             }
+        }
 
-            let results: Option<Retained<AnyObject>> = unsafe { msg_send![&req, results] };
-            let Some(results) = results else {
-                return Ok(String::new());
-            };
+        let req_super: Retained<VNRequest> =
+            Retained::into_super(Retained::into_super(request.clone()));
+        let requests = NSArray::from_retained_slice(&[req_super]);
+        handler
+            .performRequests_error(&requests)
+            .map_err(|e| format!("Apple Vision thất bại: {e}"))?;
 
-            let obs_count: usize = unsafe { msg_send![&results, count] };
-            let mut out = String::new();
-            let mut total_chars = 0usize;
-
-            for idx in 0..obs_count {
-                let obs: Option<Retained<AnyObject>> =
-                    unsafe { msg_send![&results, objectAtIndex: idx] };
-                let Some(obs) = obs else {
+        let mut lines = Vec::new();
+        if let Some(results) = request.results() {
+            for idx in 0..results.count() {
+                let obs = results.objectAtIndex(idx);
+                let Some(candidate) = obs.topCandidates(1).firstObject() else {
                     continue;
                 };
-                let candidates: Option<Retained<AnyObject>> =
-                    unsafe { msg_send![&obs, topCandidates: 1usize] };
-                let Some(candidates) = candidates else {
-                    continue;
-                };
-                let cand_count: usize = unsafe { msg_send![&candidates, count] };
-                if cand_count == 0 {
+                let text = candidate.string().to_string();
+                if text.trim().is_empty() {
                     continue;
                 }
-                let best: Option<Retained<AnyObject>> =
-                    unsafe { msg_send![&candidates, objectAtIndex: 0usize] };
-                let Some(best) = best else {
-                    continue;
-                };
-                let ns_line: Option<Retained<NSString>> = unsafe { msg_send![&best, string] };
-                let Some(ns_line) = ns_line else {
-                    continue;
-                };
-                let line_owned = ns_line.to_string();
-                let clean = line_owned.trim();
-                if clean.is_empty() {
-                    continue;
-                }
-
-                if !out.is_empty() {
-                    out.push('\n');
-                    total_chars += 1;
-                }
-                let remaining = MAX_OCR_TEXT_CHARS.saturating_sub(total_chars);
-                if remaining == 0 {
-                    break;
-                }
-                let (slice, truncated) = truncate_char_boundary(clean, remaining);
-                out.push_str(slice);
-                total_chars += slice.chars().count();
-                if truncated || total_chars >= MAX_OCR_TEXT_CHARS {
-                    break;
-                }
-            }
-
-            Ok(out)
-        })
-    }
-
-    pub(super) fn extract_pdf_pages_macos(
-        path: &Path,
-        start_page: usize,
-        max_pages: usize,
-    ) -> Result<PdfExtractResult, String> {
-        autoreleasepool(|_| {
-            let file_url = make_file_nsurl(path)?;
-            let doc_cls = AnyClass::get(c"PDFDocument")
-                .ok_or_else(|| "Không nạp được lớp PDFDocument của Apple PDFKit".to_string())?;
-            let doc_alloc: Allocated<AnyObject> = unsafe { msg_send![doc_cls, alloc] };
-            let doc: Option<Retained<AnyObject>> =
-                unsafe { msg_send![doc_alloc, initWithURL: &*file_url] };
-            let doc = doc.ok_or_else(|| {
-                "Không đọc được cấu trúc tệp PDF (tệp bị hỏng hoặc được bảo vệ bằng mật khẩu)"
-                    .to_string()
-            })?;
-
-            let total_pages: usize = unsafe { msg_send![&doc, pageCount] };
-            if total_pages == 0 {
-                return Ok(PdfExtractResult {
-                    total_pages: 0,
-                    start_page: 1,
-                    end_page: 0,
-                    text: String::new(),
+                // SAFETY: Vision trả boundingBox hợp lệ cho observation đã hoàn tất.
+                let rect = unsafe { obs.boundingBox() };
+                let bbox = vision_rect_to_top_left(
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                );
+                let confidence = candidate.confidence();
+                lines.push(OcrLine {
+                    text,
+                    bbox_norm: bbox,
+                    confidence,
                 });
             }
-            if start_page > total_pages {
-                return Ok(PdfExtractResult {
-                    total_pages,
-                    start_page,
-                    end_page: total_pages,
-                    text: format!(
-                        "(Trang yêu cầu {start_page} vượt quá tổng số {total_pages} trang của PDF)"
-                    ),
-                });
-            }
-
-            let target_end = start_page.saturating_add(max_pages - 1).min(total_pages);
-            let mut actual_end = start_page;
-            let mut out = String::new();
-            let mut total_chars = 0usize;
-            let mut was_truncated = false;
-
-            for page_num in start_page..=target_end {
-                // Pool con theo từng trang để giải phóng cache PDFPage ngay sau mỗi vòng lặp.
-                let page_text = autoreleasepool(|_| -> String {
-                    let page: Option<Retained<AnyObject>> =
-                        unsafe { msg_send![&doc, pageAtIndex: page_num - 1] };
-                    let Some(page) = page else {
-                        return String::new();
-                    };
-                    let ns_str: Option<Retained<NSString>> = unsafe { msg_send![&page, string] };
-                    ns_str.map(|s| s.to_string()).unwrap_or_default()
-                });
-
-                actual_end = page_num;
-                let header = format!("--- Trang {page_num}/{total_pages} ---\n");
-                let body = page_text.trim();
-
-                let mut chunk = String::with_capacity(header.len() + body.len() + 2);
-                if !out.is_empty() {
-                    chunk.push('\n');
-                }
-                chunk.push_str(&header);
-                chunk.push_str(body);
-                chunk.push('\n');
-
-                let remaining = MAX_PDF_TEXT_CHARS.saturating_sub(total_chars);
-                if remaining == 0 {
-                    was_truncated = true;
-                    break;
-                }
-                let (slice, truncated) = truncate_char_boundary(&chunk, remaining);
-                out.push_str(slice);
-                total_chars += slice.chars().count();
-                if truncated {
-                    was_truncated = true;
-                    break;
-                }
-            }
-
-            if was_truncated {
-                // Đảm bảo tổng độ dài sau khi gắn thông báo cắt bớt không vượt ngưỡng MAX_PDF_TEXT_CHARS.
-                let notice_chars = PDF_TRUNCATION_NOTICE.chars().count();
-                let keep_chars = MAX_PDF_TEXT_CHARS.saturating_sub(notice_chars);
-                let (trimmed, _) = truncate_char_boundary(&out, keep_chars);
-                let mut capped = trimmed.to_string();
-                capped.push_str(PDF_TRUNCATION_NOTICE);
-                out = capped;
-            }
-
-            Ok(PdfExtractResult {
-                total_pages,
-                start_page,
-                end_page: actual_end,
-                text: out,
-            })
-        })
-    }
+        }
+        Ok(lines)
+    })
 }
 
 // ---------------------------------------------------------------------------
-// Pure Rust PDF fallback cho Linux / Windows (và bật khi chạy unit test)
+// Linux/Windows: PP-OCRv5 Mobile bằng tract-onnx
 // ---------------------------------------------------------------------------
 
-#[cfg(any(not(target_os = "macos"), test))]
-mod fallback_pdf {
-    use std::collections::HashMap;
-    use std::fs::File;
-    use std::io::Read;
-    use std::path::Path;
+#[cfg(not(target_os = "macos"))]
+fn load_static_onnx(
+    path: &std::path::Path,
+    shape: &[usize],
+) -> Result<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>, String> {
+    use tract_onnx::prelude::*;
+    let onnx = tract_onnx::onnx();
+    let mut proto = onnx
+        .proto_model_for_path(path)
+        .map_err(|e| format!("đọc ONNX {}: {e}", path.display()))?;
+    // BẮT BUỘC xoá value_info symbolic do PaddlePaddle xuất ra để
+    // tract suy luận concrete shape sạch qua node Resize/Conv.
+    if let Some(g) = proto.graph.as_mut() {
+        g.value_info.clear();
+    }
+    onnx.with_ignore_output_shapes(true)
+        .model_for_proto_model(&proto)
+        .map_err(|e| format!("parse ONNX {}: {e}", path.display()))?
+        .with_input_fact(0, f32::fact(shape).into())
+        .map_err(|e| format!("input fact {}: {e}", path.display()))?
+        .into_optimized()
+        .map_err(|e| format!("tối ưu ONNX {}: {e}", path.display()))?
+        .into_runnable()
+        .map_err(|e| format!("biên dịch ONNX {}: {e}", path.display()))
+}
 
-    use super::{
-        truncate_char_boundary, PdfExtractResult, MAX_PDF_FILE_BYTES, MAX_PDF_TEXT_CHARS,
-        PDF_TRUNCATION_NOTICE,
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+struct OcrRuntimeCache {
+    det_640: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
+    det_960: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
+    /// Rec model theo (gói, bề ngang bucket) — tối đa vài gói trong RAM.
+    rec_models: std::collections::HashMap<
+        (OcrLangPack, usize),
+        std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+    >,
+    /// Character dict đã parse theo gói.
+    chars_by_pack: std::collections::HashMap<OcrLangPack, Vec<String>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn runtime_cache() -> &'static std::sync::Mutex<OcrRuntimeCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<OcrRuntimeCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(OcrRuntimeCache::default()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn det_model(size: usize) -> Result<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>, String> {
+    let mut g = runtime_cache()
+        .lock()
+        .map_err(|e| format!("Khoá cache OCR bị lỗi: {e}"))?;
+    let slot = if size <= 640 {
+        &mut g.det_640
+    } else {
+        &mut g.det_960
+    };
+    if let Some(m) = slot.as_ref() {
+        return Ok(std::sync::Arc::clone(m));
+    }
+    let path = model_dir().join(DET_FILE);
+    let model = load_static_onnx(&path, &[1, 3, size, size])?;
+    *slot = Some(std::sync::Arc::clone(&model));
+    Ok(model)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rec_model(
+    pack: OcrLangPack,
+    bucket_w: usize,
+) -> Result<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>, String> {
+    let mut g = runtime_cache()
+        .lock()
+        .map_err(|e| format!("Khoá cache OCR bị lỗi: {e}"))?;
+    if let Some(m) = g.rec_models.get(&(pack, bucket_w)) {
+        return Ok(std::sync::Arc::clone(m));
+    }
+    let path = model_dir().join(rec_model_file(pack).name);
+    let model = load_static_onnx(&path, &[1, 3, 48, bucket_w])?;
+    g.rec_models
+        .insert((pack, bucket_w), std::sync::Arc::clone(&model));
+    Ok(model)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ocr_chars(pack: OcrLangPack) -> Result<Vec<String>, String> {
+    let mut g = runtime_cache()
+        .lock()
+        .map_err(|e| format!("Khoá cache OCR bị lỗi: {e}"))?;
+    if let Some(chars) = g.chars_by_pack.get(&pack) {
+        return Ok(chars.clone());
+    }
+    let path = model_dir().join(dict_model_file(pack).name);
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Không đọc được {}: {e}", path.display()))?;
+    let chars = if pack == OcrLangPack::ViLatin {
+        parse_vi_dict(&content)
+    } else {
+        parse_paddle_yml_dict(&content)
+    };
+    g.chars_by_pack.insert(pack, chars.clone());
+    Ok(chars)
+}
+
+/// Tiền xử lý Detector: letterbox cạnh dài về `size`, BGR + chuẩn hoá
+/// ImageNet, vùng pad phải/dưới = 0.0. Trả về `(data, valid_w, valid_h, scale)`.
+#[cfg(not(target_os = "macos"))]
+fn det_preprocess(
+    rgba: &image::RgbaImage,
+    size: usize,
+) -> (Vec<f32>, usize, usize, f32) {
+    let (w, h) = (rgba.width().max(1) as f32, rgba.height().max(1) as f32);
+    let scale = size as f32 / w.max(h);
+    let nw = ((w * scale).round() as usize).clamp(1, size);
+    let nh = ((h * scale).round() as usize).clamp(1, size);
+    let resized = image::imageops::resize(rgba, nw as u32, nh as u32, image::imageops::FilterType::Triangle);
+    const MEAN: [f32; 3] = [0.485, 0.456, 0.406]; // R, G, B
+    const STD: [f32; 3] = [0.229, 0.224, 0.225];
+    let plane = size * size;
+    let mut data = vec![0.0f32; 3 * plane];
+    for y in 0..nh {
+        for x in 0..nw {
+            let [r, gch, b, _] = resized.get_pixel(x as u32, y as u32).0;
+            let rgb = [r, gch, b];
+            // Kênh BGR: c0=B(mean .485/.229), c1=G(.456/.224), c2=R(.406/.225)
+            let vals = [
+                (rgb[2] as f32 / 255.0 - MEAN[0]) / STD[0],
+                (rgb[1] as f32 / 255.0 - MEAN[1]) / STD[1],
+                (rgb[0] as f32 / 255.0 - MEAN[2]) / STD[2],
+            ];
+            for (c, v) in vals.iter().enumerate() {
+                data[c * plane + y * size + x] = *v;
+            }
+        }
+    }
+    (data, nw, nh, scale)
+}
+
+/// Chạy pass Detector, trả hộp pixel gốc `(x0, y0, x1, y1)`.
+#[cfg(not(target_os = "macos"))]
+fn det_run(
+    rgba: &image::RgbaImage,
+    size: usize,
+    box_thresh: f32,
+) -> Result<Vec<(f32, f32, f32, f32)>, String> {
+    use tract_onnx::prelude::*;
+    let model = det_model(size)?;
+    let (data, valid_w, valid_h, scale) = det_preprocess(rgba, size);
+    let input = tract_onnx::prelude::Tensor::from_shape(&[1, 3, size, size], &data)
+        .map_err(|e| format!("Đóng gói tensor detector: {e}"))?;
+    let outputs = model
+        .run(tvec![input.into_tvalue()])
+        .map_err(|e| format!("Chạy detector OCR: {e}"))?;
+    let out = outputs
+        .first()
+        .ok_or_else(|| "Detector OCR không trả kết quả".to_string())?;
+    let view = out
+        .try_as_plain_ram()
+        .map_err(|e| format!("Đọc kết quả detector: {e}"))?;
+    let shape = view.shape().to_vec();
+    let probs: &[f32] = view
+        .as_slice::<f32>()
+        .map_err(|e| format!("Đọc kết quả detector: {e}"))?;
+    let (stride_w, map_h) = if shape.len() >= 4 {
+        (shape[3], shape[2])
+    } else {
+        (size, size)
+    };
+    Ok(db_extract_boxes(
+        probs,
+        stride_w,
+        valid_w.min(stride_w),
+        valid_h.min(map_h),
+        scale,
+        0.30,
+        box_thresh,
+    ))
+}
+
+/// Sắp xếp hộp pixel trên→dưới, trái→phải trong cùng hàng (giao dọc > 50%).
+#[cfg(not(target_os = "macos"))]
+fn sort_pixel_boxes(boxes: &mut Vec<(f32, f32, f32, f32)>) {
+    boxes.sort_by(|a, b| {
+        a.1.partial_cmp(&b.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let sorted = std::mem::take(boxes);
+    let mut rows: Vec<Vec<(f32, f32, f32, f32)>> = Vec::new();
+    for b in sorted {
+        let same = rows.iter_mut().find(|r: &&mut Vec<(f32, f32, f32, f32)>| {
+            let Some(f) = r.first() else { return false };
+            let overlap = (f.3.min(b.3) - f.1.max(b.1)).max(0.0);
+            let min_h = (f.3 - f.1).min(b.3 - b.1);
+            (min_h > 0.0 && overlap > 0.5 * min_h) || (f.1 - b.1).abs() < 12.0
+        });
+        match same {
+            Some(row) => row.push(b),
+            None => rows.push(vec![b]),
+        }
+    }
+    for row in &mut rows {
+        row.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    rows.sort_by(|a, b| {
+        let ya = a.first().map(|x| x.1).unwrap_or(0.0);
+        let yb = b.first().map(|x| x.1).unwrap_or(0.0);
+        ya.partial_cmp(&yb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for row in rows {
+        boxes.extend(row);
+    }
+}
+
+/// Nhận dạng một hộp văn bản bằng rec model + CTC. `None` nếu hộp rỗng/lỗi.
+#[cfg(not(target_os = "macos"))]
+fn recognize_box(
+    rgba: &image::RgbaImage,
+    bbox: (f32, f32, f32, f32),
+    chars: &[String],
+    pack: OcrLangPack,
+) -> Option<(String, f32)> {
+    use tract_onnx::prelude::*;
+    let (img_w, img_h) = (rgba.width() as i32, rgba.height() as i32);
+    let x0 = (bbox.0.round() as i32).clamp(0, img_w.saturating_sub(1));
+    let y0 = (bbox.1.round() as i32).clamp(0, img_h.saturating_sub(1));
+    let x1 = (bbox.2.round() as i32).clamp(x0 + 1, img_w);
+    let y1 = (bbox.3.round() as i32).clamp(y0 + 1, img_h);
+    let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    if bw == 0 || bh == 0 {
+        return None;
+    }
+    let crop = image::imageops::crop_imm(rgba, x0 as u32, y0 as u32, bw, bh).to_image();
+    // Hộp dọc cao: xoay 90° ngược chiều kim đồng hồ (rotate270 trong image crate).
+    let crop = if bh as f32 / bw.max(1) as f32 >= 1.5 {
+        image::imageops::rotate270(&crop)
+    } else {
+        crop
+    };
+    let (cw, ch) = (crop.width().max(1), crop.height().max(1));
+    let rw_raw = ((48.0 * cw as f32 / ch as f32).ceil() as u32).clamp(1, 1280);
+    let bucket_w: usize = [320usize, 640, 1280]
+        .into_iter()
+        .find(|&b| rw_raw as usize <= b)
+        .unwrap_or(1280);
+    let resized =
+        image::imageops::resize(&crop, rw_raw, 48, image::imageops::FilterType::Triangle);
+    let plane = 48 * bucket_w;
+    let mut data = vec![0.0f32; 3 * plane];
+    for y in 0..48usize {
+        for x in 0..rw_raw as usize {
+            let px = resized.get_pixel(x as u32, y as u32).0;
+            // Kênh BGR, (ch/255 - 0.5) / 0.5; pad phải = 0.0.
+            let vals = [
+                (px[2] as f32 / 255.0 - 0.5) / 0.5,
+                (px[1] as f32 / 255.0 - 0.5) / 0.5,
+                (px[0] as f32 / 255.0 - 0.5) / 0.5,
+            ];
+            for (c, v) in vals.iter().enumerate() {
+                data[c * plane + y * bucket_w + x] = *v;
+            }
+        }
+    }
+    let model = rec_model(pack, bucket_w).ok()?;
+    let input = tract_onnx::prelude::Tensor::from_shape(&[1, 3, 48, bucket_w], &data).ok()?;
+    let outputs = model.run(tvec![input.into_tvalue()]).ok()?;
+    let out = outputs.first()?;
+    let view = out.try_as_plain_ram().ok()?;
+    let shape = view.shape().to_vec();
+    let probs: &[f32] = view.as_slice::<f32>().ok()?;
+    let (steps, classes) = if shape.len() >= 3 {
+        (shape[1], shape[2])
+    } else {
+        return None;
+    };
+    Some(ctc_greedy_decode(probs, steps, classes, chars))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn recognize_boxes_with_pack(
+    rgba: &image::RgbaImage,
+    boxes: &[(f32, f32, f32, f32)],
+    pack: OcrLangPack,
+) -> Result<Vec<OcrLine>, String> {
+    let chars = ocr_chars(pack)?;
+    let (img_w, img_h) = (rgba.width().max(1) as f32, rgba.height().max(1) as f32);
+    let mut lines: Vec<OcrLine> = Vec::new();
+    for &bbox in boxes {
+        let Some((text, confidence)) = recognize_box(rgba, bbox, &chars, pack) else {
+            continue;
+        };
+        if text.trim().is_empty() || confidence < 0.45 {
+            continue;
+        }
+        let (x0, y0, x1, y1) = bbox;
+        lines.push(OcrLine {
+            text: text.trim().to_string(),
+            bbox_norm: (
+                (x0 / img_w).clamp(0.0, 1.0),
+                (y0 / img_h).clamp(0.0, 1.0),
+                ((x1 - x0) / img_w).clamp(0.0, 1.0),
+                ((y1 - y0) / img_h).clamp(0.0, 1.0),
+            ),
+            confidence,
+        });
+    }
+    Ok(lines)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ocr_lines_score(lines: &[OcrLine]) -> (f32, f32) {
+    let score: f32 = lines.iter().map(|l| l.confidence).sum();
+    let avg = if lines.is_empty() {
+        0.0
+    } else {
+        score / lines.len() as f32
+    };
+    (score, avg)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+fn recognize_onnx(rgba: &image::RgbaImage, started: Instant) -> Result<OcrResult, String> {
+    recognize_onnx_with_lang(rgba, started, OcrLangChoice::Auto)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn recognize_onnx_with_lang(
+    rgba: &image::RgbaImage,
+    started: Instant,
+    choice: OcrLangChoice,
+) -> Result<OcrResult, String> {
+    if !matches!(capability(), OcrCapability::Ready { .. }) {
+        return Err("Chưa tải mô hình OCR — hãy tải trong Cài đặt > Chụp & OCR".to_string());
+    }
+    // Detector chạy ĐÚNG 1 LẦN cho mọi chế độ ngôn ngữ.
+    let mut boxes = det_run(rgba, 960, 0.50)?;
+    sort_pixel_boxes(&mut boxes);
+    let box_count = boxes.len();
+    let installed = installed_packs();
+
+    let (pack, mut lines) = match choice {
+        OcrLangChoice::Pack(p) => {
+            if !is_pack_installed(p) {
+                return Err(format!(
+                    "Chưa tải gói ngôn ngữ {} — hãy tải trong Cài đặt > Chụp & OCR",
+                    p.full_label(false)
+                ));
+            }
+            (p, recognize_boxes_with_pack(rgba, &boxes, p)?)
+        }
+        OcrLangChoice::Auto => {
+            let Some(first) = installed.first().copied() else {
+                return Err(
+                    "Chưa tải mô hình OCR — hãy tải trong Cài đặt > Chụp & OCR".to_string(),
+                );
+            };
+            let mut best_pack = first;
+            let mut best_lines = recognize_boxes_with_pack(rgba, &boxes, first)?;
+            let (mut best_score, avg_conf) = ocr_lines_score(&best_lines);
+            if installed.len() > 1
+                && (best_lines.len() * 4 < box_count * 3 || avg_conf < 0.78)
+            {
+                for &other in installed.iter().skip(1) {
+                    let other_lines = recognize_boxes_with_pack(rgba, &boxes, other)?;
+                    let (score, _) = ocr_lines_score(&other_lines);
+                    if score > best_score {
+                        best_score = score;
+                        best_pack = other;
+                        best_lines = other_lines;
+                    }
+                }
+            }
+            (best_pack, best_lines)
+        }
     };
 
-    /// Giới hạn bộ đệm giải nén mỗi content stream PDF (2 MB) chống decompression bomb.
-    const MAX_DECOMPRESSED_STREAM_BYTES: usize = 2 * 1024 * 1024;
-
-    struct RawPdfObject<'a> {
-        body: &'a [u8],
-        stream: Option<(&'a [u8], bool)>, // (stream_bytes, is_flate)
-    }
-
-    pub(super) fn extract_pdf_pages_pure_rust(
-        path: &Path,
-        start_page: usize,
-        max_pages: usize,
-    ) -> Result<PdfExtractResult, String> {
-        let file = File::open(path).map_err(|e| format!("Không mở được tệp PDF: {e}"))?;
-        let mut raw = Vec::new();
-        file.take(MAX_PDF_FILE_BYTES + 1)
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("Lỗi đọc tệp PDF: {e}"))?;
-        if raw.len() as u64 > MAX_PDF_FILE_BYTES {
-            return Err("Tệp PDF vượt quá giới hạn 32 MB".into());
-        }
-        extract_pdf_bytes_pure_rust(&raw, start_page, max_pages)
-    }
-
-    pub(super) fn extract_pdf_bytes_pure_rust(
-        raw: &[u8],
-        start_page: usize,
-        max_pages: usize,
-    ) -> Result<PdfExtractResult, String> {
-        if !raw.windows(5).take(1024).any(|w| w == b"%PDF-") {
-            return Err("Tệp không có chữ ký tiêu đề %PDF- hợp lệ".into());
-        }
-
-        let objects = index_pdf_objects(raw);
-        let mut page_content_refs: Vec<Vec<u32>> = Vec::new();
-        let mut ordered_ids: Vec<u32> = objects.keys().copied().collect();
-        ordered_ids.sort_unstable();
-
-        for &obj_id in &ordered_ids {
-            let Some(obj) = objects.get(&obj_id) else {
-                continue;
-            };
-            let dict_slice = dict_head_before_stream(obj.body);
-            if is_pdf_page_dict(dict_slice) {
-                let mut refs = parse_contents_refs(dict_slice);
-                if refs.is_empty() && obj.stream.is_some() {
-                    refs.push(obj_id);
-                }
-                page_content_refs.push(refs);
-            }
-        }
-
-        // Fallback cho PDF tuyến tính / nén bảng đối tượng: quét các stream có toán tử văn bản BT..ET.
-        if page_content_refs.is_empty() {
-            for &obj_id in &ordered_ids {
-                if let Some(obj) = objects.get(&obj_id) {
-                    if obj.stream.is_some() && !contains_token(dict_head_before_stream(obj.body), b"/Subtype") {
-                        page_content_refs.push(vec![obj_id]);
-                    }
-                }
-            }
-        }
-
-        let total_pages = page_content_refs.len();
-        if total_pages == 0 {
-            return Ok(PdfExtractResult {
-                total_pages: 0,
-                start_page: 1,
-                end_page: 0,
-                text: String::new(),
-            });
-        }
-        if start_page > total_pages {
-            return Ok(PdfExtractResult {
-                total_pages,
-                start_page,
-                end_page: total_pages,
-                text: format!(
-                    "(Trang yêu cầu {start_page} vượt quá tổng số {total_pages} trang của PDF)"
-                ),
-            });
-        }
-
-        let target_end = start_page.saturating_add(max_pages - 1).min(total_pages);
-        let mut actual_end = start_page;
-        let mut out = String::new();
-        let mut total_chars = 0usize;
-        let mut was_truncated = false;
-
-        for page_num in start_page..=target_end {
-            actual_end = page_num;
-            let mut page_text = String::new();
-            for &cid in &page_content_refs[page_num - 1] {
-                if page_text.len() >= MAX_PDF_TEXT_CHARS.saturating_mul(4) {
-                    break;
-                }
-                if let Some(cobj) = objects.get(&cid) {
-                    if let Some((stream_bytes, is_flate)) = cobj.stream {
-                        let decoded_cow: Option<Vec<u8>> = if is_flate {
-                            inflate_zlib_or_deflate(stream_bytes, MAX_DECOMPRESSED_STREAM_BYTES)
-                        } else {
-                            None
-                        };
-                        let content = match (&decoded_cow, is_flate) {
-                            (Some(buf), true) => buf.as_slice(),
-                            (None, true) => continue,
-                            (_, false) => stream_bytes,
-                        };
-                        let piece = extract_text_operators(content);
-                        if !piece.trim().is_empty() {
-                            if !page_text.is_empty() && !page_text.ends_with('\n') {
-                                page_text.push('\n');
-                            }
-                            page_text.push_str(piece.trim());
-                        }
-                    }
-                }
-            }
-
-            let header = format!("--- Trang {page_num}/{total_pages} ---\n");
-            let mut chunk = String::with_capacity(header.len() + page_text.len() + 2);
-            if !out.is_empty() {
-                chunk.push('\n');
-            }
-            chunk.push_str(&header);
-            chunk.push_str(page_text.trim());
-            chunk.push('\n');
-
-            let remaining = MAX_PDF_TEXT_CHARS.saturating_sub(total_chars);
-            if remaining == 0 {
-                was_truncated = true;
-                break;
-            }
-            let (slice, truncated) = truncate_char_boundary(&chunk, remaining);
-            out.push_str(slice);
-            total_chars += slice.chars().count();
-            if truncated {
-                was_truncated = true;
-                break;
-            }
-        }
-
-        if was_truncated {
-            let notice_chars = PDF_TRUNCATION_NOTICE.chars().count();
-            let keep_chars = MAX_PDF_TEXT_CHARS.saturating_sub(notice_chars);
-            let (trimmed, _) = truncate_char_boundary(&out, keep_chars);
-            let mut capped = trimmed.to_string();
-            capped.push_str(PDF_TRUNCATION_NOTICE);
-            out = capped;
-        }
-
-        Ok(PdfExtractResult {
-            total_pages,
-            start_page,
-            end_page: actual_end,
-            text: out,
-        })
-    }
-
-    fn is_pdf_delim(b: u8) -> bool {
-        b.is_ascii_whitespace() || matches!(b, b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'%')
-    }
-
-    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        if needle.is_empty() || haystack.len() < needle.len() {
-            return None;
-        }
-        haystack.windows(needle.len()).position(|w| w == needle)
-    }
-
-    fn contains_token(haystack: &[u8], token: &[u8]) -> bool {
-        let mut offset = 0usize;
-        while let Some(rel) = find_subslice(&haystack[offset..], token) {
-            let pos = offset + rel;
-            let after = pos + token.len();
-            if after == haystack.len() || is_pdf_delim(haystack[after]) {
-                return true;
-            }
-            offset = pos + 1;
-        }
-        false
-    }
-
-    fn dict_head_before_stream(body: &[u8]) -> &[u8] {
-        if let Some(pos) = find_subslice(body, b"stream") {
-            &body[..pos]
-        } else {
-            body
-        }
-    }
-
-    /// Phân biệt `/Type /Page` (trang đơn) với `/Type /Pages` (nút cây trang).
-    fn is_pdf_page_dict(dict: &[u8]) -> bool {
-        let mut i = 0usize;
-        while let Some(rel) = find_subslice(&dict[i..], b"/Type") {
-            let mut p = i + rel + 5;
-            while p < dict.len() && dict[p].is_ascii_whitespace() {
-                p += 1;
-            }
-            if dict.get(p..p + 5) == Some(b"/Page") {
-                let next = p + 5;
-                if next == dict.len() || is_pdf_delim(dict[next]) {
-                    return true;
-                }
-            }
-            i += rel + 5;
-        }
-        false
-    }
-
-    /// Đọc `/Contents 4 0 R` hoặc `/Contents [ 4 0 R 5 0 R ]`.
-    fn parse_contents_refs(dict: &[u8]) -> Vec<u32> {
-        let mut refs = Vec::new();
-        let Some(pos) = find_subslice(dict, b"/Contents") else {
-            return refs;
-        };
-        let mut p = pos + 9;
-        while p < dict.len() && dict[p].is_ascii_whitespace() {
-            p += 1;
-        }
-        if p >= dict.len() {
-            return refs;
-        }
-        let slice = if dict[p] == b'[' {
-            let start = p + 1;
-            let end = dict[start..]
-                .iter()
-                .position(|&b| b == b']')
-                .map(|e| start + e)
-                .unwrap_or(dict.len());
-            &dict[start..end]
-        } else {
-            &dict[p..]
-        };
-
-        // Thu thập bộ ba `<obj> <gen> R`.
-        let mut tokens = slice
-            .split(|b: &u8| b.is_ascii_whitespace() || matches!(*b, b'<' | b'>' | b'/'))
-            .filter(|t| !t.is_empty());
-
-        if dict[p] == b'[' {
-            let all: Vec<&[u8]> = tokens.collect();
-            let mut idx = 0usize;
-            while idx + 2 < all.len() {
-                if all[idx + 2] == b"R" {
-                    if let (Some(obj_id), Some(_gen)) =
-                        (parse_ascii_u32(all[idx]), parse_ascii_u32(all[idx + 1]))
-                    {
-                        refs.push(obj_id);
-                        if refs.len() >= 32 {
-                            break;
-                        }
-                        idx += 3;
-                        continue;
-                    }
-                }
-                idx += 1;
-            }
-        } else if let (Some(t1), Some(t2), Some(t3)) = (tokens.next(), tokens.next(), tokens.next())
-        {
-            if t3 == b"R" {
-                if let (Some(obj_id), Some(_)) = (parse_ascii_u32(t1), parse_ascii_u32(t2)) {
-                    refs.push(obj_id);
-                }
-            }
-        }
-        refs
-    }
-
-    fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
-        if bytes.is_empty() || bytes.len() > 10 || !bytes.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        std::str::from_utf8(bytes).ok()?.parse::<u32>().ok()
-    }
-
-    /// Lập chỉ mục các đối tượng `N G obj ... endobj` mà không sao chép dữ liệu stream.
-    fn index_pdf_objects(raw: &[u8]) -> HashMap<u32, RawPdfObject<'_>> {
-        let mut map = HashMap::new();
-        let mut i = 0usize;
-        let len = raw.len();
-
-        while i < len {
-            while i < len && !raw[i].is_ascii_digit() {
-                // Bỏ qua dòng comment `%...`
-                if raw[i] == b'%' {
-                    while i < len && raw[i] != b'\n' && raw[i] != b'\r' {
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if i >= len {
-                break;
-            }
-            let prev_ok = i == 0 || is_pdf_delim(raw[i - 1]);
-            let num_start = i;
-            while i < len && raw[i].is_ascii_digit() {
-                i += 1;
-            }
-            if !prev_ok {
-                continue;
-            }
-            let Some(obj_id) = parse_ascii_u32(&raw[num_start..i]) else {
-                continue;
-            };
-
-            let ws1 = i;
-            while i < len && (raw[i] == b' ' || raw[i] == b'\t' || raw[i] == b'\r' || raw[i] == b'\n') {
-                i += 1;
-            }
-            if i == ws1 || i >= len || !raw[i].is_ascii_digit() {
-                continue;
-            }
-            let gen_start = i;
-            while i < len && raw[i].is_ascii_digit() {
-                i += 1;
-            }
-            if parse_ascii_u32(&raw[gen_start..i]).is_none() {
-                continue;
-            }
-            let ws2 = i;
-            while i < len && (raw[i] == b' ' || raw[i] == b'\t' || raw[i] == b'\r' || raw[i] == b'\n') {
-                i += 1;
-            }
-            if i == ws2 || raw.get(i..i + 3) != Some(b"obj") {
-                continue;
-            }
-            let after_obj = i + 3;
-            if after_obj < len && !is_pdf_delim(raw[after_obj]) {
-                continue;
-            }
-
-            let body_start = after_obj;
-            let Some(end_rel) = find_subslice(&raw[body_start..], b"endobj") else {
-                break;
-            };
-            let body = &raw[body_start..body_start + end_rel];
-            let stream = extract_stream_slice(body);
-            map.insert(obj_id, RawPdfObject { body, stream });
-            i = body_start + end_rel + 6;
-        }
-        map
-    }
-
-    fn extract_stream_slice(body: &[u8]) -> Option<(&[u8], bool)> {
-        let mut search_from = 0usize;
-        while let Some(rel) = find_subslice(&body[search_from..], b"stream") {
-            let pos = search_from + rel;
-            if pos >= 3 && &body[pos - 3..pos] == b"end" {
-                search_from = pos + 6;
-                continue;
-            }
-            let mut data_start = pos + 6;
-            if body.get(data_start) == Some(&b'\r') && body.get(data_start + 1) == Some(&b'\n') {
-                data_start += 2;
-            } else if matches!(body.get(data_start), Some(b'\n' | b'\r')) {
-                data_start += 1;
-            } else {
-                search_from = pos + 6;
-                continue;
-            }
-
-            let end_rel = find_subslice(&body[data_start..], b"endstream")?;
-            let mut data_end = data_start + end_rel;
-            if data_end >= data_start + 2 && &body[data_end - 2..data_end] == b"\r\n" {
-                data_end -= 2;
-            } else if data_end > data_start && matches!(body[data_end - 1], b'\n' | b'\r') {
-                data_end -= 1;
-            }
-            let dict = &body[..pos];
-            let is_flate = contains_token(dict, b"/FlateDecode") || contains_token(dict, b"/Fl");
-            return Some((&body[data_start..data_end], is_flate));
-        }
-        None
-    }
-
-    // --- Trích xuất toán tử văn bản PDF (`Tj`, `TJ`, `'`, `"`, `Td`, `TD`, `T*`) ---
-
-    #[derive(Clone)]
-    enum PdfOperand {
-        Str(Vec<u8>),
-        Num(f32),
-        Array(Vec<PdfOperand>),
-    }
-
-    fn extract_text_operators(stream: &[u8]) -> String {
-        let mut out = String::new();
-        let mut operands: Vec<PdfOperand> = Vec::with_capacity(8);
-        let mut i = 0usize;
-        let len = stream.len();
-
-        while i < len {
-            let b = stream[i];
-            if b.is_ascii_whitespace() {
-                i += 1;
-                continue;
-            }
-            match b {
-                b'%' => {
-                    while i < len && stream[i] != b'\n' && stream[i] != b'\r' {
-                        i += 1;
-                    }
-                }
-                b'(' => {
-                    let (bytes, next_i) = parse_pdf_literal_string(stream, i);
-                    operands.push(PdfOperand::Str(bytes));
-                    i = next_i;
-                }
-                b'<' => {
-                    if stream.get(i + 1) == Some(&b'<') {
-                        i += 2;
-                    } else {
-                        let (bytes, next_i) = parse_pdf_hex_string(stream, i);
-                        operands.push(PdfOperand::Str(bytes));
-                        i = next_i;
-                    }
-                }
-                b'>' => {
-                    if stream.get(i + 1) == Some(&b'>') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                b'[' => {
-                    let (arr, next_i) = parse_pdf_array(stream, i);
-                    operands.push(PdfOperand::Array(arr));
-                    i = next_i;
-                }
-                b'/' => {
-                    i += 1;
-                    while i < len && !is_pdf_delim(stream[i]) {
-                        i += 1;
-                    }
-                }
-                _ => {
-                    let start = i;
-                    while i < len && !is_pdf_delim(stream[i]) {
-                        i += 1;
-                    }
-                    let tok = &stream[start..i];
-                    if let Ok(s) = std::str::from_utf8(tok) {
-                        if let Ok(num) = s.parse::<f32>() {
-                            operands.push(PdfOperand::Num(num));
-                            continue;
-                        }
-                        match s {
-                            "BT" => {
-                                operands.clear();
-                            }
-                            "ET" => {
-                                if !out.is_empty() && !out.ends_with('\n') {
-                                    out.push('\n');
-                                }
-                                operands.clear();
-                            }
-                            "Tj" => {
-                                if let Some(PdfOperand::Str(bytes)) = operands.pop() {
-                                    append_pdf_decoded_bytes(&mut out, &bytes);
-                                }
-                                operands.clear();
-                            }
-                            "'" => {
-                                if !out.is_empty() && !out.ends_with('\n') {
-                                    out.push('\n');
-                                }
-                                if let Some(PdfOperand::Str(bytes)) = operands.pop() {
-                                    append_pdf_decoded_bytes(&mut out, &bytes);
-                                }
-                                operands.clear();
-                            }
-                            "\"" => {
-                                if !out.is_empty() && !out.ends_with('\n') {
-                                    out.push('\n');
-                                }
-                                if let Some(PdfOperand::Str(bytes)) = operands.pop() {
-                                    append_pdf_decoded_bytes(&mut out, &bytes);
-                                }
-                                operands.clear();
-                            }
-                            "TJ" => {
-                                if let Some(PdfOperand::Array(items)) = operands.pop() {
-                                    for item in items {
-                                        match item {
-                                            PdfOperand::Str(bytes) => {
-                                                append_pdf_decoded_bytes(&mut out, &bytes);
-                                            }
-                                            PdfOperand::Num(kern) if kern < -120.0 => {
-                                                if !out.ends_with(' ') && !out.ends_with('\n') {
-                                                    out.push(' ');
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                operands.clear();
-                            }
-                            "T*" => {
-                                if !out.is_empty() && !out.ends_with('\n') {
-                                    out.push('\n');
-                                }
-                                operands.clear();
-                            }
-                            "Td" | "TD" => {
-                                if operands.len() >= 2 {
-                                    if let Some(PdfOperand::Num(ty)) = operands.pop() {
-                                        if ty.abs() > 0.5 && !out.is_empty() && !out.ends_with('\n')
-                                        {
-                                            out.push('\n');
-                                        } else if !out.is_empty()
-                                            && !out.ends_with(' ')
-                                            && !out.ends_with('\n')
-                                        {
-                                            out.push(' ');
-                                        }
-                                    }
-                                }
-                                operands.clear();
-                            }
-                            _ => {
-                                operands.clear();
-                            }
-                        }
-                    } else {
-                        operands.clear();
-                    }
-                }
-            }
-        }
-
-        out
-    }
-
-    fn parse_pdf_array(stream: &[u8], start_bracket: usize) -> (Vec<PdfOperand>, usize) {
-        let mut items = Vec::new();
-        let mut i = start_bracket + 1;
-        let len = stream.len();
-        while i < len {
-            let b = stream[i];
-            if b.is_ascii_whitespace() {
-                i += 1;
-                continue;
-            }
-            match b {
-                b']' => return (items, i + 1),
-                b'(' => {
-                    let (bytes, next_i) = parse_pdf_literal_string(stream, i);
-                    items.push(PdfOperand::Str(bytes));
-                    i = next_i;
-                }
-                b'<' if stream.get(i + 1) != Some(&b'<') => {
-                    let (bytes, next_i) = parse_pdf_hex_string(stream, i);
-                    items.push(PdfOperand::Str(bytes));
-                    i = next_i;
-                }
-                _ => {
-                    let s0 = i;
-                    while i < len && !is_pdf_delim(stream[i]) {
-                        i += 1;
-                    }
-                    if i == s0 {
-                        i += 1;
-                    } else if let Ok(tok) = std::str::from_utf8(&stream[s0..i]) {
-                        if let Ok(num) = tok.parse::<f32>() {
-                            items.push(PdfOperand::Num(num));
-                        }
-                    }
-                }
-            }
-        }
-        (items, len)
-    }
-
-    fn parse_pdf_literal_string(stream: &[u8], open_paren: usize) -> (Vec<u8>, usize) {
-        let mut out = Vec::new();
-        let mut depth = 1usize;
-        let mut i = open_paren + 1;
-        let len = stream.len();
-
-        while i < len && depth > 0 {
-            let b = stream[i];
-            match b {
-                b'\\' => {
-                    i += 1;
-                    if i >= len {
-                        break;
-                    }
-                    let esc = stream[i];
-                    match esc {
-                        b'n' => {
-                            out.push(b'\n');
-                            i += 1;
-                        }
-                        b'r' => {
-                            out.push(b'\r');
-                            i += 1;
-                        }
-                        b't' => {
-                            out.push(b'\t');
-                            i += 1;
-                        }
-                        b'b' => {
-                            out.push(0x08);
-                            i += 1;
-                        }
-                        b'f' => {
-                            out.push(0x0C);
-                            i += 1;
-                        }
-                        b'\r' => {
-                            i += 1;
-                            if stream.get(i) == Some(&b'\n') {
-                                i += 1;
-                            }
-                        }
-                        b'\n' => {
-                            i += 1;
-                        }
-                        b'0'..=b'7' => {
-                            let mut val: u8 = esc - b'0';
-                            i += 1;
-                            for _ in 0..2 {
-                                if let Some(&d @ b'0'..=b'7') = stream.get(i) {
-                                    val = val.wrapping_mul(8).wrapping_add(d - b'0');
-                                    i += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            out.push(val);
-                        }
-                        other => {
-                            out.push(other);
-                            i += 1;
-                        }
-                    }
-                }
-                b'(' => {
-                    depth += 1;
-                    out.push(b'(');
-                    i += 1;
-                }
-                b')' => {
-                    depth -= 1;
-                    if depth > 0 {
-                        out.push(b')');
-                    }
-                    i += 1;
-                }
-                other => {
-                    out.push(other);
-                    i += 1;
-                }
-            }
-        }
-        (out, i)
-    }
-
-    fn parse_pdf_hex_string(stream: &[u8], open_angle: usize) -> (Vec<u8>, usize) {
-        let mut out = Vec::new();
-        let mut high: Option<u8> = None;
-        let mut i = open_angle + 1;
-        let len = stream.len();
-
-        while i < len {
-            let b = stream[i];
-            i += 1;
-            if b == b'>' {
-                break;
-            }
-            if b.is_ascii_whitespace() {
-                continue;
-            }
-            let nibble = match b {
-                b'0'..=b'9' => b - b'0',
-                b'a'..=b'f' => b - b'a' + 10,
-                b'A'..=b'F' => b - b'A' + 10,
-                _ => continue,
-            };
-            if let Some(h) = high.take() {
-                out.push((h << 4) | nibble);
-            } else {
-                high = Some(nibble);
-            }
-        }
-        if let Some(h) = high {
-            out.push(h << 4);
-        }
-        (out, i)
-    }
-
-    fn append_pdf_decoded_bytes(out: &mut String, bytes: &[u8]) {
-        if bytes.starts_with(&[0xFE, 0xFF]) {
-            let u16_iter = bytes[2..]
-                .chunks_exact(2)
-                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
-            for ch in char::decode_utf16(u16_iter) {
-                if let Ok(c) = ch {
-                    if c != '\0' {
-                        out.push(c);
-                    }
-                }
-            }
-            return;
-        }
-        if let Ok(utf8) = std::str::from_utf8(bytes) {
-            out.push_str(utf8);
-        } else {
-            for &b in bytes {
-                if b >= 0x20 || matches!(b, b'\n' | b'\t') {
-                    out.push(b as char);
-                }
-            }
-        }
-    }
-
-    // --- Bộ giải nén RFC 1950 (zlib) + RFC 1951 (DEFLATE) thuần safe Rust có giới hạn bộ nhớ ---
-
-    struct BitReader<'a> {
-        data: &'a [u8],
-        byte_pos: usize,
-        bit_buf: u32,
-        bit_cnt: u8,
-    }
-
-    impl<'a> BitReader<'a> {
-        fn new(data: &'a [u8]) -> Self {
-            Self {
-                data,
-                byte_pos: 0,
-                bit_buf: 0,
-                bit_cnt: 0,
-            }
-        }
-
-        fn ensure_bits(&mut self, n: u8) -> bool {
-            while self.bit_cnt < n {
-                let Some(&b) = self.data.get(self.byte_pos) else {
-                    return false;
-                };
-                self.byte_pos += 1;
-                self.bit_buf |= (b as u32) << self.bit_cnt;
-                self.bit_cnt += 8;
-            }
-            true
-        }
-
-        fn read_bits(&mut self, n: u8) -> Option<u32> {
-            if n == 0 {
-                return Some(0);
-            }
-            if !self.ensure_bits(n) {
-                return None;
-            }
-            let mask = (1u32 << n) - 1;
-            let val = self.bit_buf & mask;
-            self.bit_buf >>= n;
-            self.bit_cnt -= n;
-            Some(val)
-        }
-
-        fn align_byte(&mut self) {
-            self.bit_buf = 0;
-            self.bit_cnt = 0;
-        }
-
-        fn read_u16_le(&mut self) -> Option<u16> {
-            self.align_byte();
-            let lo = *self.data.get(self.byte_pos)? as u16;
-            let hi = *self.data.get(self.byte_pos + 1)? as u16;
-            self.byte_pos += 2;
-            Some(lo | (hi << 8))
-        }
-    }
-
-    struct HuffTree {
-        counts: [u16; 16],
-        symbols: Vec<u16>,
-    }
-
-    impl HuffTree {
-        fn build(lengths: &[u8]) -> Option<Self> {
-            let mut counts = [0u16; 16];
-            for &l in lengths {
-                if l as usize >= 16 {
-                    return None;
-                }
-                if l > 0 {
-                    counts[l as usize] = counts[l as usize].checked_add(1)?;
-                }
-            }
-            let mut offsets = [0u16; 16];
-            let mut total = 0u16;
-            for bits in 1..16 {
-                offsets[bits] = total;
-                total = total.checked_add(counts[bits])?;
-            }
-            let mut symbols = vec![0u16; total as usize];
-            for (sym, &l) in lengths.iter().enumerate() {
-                if l > 0 {
-                    let idx = offsets[l as usize] as usize;
-                    symbols[idx] = sym as u16;
-                    offsets[l as usize] += 1;
-                }
-            }
-            Some(Self { counts, symbols })
-        }
-
-        fn decode(&self, br: &mut BitReader<'_>) -> Option<u16> {
-            let mut code = 0i32;
-            let mut first = 0i32;
-            let mut index = 0i32;
-            for bits in 1..16 {
-                let next_bit = br.read_bits(1)? as i32;
-                code |= next_bit;
-                let count = self.counts[bits] as i32;
-                if code - count < first {
-                    let sym_idx = (index + (code - first)) as usize;
-                    return self.symbols.get(sym_idx).copied();
-                }
-                index += count;
-                first = (first + count) << 1;
-                code <<= 1;
-            }
-            None
-        }
-    }
-
-    pub(super) fn inflate_zlib_or_deflate(input: &[u8], max_out: usize) -> Option<Vec<u8>> {
-        if input.len() < 2 {
-            return None;
-        }
-        // Tự phát hiện header zlib RFC 1950 (CMF/FLG chia hết cho 31, CM=8).
-        let start = if (input[0] & 0x0F) == 8
-            && ((input[0] >> 4) <= 7)
-            && (((input[0] as u16) << 8 | input[1] as u16) % 31 == 0)
-        {
-            if (input[1] & 0x20) != 0 {
-                6 // FDICT 4 byte
-            } else {
-                2
-            }
-        } else {
-            0
-        };
-        if start >= input.len() {
-            return None;
-        }
-        inflate_raw_deflate(&input[start..], max_out)
-    }
-
-    fn inflate_raw_deflate(deflate: &[u8], max_out: usize) -> Option<Vec<u8>> {
-        const LEN_BASE: [u16; 29] = [
-            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
-            115, 131, 163, 195, 227, 258,
-        ];
-        const LEN_EXTRA: [u8; 29] = [
-            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-        ];
-        const DIST_BASE: [u16; 30] = [
-            1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
-            1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-        ];
-        const DIST_EXTRA: [u8; 30] = [
-            0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12,
-            12, 13, 13,
-        ];
-        const CL_ORDER: [usize; 19] = [
-            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-        ];
-
-        let mut br = BitReader::new(deflate);
-        let mut out = Vec::with_capacity(deflate.len().saturating_mul(2).min(64 * 1024));
-
-        loop {
-            let bfinal = br.read_bits(1)?;
-            let btype = br.read_bits(2)?;
-
-            match btype {
-                0 => {
-                    let len = br.read_u16_le()? as usize;
-                    let nlen = br.read_u16_le()?;
-                    if (len as u16) != !nlen {
-                        return None;
-                    }
-                    if out.len().saturating_add(len) > max_out {
-                        return None;
-                    }
-                    let end = br.byte_pos.checked_add(len)?;
-                    let slice = deflate.get(br.byte_pos..end)?;
-                    out.extend_from_slice(slice);
-                    br.byte_pos = end;
-                }
-                1 | 2 => {
-                    let (lit_tree, dist_tree) = if btype == 1 {
-                        let mut lit_lens = [0u8; 288];
-                        lit_lens[0..144].fill(8);
-                        lit_lens[144..256].fill(9);
-                        lit_lens[256..280].fill(7);
-                        lit_lens[280..288].fill(8);
-                        let dist_lens = [5u8; 32];
-                        (HuffTree::build(&lit_lens)?, HuffTree::build(&dist_lens)?)
-                    } else {
-                        let hlit = br.read_bits(5)? as usize + 257;
-                        let hdist = br.read_bits(5)? as usize + 1;
-                        let hclen = br.read_bits(4)? as usize + 4;
-                        if hlit > 286 || hdist > 30 {
-                            return None;
-                        }
-                        let mut cl_lens = [0u8; 19];
-                        for &ord in CL_ORDER.iter().take(hclen) {
-                            cl_lens[ord] = br.read_bits(3)? as u8;
-                        }
-                        let cl_tree = HuffTree::build(&cl_lens)?;
-                        let total_codes = hlit + hdist;
-                        let mut lengths = Vec::with_capacity(total_codes);
-                        while lengths.len() < total_codes {
-                            let sym = cl_tree.decode(&mut br)?;
-                            match sym {
-                                0..=15 => lengths.push(sym as u8),
-                                16 => {
-                                    let prev = *lengths.last()?;
-                                    let rep = br.read_bits(2)? as usize + 3;
-                                    if lengths.len() + rep > total_codes {
-                                        return None;
-                                    }
-                                    lengths.resize(lengths.len() + rep, prev);
-                                }
-                                17 => {
-                                    let rep = br.read_bits(3)? as usize + 3;
-                                    if lengths.len() + rep > total_codes {
-                                        return None;
-                                    }
-                                    lengths.resize(lengths.len() + rep, 0);
-                                }
-                                18 => {
-                                    let rep = br.read_bits(7)? as usize + 11;
-                                    if lengths.len() + rep > total_codes {
-                                        return None;
-                                    }
-                                    lengths.resize(lengths.len() + rep, 0);
-                                }
-                                _ => return None,
-                            }
-                        }
-                        (
-                            HuffTree::build(&lengths[..hlit])?,
-                            HuffTree::build(&lengths[hlit..])?,
-                        )
-                    };
-
-                    loop {
-                        let sym = lit_tree.decode(&mut br)?;
-                        if sym < 256 {
-                            if out.len() >= max_out {
-                                return None;
-                            }
-                            out.push(sym as u8);
-                        } else if sym == 256 {
-                            break;
-                        } else {
-                            let len_idx = (sym - 257) as usize;
-                            if len_idx >= LEN_BASE.len() {
-                                return None;
-                            }
-                            let copy_len = LEN_BASE[len_idx] as usize
-                                + br.read_bits(LEN_EXTRA[len_idx])? as usize;
-                            let dist_sym = dist_tree.decode(&mut br)? as usize;
-                            if dist_sym >= DIST_BASE.len() {
-                                return None;
-                            }
-                            let dist = DIST_BASE[dist_sym] as usize
-                                + br.read_bits(DIST_EXTRA[dist_sym])? as usize;
-                            if dist == 0 || dist > out.len() {
-                                return None;
-                            }
-                            if out.len().saturating_add(copy_len) > max_out {
-                                return None;
-                            }
-                            for _ in 0..copy_len {
-                                let b = out[out.len() - dist];
-                                out.push(b);
-                            }
-                        }
-                    }
-                }
-                _ => return None,
-            }
-
-            if bfinal == 1 {
-                break;
-            }
-        }
-
-        Some(out)
-    }
+    let (_, avg_conf) = ocr_lines_score(&lines);
+    let low_confidence_hint = !boxes.is_empty()
+        && (lines.is_empty() || avg_conf < 0.72 || lines.len() * 2 < box_count)
+        && installed.len() < OcrLangPack::ALL.len();
+    let full_text = sort_and_join_ocr_lines(&mut lines);
+    Ok(OcrResult {
+        lines,
+        full_text,
+        engine_name: pack.engine_name(),
+        elapsed_ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+        low_confidence_hint,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
-    use std::io::Write;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct TempTestFile(PathBuf);
-
-    impl TempTestFile {
-        fn new(ext: &str, bytes: &[u8]) -> Self {
-            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let path = std::env::temp_dir().join(format!("zalux-ocr-test-{pid}-{seq}.{ext}"));
-            let mut f = File::create(&path).expect("tạo tệp test tạm thời");
-            f.write_all(bytes).expect("ghi tệp test tạm thời");
-            f.flush().expect("flush tệp test");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempTestFile {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-
-    /// Dựng tệp PDF-1.4 tối giản chuẩn đặc tả (có bảng xref chính xác đến từng byte)
-    /// để cả Apple PDFKit lẫn bộ đọc PDF thuần Rust đều đọc khớp 100%.
-    fn build_minimal_valid_pdf(page_texts: &[&str]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"%PDF-1.4\n");
-
-        // Object ids:
-        // 1 = Catalog, 2 = Pages, 3 = Font Helvetica
-        // Với mỗi trang i (0..n): page_obj = 4 + i*2, content_obj = 5 + i*2
-        let total_objs = 3 + page_texts.len() * 2;
-        let mut offsets = vec![0usize; total_objs + 1];
-
-        offsets[1] = buf.len();
-        buf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-
-        let kids: String = (0..page_texts.len())
-            .map(|i| format!("{} 0 R", 4 + i * 2))
-            .collect::<Vec<_>>()
-            .join(" ");
-        offsets[2] = buf.len();
-        buf.extend_from_slice(
-            format!(
-                "2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {} >>\nendobj\n",
-                page_texts.len()
-            )
-            .as_bytes(),
-        );
-
-        offsets[3] = buf.len();
-        buf.extend_from_slice(
-            b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-        );
-
-        for (i, text) in page_texts.iter().enumerate() {
-            let page_id = 4 + i * 2;
-            let content_id = 5 + i * 2;
-            let escaped = text
-                .replace('\\', "\\\\")
-                .replace('(', "\\(")
-                .replace(')', "\\)");
-            let stream = format!("BT /F1 18 Tf 72 720 Td ({escaped}) Tj ET");
-
-            offsets[page_id] = buf.len();
-            buf.extend_from_slice(
-                format!(
-                    "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>\nendobj\n"
-                )
-                .as_bytes(),
-            );
-
-            offsets[content_id] = buf.len();
-            buf.extend_from_slice(
-                format!(
-                    "{content_id} 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n",
-                    stream.len()
-                )
-                .as_bytes(),
-            );
-        }
-
-        let xref_offset = buf.len();
-        buf.extend_from_slice(format!("xref\n0 {}\n", total_objs + 1).as_bytes());
-        // Mỗi dòng xref chuẩn PDF phải đúng 20 byte.
-        buf.extend_from_slice(b"0000000000 65535 f \n");
-        for &off in offsets.iter().skip(1) {
-            buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-        }
-        buf.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-                total_objs + 1
-            )
-            .as_bytes(),
-        );
-        buf
+    #[test]
+    fn parse_vi_dict_adds_blank_and_trailing_space() {
+        let chars = parse_vi_dict("a\nă\nâ\n");
+        assert_eq!(chars, vec!["<blank>", "a", "ă", "â", " "]);
+        let empty = parse_vi_dict("");
+        assert_eq!(empty, vec!["<blank>", " "]);
     }
 
     #[test]
-    fn extract_pdf_pages_reads_single_page_minimal_pdf() {
-        let pdf_bytes = build_minimal_valid_pdf(&["Hello Zalux PDF 12345"]);
-        let tmp = TempTestFile::new("pdf", &pdf_bytes);
-
-        let res = extract_pdf_pages(tmp.path(), 1, 5).expect("đọc PDF 1 trang thành công");
-        assert_eq!(res.total_pages, 1);
-        assert_eq!(res.start_page, 1);
-        assert_eq!(res.end_page, 1);
-        assert!(
-            res.text.contains("Hello Zalux PDF 12345"),
-            "văn bản trích xuất không khớp: {:?}",
-            res.text
+    fn parse_paddle_yml_dict_unquotes_entries_and_stops_at_block_end() {
+        // Header PostProcess:, entry thường, '!' bọc nháy đơn, '''' -> một
+        // nháy đơn, '"' là ký tự nháy kép trong nháy đơn; dừng đúng khi
+        // hết block "  - " (dòng use_space_char không còn tiền tố đó).
+        let yml = "PostProcess:\n  character_dict:\n  - a\n  - '!'\n  - ''''\n  - '\"'\n  - b\n  use_space_char: true\n  - không-đọc\n";
+        let chars = parse_paddle_yml_dict(yml);
+        assert_eq!(chars, vec!["<blank>", "a", "!", "'", "\"", "b", " "]);
+        // Không có character_dict -> chỉ <blank> + " ".
+        assert_eq!(
+            parse_paddle_yml_dict("Global:\n  use_space_char: true\n"),
+            vec!["<blank>", " "]
         );
-        assert!(res.text.contains("--- Trang 1/1 ---"));
-
-        // Kiểm tra luôn nhánh fallback thuần Rust trên mọi nền tảng để đảm bảo Linux/Windows đồng nhất.
-        let fallback_res = fallback_pdf::extract_pdf_pages_pure_rust(tmp.path(), 1, 5)
-            .expect("fallback thuần Rust đọc PDF 1 trang thành công");
-        assert_eq!(fallback_res.total_pages, 1);
-        assert!(fallback_res.text.contains("Hello Zalux PDF 12345"));
+        assert_eq!(parse_paddle_yml_dict(""), vec!["<blank>", " "]);
     }
 
     #[test]
-    fn extract_pdf_pages_supports_multi_page_pagination() {
-        let pdf_bytes = build_minimal_valid_pdf(&["Page One Alpha", "Page Two Beta", "Page Three Gamma"]);
-        let tmp = TempTestFile::new("pdf", &pdf_bytes);
-
-        let res = extract_pdf_pages(tmp.path(), 2, 1).expect("phân trang PDF thành công");
-        assert_eq!(res.total_pages, 3);
-        assert_eq!(res.start_page, 2);
-        assert_eq!(res.end_page, 2);
-        assert!(res.text.contains("Page Two Beta"));
-        assert!(!res.text.contains("Page One Alpha"));
-        assert!(!res.text.contains("Page Three Gamma"));
+    fn all_lang_packs_manifest_has_https_valid_sha256_and_unique_names() {
+        assert_eq!(OcrLangPack::ALL.len(), 5);
+        let mut names: Vec<&str> = Vec::new();
+        for f in all_model_files() {
+            assert!(f.size_bytes > 0, "dung lượng 0 cho {}", f.name);
+            assert!(is_valid_sha256_hex(f.sha256), "SHA-256 sai cho {}", f.name);
+            assert!(!f.urls.is_empty());
+            for url in f.urls {
+                assert!(url.starts_with("https://"), "URL không https: {url}");
+                assert!(
+                    !url.contains("ocr-models-v1"),
+                    "URL manifest không được chứa tag ocr-models-v1: {url}"
+                );
+            }
+            names.push(f.name);
+        }
+        // Detector dùng chung + 5 gói x (rec + dict) = 11 tệp, tên không trùng.
+        assert_eq!(names.len(), 11);
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "tên tệp trùng: {names:?}");
+        // Kích thước exact đã kiểm chứng thực tế theo brief P3.
+        assert_eq!(det_model_file().size_bytes, 4_826_518);
+        assert_eq!(rec_model_file(OcrLangPack::CjkJa).size_bytes, 16_534_782);
+        assert_eq!(dict_model_file(OcrLangPack::CjkJa).size_bytes, 148_345);
+        assert_eq!(rec_model_file(OcrLangPack::Korean).size_bytes, 13_418_787);
+        assert_eq!(dict_model_file(OcrLangPack::Korean).size_bytes, 96_039);
+        assert_eq!(rec_model_file(OcrLangPack::Cyrillic).size_bytes, 8_048_799);
+        assert_eq!(dict_model_file(OcrLangPack::Cyrillic).size_bytes, 6_991);
+        assert_eq!(rec_model_file(OcrLangPack::Thai).size_bytes, 7_891_015);
+        assert_eq!(dict_model_file(OcrLangPack::Thai).size_bytes, 4_667);
+        // Nhãn gói theo đúng brief (vi/en).
+        assert_eq!(OcrLangPack::ViLatin.short_label(false), "Việt·Anh");
+        assert_eq!(OcrLangPack::CjkJa.short_label(true), "CJK·JP");
+        assert_eq!(OcrLangPack::Korean.full_label(false), "Tiếng Hàn · Anh");
+        assert_eq!(OcrLangPack::Thai.engine_name(), "PP-OCRv5 TH");
+        assert_eq!(OcrLangPack::Cyrillic.code(), "cyr");
+        assert_eq!(OcrLangPack::CjkJa.extra_size_mb(), 17);
     }
 
     #[test]
-    fn missing_and_oversized_files_return_clean_errors() {
-        let missing = std::env::temp_dir().join("zalux-non-existent-file-999999.pdf");
-        assert!(extract_pdf_pages(&missing, 1, 5).is_err());
-        assert!(recognize_image_text(&missing).is_err());
+    fn ctc_greedy_decode_dedupes_repeats_drops_blank_and_preserves_vietnamese() {
+        // classes: 0=<blank>, 1='x', 2='ế', 3=' '
+        let chars: Vec<String> = vec![
+            "<blank>".into(),
+            "x".into(),
+            "ế".into(),
+            " ".into(),
+        ];
+        // steps: blank, x, x(lặp), ế, blank, ế(lặp sau blank -> giữ? lặp không liên tiếp sau blank được giữ)
+        let row = |v: [f32; 4]| v;
+        let probs: Vec<f32> = [
+            row([0.9, 0.05, 0.03, 0.02]),
+            row([0.1, 0.8, 0.05, 0.05]),
+            row([0.1, 0.85, 0.03, 0.02]),
+            row([0.05, 0.1, 0.8, 0.05]),
+            row([0.9, 0.03, 0.04, 0.03]),
+            row([0.05, 0.1, 0.75, 0.1]),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let (text, conf) = ctc_greedy_decode(&probs, 6, 4, &chars);
+        assert_eq!(text, "xếế");
+        assert!((0.7..=1.0).contains(&conf), "confidence={conf}");
+        let (empty, c0) = ctc_greedy_decode(&probs, 0, 4, &chars);
+        assert!(empty.is_empty() && c0 == 0.0);
+    }
 
-        let empty_pdf = TempTestFile::new("pdf", b"");
-        assert!(extract_pdf_pages(empty_pdf.path(), 1, 5).is_err());
+    #[test]
+    fn db_extract_boxes_finds_connected_regions_and_filters_low_score() {
+        // Bản đồ 12x12, stride 12, valid 12x12, scale 1.
+        let (w, h) = (12usize, 12usize);
+        let mut prob = vec![0.0f32; w * h];
+        // Vùng mạnh 6x6 tại (1..7, 1..7) -> giữ.
+        for y in 1..7 {
+            for x in 1..7 {
+                prob[y * w + x] = 0.9;
+            }
+        }
+        // Vùng yếu 4x4 tại (8..12, 8..12) điểm 0.4 -> bị lọc bởi box_thresh 0.5.
+        for y in 8..12 {
+            for x in 8..12 {
+                prob[y * w + x] = 0.4;
+            }
+        }
+        // Nhiễu 1 điểm -> bị lọc bởi w/h < 3.
+        prob[0] = 0.95;
+        let boxes = db_extract_boxes(&prob, w, w, h, 1.0, 0.30, 0.50);
+        assert_eq!(boxes.len(), 1, "boxes={boxes:?}");
+        let (x0, y0, x1, y1) = boxes[0];
+        assert!(x0 <= 1.0 && y0 <= 1.0 && x1 >= 6.0 && y1 >= 6.0, "boxes={boxes:?}");
+        // scale=0.5 -> toạ độ gấp đôi.
+        let scaled = db_extract_boxes(&prob, w, w, h, 0.5, 0.30, 0.50);
+        assert_eq!(scaled.len(), 1);
+        assert!(scaled[0].2 > x1);
+    }
 
-        // Kiểm tra giới hạn kích thước qua set_len sparse file (không tốn RAM để tạo tệp > 32 MB).
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let huge_pdf = std::env::temp_dir().join(format!(
-            "zalux-huge-sparse-{}-{seq}.pdf",
-            std::process::id()
-        ));
+    #[test]
+    fn sort_and_join_ocr_lines_orders_top_to_bottom_and_merges_same_row() {
+        let line = |text: &str, x: f32, y: f32| OcrLine {
+            text: text.to_string(),
+            bbox_norm: (x, y, 0.2, 0.1),
+            confidence: 0.9,
+        };
+        let mut lines = vec![
+            line("dưới", 0.1, 0.6),
+            line("phải", 0.5, 0.1),
+            line("trái", 0.05, 0.12),
+        ];
+        let full = sort_and_join_ocr_lines(&mut lines);
+        assert_eq!(full, "trái phải\ndưới");
+        assert_eq!(lines[0].text, "trái");
+        assert_eq!(lines[1].text, "phải");
+        assert_eq!(lines[2].text, "dưới");
+    }
+
+    #[test]
+    fn verify_sha256_bytes_accepts_match_and_rejects_tampered() {
+        let data = b"zalux-ocr-model";
+        let hex = sha256_hex(data);
+        assert!(verify_sha256_bytes(data, &hex));
+        assert!(verify_sha256_bytes(data, &hex.to_uppercase()));
+        assert!(!verify_sha256_bytes(b"tampered", &hex));
+        assert!(!verify_sha256_bytes(data, "xyz"));
+        assert!(!verify_sha256_bytes(data, &"0".repeat(64)));
+    }
+
+    #[test]
+    fn vision_rect_to_top_left_flips_y_and_clamps() {
+        let (x, y, w, h) = vision_rect_to_top_left(0.1, 0.2, 0.3, 0.4);
+        assert!((x - 0.1).abs() < 1e-6);
+        assert!((y - 0.4).abs() < 1e-6); // 1 - (0.2+0.4)
+        assert!((w - 0.3).abs() < 1e-6 && (h - 0.4).abs() < 1e-6);
+        let (x2, y2, w2, h2) = vision_rect_to_top_left(-1.0, -1.0, 2.0, 2.0);
+        assert_eq!((x2, y2, w2, h2), (0.0, 0.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn model_manifest_enforces_https_and_valid_sha256_hex() {
+        assert_eq!(MODEL_FILES.len(), 3);
+        let mut names = Vec::new();
+        for f in MODEL_FILES.iter() {
+            assert!(f.size_bytes > 0);
+            assert!(is_valid_sha256_hex(f.sha256), "sha sai cho {}", f.name);
+            assert!(!f.urls.is_empty());
+            for url in f.urls {
+                assert!(url.starts_with("https://"), "URL không https: {url}");
+                assert!(
+                    !url.contains("ocr-models-v1"),
+                    "URL manifest không được chứa tag ocr-models-v1: {url}"
+                );
+            }
+            names.push(f.name);
+        }
+        names.sort_unstable();
+        assert_eq!(names, vec![DET_FILE, REC_FILE, DICT_FILE]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn invalidate_install_cache_refreshes_cached_mask() {
+        let dir = model_dir();
+        invalidate_install_cache();
+        let expected = scan_install_mask(&dir);
+        assert_eq!(cached_install_mask(), expected);
+        // Nhuộm cache bằng bitmask sai (đảo mọi bit hợp lệ): đọc từ RAM phải
+        // trả đúng sentinel cho tới khi invalidate.
+        let sentinel = expected ^ 0x3f;
         {
-            let f = File::create(&huge_pdf).expect("tạo tệp sparse PDF");
-            f.set_len(MAX_PDF_FILE_BYTES + 1024)
-                .expect("set_len sparse PDF");
+            let mut guard = install_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some((dir.clone(), sentinel));
         }
-        let pdf_err = extract_pdf_pages(&huge_pdf, 1, 5).unwrap_err();
-        let _ = fs::remove_file(&huge_pdf);
-        assert!(
-            pdf_err.contains("giới hạn"),
-            "thông báo lỗi quá tải PDF không rõ ràng: {pdf_err}"
-        );
-
-        let huge_img = std::env::temp_dir().join(format!(
-            "zalux-huge-sparse-{}-{seq}.png",
-            std::process::id()
-        ));
-        {
-            let f = File::create(&huge_img).expect("tạo tệp sparse PNG");
-            f.set_len(MAX_OCR_IMAGE_BYTES + 1024)
-                .expect("set_len sparse PNG");
+        assert_eq!(cached_install_mask(), sentinel);
+        invalidate_install_cache();
+        assert_eq!(cached_install_mask(), expected);
+        // is_pack_installed nhất quán với bitmask đã làm mới.
+        for (i, pack) in OcrLangPack::ALL.iter().enumerate() {
+            assert_eq!(
+                is_pack_installed(*pack),
+                expected & (1u8 << i) != 0,
+                "gói {pack:?}"
+            );
         }
-        let img_err = recognize_image_text(&huge_img).unwrap_err();
-        let _ = fs::remove_file(&huge_img);
-        assert!(
-            img_err.contains("giới hạn"),
-            "thông báo lỗi quá tải ảnh không rõ ràng: {img_err}"
-        );
+        invalidate_install_cache();
     }
 }

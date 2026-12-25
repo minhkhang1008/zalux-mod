@@ -14,7 +14,7 @@ Zalux được xây dựng từ gốc bằng **Rust** và **GPUI** (engine dựn
 
 ## Điểm mới trên bản Mod (`zalux-mod`)
 
-Bản mod này xây dựng trên nền **`v1.3.1`** của `todo-laterx/zalux-r` và bổ sung các mở rộng sau:
+Bản mod này xây dựng trên nền **`v1.5.0`** của `todo-laterx/zalux-r` và bổ sung các mở rộng sau:
 
 - **Trợ lý `@AI` trực tiếp trong khung chat:** Gọi `@AI` ngay trong hội thoại kèm bong bóng trả lời riêng (`ai_bubble`), hệ thống công cụ hỗ trợ theo ngữ cảnh (`ai_agent` / `ai_tools`) và tuỳ chỉnh trong Cài đặt.
 - **Trích xuất văn bản từ ảnh (OCR) & Lightbox cải tiến:** Nhận diện chữ trực tiếp trên ảnh (`system/ocr`); nhấn `Esc` đóng Lightbox tự động giữ và chuyển nội dung đang gõ về khung soạn tin nhắn.
@@ -29,7 +29,7 @@ Bản mod này xây dựng trên nền **`v1.3.1`** của `todo-laterx/zalux-r` 
 
 ## Tạo nhạc chuông và kết nối tài khoản AI
 
-- Vào **Cài đặt → Âm thanh → Nhạc chuông → Chọn tệp** để mở MP3, WAV PCM hoặc FLAC (tối đa 128 MiB, một hoặc hai kênh). Kéo hai tay nắm trên dạng sóng để chọn điểm đầu và cuối. Kéo phần giữa để di chuyển cả đoạn, hoặc nhấn vào vị trí khác trên dạng sóng để chuyển nhanh. Bạn có thể nhập mốc thời gian theo giây, chỉnh âm lượng và bật hiệu ứng âm thanh lớn dần ở đầu, nhỏ dần ở cuối rồi nghe thử. Nếu để trống mốc cuối, Zalux lấy tối đa 30 giây từ mốc đầu. **Lưu và dùng** tạo bản WAV mới, giữ nguyên tệp gốc. Mỗi đoạn dài tối đa 60 giây trong giờ đầu của bản thu.
+- Vào **Cài đặt → Âm thanh & Cuộc gọi → Nhạc chuông & Thông báo → Chọn tệp** để mở MP3, WAV PCM hoặc FLAC (tối đa 128 MiB, một hoặc hai kênh). Kéo hai tay nắm trên dạng sóng để chọn điểm đầu và cuối. Kéo phần giữa để di chuyển cả đoạn, hoặc nhấn vào vị trí khác trên dạng sóng để chuyển nhanh. Bạn có thể nhập mốc thời gian theo giây, chỉnh âm lượng và bật hiệu ứng âm thanh lớn dần ở đầu, nhỏ dần ở cuối rồi nghe thử. Nếu để trống mốc cuối, Zalux lấy tối đa 30 giây từ mốc đầu. **Lưu và dùng** tạo bản WAV mới, giữ nguyên tệp gốc. Mỗi đoạn dài tối đa 60 giây trong giờ đầu của bản thu.
 - Trong **Cài đặt → Hệ thống → @AI → API / Local**, chọn nhà cung cấp, đặt tên cho kết nối rồi nhập khoá API. Chọn **Lấy danh sách Model** hoặc nhập mã model thủ công, sau đó chọn **Lưu và sử dụng**. Máy chủ cục bộ có thể để trống khoá.
 - Chọn **+ Nhà cung cấp** để thêm dịch vụ khác. Để dùng hai khoá của cùng nhà cung cấp, chọn model của kết nối đó rồi bấm **+ Khoá API** và đặt tên khác, chẳng hạn *Cá nhân* và *Công việc*. Mỗi kết nối có danh sách model riêng. Tìm và chọn model để chuyển cả nhà cung cấp lẫn khoá. Khi gõ `@AI`, bấm tên model trong ô soạn tin để mở lại bộ chọn. Kiểm tra kết nối không thay đổi lựa chọn hiện tại.
 - Vào **Cài đặt → Hệ thống → @AI → Tiếp tục với ChatGPT**. Hoàn tất đăng nhập và cấp quyền trong trình duyệt mặc định, sau đó quay lại Zalux. Tài khoản phải đủ điều kiện [dùng gói ChatGPT trong ứng dụng](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). Không cần cài Codex CLI.

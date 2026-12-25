@@ -626,6 +626,16 @@ impl SidebarView {
                 this.smooth_scroll_threads_to_top(cx);
             }
         }));
+        // `Ctrl/Cmd+Shift+F` (#192): focus chắc chắn vào ô tìm kiếm toàn cục SAU khi
+        // drawer/sidebar đã mount, tránh mất focus lúc drawer vừa trượt ra.
+        subscriptions.push(cx.subscribe_in(&store, window, |this, _store, ev: &AppEvent, window, cx| {
+            if matches!(ev, AppEvent::FocusGlobalSearch) {
+                let input = this.search_input.clone();
+                cx.defer_in(window, move |_, window, cx| {
+                    input.update(cx, |inp, cx| inp.focus(window, cx));
+                });
+            }
+        }));
         subscriptions.push(cx.subscribe_in(
             &search_input,
             window,
@@ -3594,20 +3604,10 @@ impl SidebarView {
                                     .hover(move |s| s.bg(pal.surface3))
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
-                                        st_mark.update(cx, |s, cx| {
-                                            let l = s.lang();
-                                            s.mark_all_notifs_read();
-                                            s.show_toast(
-                                                t(
-                                                    l,
-                                                    "Đã đánh dấu tất cả thông báo là đã xem",
-                                                    "Marked all notifications as read",
-                                                ),
-                                                false,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        });
+                                        social_actions::mark_all_notifications_read_now(
+                                            st_mark.clone(),
+                                            cx,
+                                        );
                                     })
                                     .child(icon(IconKind::CheckDouble, 15.0, pal.text2)),
                             )
@@ -5228,8 +5228,7 @@ impl SidebarView {
                                     .min_w_0()
                                     .text_size(px(11.5))
                                     .text_color(pal.accent_fg)
-                                    .truncate()
-                                    .child(item.file_title.clone()),
+                                    .child(crate::ui::bubbles::file_name_label(&item.file_title.clone())),
                             ),
                     );
                 }

@@ -181,7 +181,7 @@ fn is_known_text_extension(ext: &str) -> bool {
 
 fn read_pdf_document(path: &Path, filename: &str, page_or_offset: usize) -> Result<String, String> {
     let start_page = page_or_offset.max(1);
-    let res = crate::system::ocr::extract_pdf_pages(path, start_page, 8)?;
+    let res = crate::system::ai_ocr::extract_pdf_pages(path, start_page, 8)?;
     let mut out = format!(
         "[PDF: {filename} · Trang {}..{} / Tổng {}]\n",
         res.start_page, res.end_page, res.total_pages
@@ -197,7 +197,7 @@ fn read_pdf_document(path: &Path, filename: &str, page_or_offset: usize) -> Resu
 }
 
 fn read_image_ocr_document(path: &Path, filename: &str) -> Result<String, String> {
-    let ocr_text = crate::system::ocr::recognize_image_text(path)?;
+    let ocr_text = crate::system::ai_ocr::recognize_image_text(path)?;
     let trimmed = ocr_text.trim();
     if trimmed.is_empty() {
         Ok(format!(

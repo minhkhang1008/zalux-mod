@@ -105,9 +105,22 @@ pub fn track(root: Stateful<Div>, store: &Entity<AppStore>, cx: &App) -> Statefu
     let lock = &store.read(cx).app_lock;
     let track_idle = lock.enabled && lock.timer.enabled;
     let root = root.capture_key_down(move |e, _, cx| {
-        if e.keystroke.modifiers == gpui::Modifiers::control()
-            && e.keystroke.key.eq_ignore_ascii_case("l")
-        {
+        let (settings_open, lock_combo) = {
+            let s = keys.read(cx);
+            (s.settings_open, s.shell_settings.hotkeys.lock_app.clone())
+        };
+        let m = &e.keystroke.modifiers;
+        let is_lock_key = !settings_open
+            && crate::system::window_state::HotkeyPrefs::matches_keystroke(
+                &lock_combo,
+                e.keystroke.key.as_str(),
+                m.control,
+                m.platform,
+                m.alt,
+                m.shift,
+                cfg!(target_os = "macos"),
+            );
+        if is_lock_key {
             cx.stop_propagation();
             keys.update(cx, |s, cx| {
                 s.app_lock.shortcut();

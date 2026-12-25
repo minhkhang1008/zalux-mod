@@ -5,14 +5,22 @@
 pub mod appicon;
 pub mod auth;
 pub mod dock_badge;
+pub mod hotkey_probe;
 pub mod notification;
+pub(crate) mod ai_ocr;
 pub mod ocr;
+pub mod screenshot;
 pub mod single_instance;
 pub mod data_location;
 pub mod sound;
 pub mod voice;
 pub mod tray;
+pub mod webcam_bg;
+#[cfg(target_os = "linux")]
+pub mod wayland_activation;
 pub mod updater;
+#[cfg(target_os = "windows")]
+pub(crate) mod window_caption;
 pub mod window_state;
 pub mod zalo_emoji_font;
 

@@ -529,32 +529,14 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Không khởi tạo được HTTP client: {e}"))
 }
 
-/// Tải danh sách tối đa 15 bản phát hành gần nhất từ GitHub Releases để hiển thị
-/// Release Notes dạng diff theo phiên bản ngay trong ứng dụng.
-pub async fn fetch_releases_history() -> Result<Vec<ReleaseEntry>, String> {
-    let client = build_http_client(Duration::from_secs(15))?;
-    let resp = client
-        .get(RELEASES_API_URL)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("Không thể tải lịch sử phiên bản từ GitHub: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!(
-            "GitHub Releases trả về mã lỗi {}",
-            resp.status()
-        ));
-    }
-
-    let items: Vec<GithubLatestRelease> = resp
-        .json()
-        .await
-        .map_err(|e| format!("Lỗi phân tích danh sách GitHub Releases: {e}"))?;
-
+/// Lọc lịch sử phát hành chỉ còn bản SemVer hợp lệ (bỏ tag phi-semver như
+/// `ocr-models-v1`/`nightly` và bản nháp), sắp giảm dần theo `semver::Version`.
+fn filter_and_sort_releases(items: Vec<GithubLatestRelease>) -> Vec<ReleaseEntry> {
     let mut out: Vec<ReleaseEntry> = items
         .into_iter()
-        .filter(|r| !r.draft)
+        .filter(|r| {
+            !r.draft && semver::Version::parse(normalize_version(&r.tag_name)).is_ok()
+        })
         .map(|r| {
             let version = normalize_version(&r.tag_name).to_string();
             let title = r
@@ -581,15 +563,37 @@ pub async fn fetch_releases_history() -> Result<Vec<ReleaseEntry>, String> {
         })
         .collect();
 
-    out.sort_by(|a, b| {
-        match (
-            semver::Version::parse(&a.version),
-            semver::Version::parse(&b.version),
-        ) {
-            (Ok(va), Ok(vb)) => vb.cmp(&va),
-            _ => b.published_at.cmp(&a.published_at),
-        }
+    out.sort_by(|a, b| match (semver::Version::parse(&a.version), semver::Version::parse(&b.version)) {
+        (Ok(va), Ok(vb)) => vb.cmp(&va),
+        _ => b.published_at.cmp(&a.published_at),
     });
+    out
+}
+
+/// Tải danh sách tối đa 15 bản phát hành gần nhất từ GitHub Releases để hiển thị
+/// Release Notes dạng diff theo phiên bản ngay trong ứng dụng.
+pub async fn fetch_releases_history() -> Result<Vec<ReleaseEntry>, String> {
+    let client = build_http_client(Duration::from_secs(15))?;
+    let resp = client
+        .get(RELEASES_API_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Không thể tải lịch sử phiên bản từ GitHub: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub Releases trả về mã lỗi {}",
+            resp.status()
+        ));
+    }
+
+    let items: Vec<GithubLatestRelease> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Lỗi phân tích danh sách GitHub Releases: {e}"))?;
+
+    let out = filter_and_sort_releases(items);
 
     Ok(out)
 }
@@ -1151,6 +1155,30 @@ mod tests {
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+    #[test]
+    fn filter_and_sort_releases_keeps_only_semver_non_draft_descending() {
+        let rel = |tag: &str, draft: bool| GithubLatestRelease {
+            tag_name: tag.to_string(),
+            name: None,
+            body: None,
+            published_at: None,
+            html_url: String::new(),
+            draft,
+            prerelease: false,
+        };
+        let out = filter_and_sort_releases(vec![
+            rel("v1.3.1", false),
+            rel("ocr-models-v1", false),
+            rel("v9.9.9", true),
+            rel("1.3.1", false),
+            rel("nightly", false),
+            rel("v1.4.0", false),
+        ]);
+        let versions: Vec<&str> = out.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, vec!["1.4.0", "1.3.1", "1.3.1"]);
+        assert!(out.iter().all(|r| r.tag != "ocr-models-v1" && r.tag != "nightly"));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

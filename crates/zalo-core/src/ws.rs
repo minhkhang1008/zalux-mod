@@ -175,11 +175,12 @@ async fn connect_via_proxy(
     req: tokio_tungstenite::tungstenite::handshake::client::Request,
 ) -> std::result::Result<WsHandshake, String> {
     let uri = req.uri();
+    let tls = uri.scheme_str() != Some("ws");
     let host = uri.host().ok_or("ws url thiếu host")?.to_string();
     let port = uri
         .port_u16()
-        .unwrap_or(if uri.scheme_str() == Some("ws") { 80 } else { 443 });
-    match crate::proxy::connect_tunnel(&host, port)
+        .unwrap_or(if tls { 443 } else { 80 });
+    match crate::proxy::connect_tunnel(&host, port, tls)
         .await
         .map_err(|e| e.to_string())?
     {

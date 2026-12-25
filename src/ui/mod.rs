@@ -22,6 +22,7 @@ pub mod menu;
 pub mod mobile_dock;
 pub mod modals;
 pub mod notification_popup;
+pub mod ocr_popup;
 pub mod picker;
 pub mod profile;
 pub mod rail;
@@ -31,6 +32,7 @@ pub mod rows;
 pub mod send_bank_modal;
 pub mod send_card_modal;
 pub mod settings;
+pub mod screenshot_editor;
 pub mod sidebar;
 pub mod sidebar_edge;
 pub mod contact_manager;
@@ -59,6 +61,63 @@ const COMPACT_SIDEBAR_BP: f64 = 900.0;
 pub(crate) const MOBILE_BP: f64 = COMPACT_SIDEBAR_BP;
 /// Ngưỡng chuyển bảng Thông tin hội thoại (Info) sang ngăn kéo nổi phủ mép phải khung chat.
 const OVERLAY_INFO_BP: f64 = 1160.0;
+
+/// Hành động tìm kiếm kích hoạt bởi phím tắt `Ctrl/Cmd+F` / `Ctrl/Cmd+Shift+F` (#192).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FindShortcutAction {
+    /// Tìm trong hội thoại hiện tại.
+    ChatSearch,
+    /// Tìm tất cả hội thoại ở sidebar ngoài.
+    GlobalSearch,
+}
+
+/// Quyết định hành động tìm kiếm thuần từ phím tắt ĐÃ cấu hình (Hotkey Studio):
+/// chỉ trả hành động khi phím bấm khớp `find_global` hoặc `find_in_chat` đã cấu
+/// hình — không còn nhánh `Ctrl/Cmd+F` cứng đè phím tắt tuỳ biến khác.
+pub(crate) fn resolve_configured_find_shortcut(
+    find_in_chat_match: bool,
+    find_global_match: bool,
+    has_active: bool,
+    rail_tab: usize,
+) -> Option<FindShortcutAction> {
+    if find_global_match {
+        Some(FindShortcutAction::GlobalSearch)
+    } else if find_in_chat_match {
+        Some(if has_active && rail_tab == 0 {
+            FindShortcutAction::ChatSearch
+        } else {
+            FindShortcutAction::GlobalSearch
+        })
+    } else {
+        None
+    }
+}
+
+/// Phân loại phím tắt tìm kiếm chuẩn 3 OS (#192): `ctrl_or_cmd` do caller tính theo OS
+/// (`Cmd`/`platform` trên macOS, `Ctrl` trên Windows/Linux).
+/// `Shift` luôn ưu tiên tìm toàn cục; không `Shift` thì tìm trong hội thoại khi đang ở
+/// tab Tin nhắn (`rail_tab == 0`) với một hội thoại đang mở, ngược lại tìm toàn cục.
+/// Chỉ giữ cho unit test (đường nóng dùng [`resolve_configured_find_shortcut`]).
+#[cfg(test)]
+pub(crate) fn resolve_find_shortcut(
+    ctrl_or_cmd: bool,
+    shift: bool,
+    key: &str,
+    has_active: bool,
+    rail_tab: usize,
+) -> Option<FindShortcutAction> {
+    if !ctrl_or_cmd || !key.eq_ignore_ascii_case("f") {
+        return None;
+    }
+    if shift {
+        return Some(FindShortcutAction::GlobalSearch);
+    }
+    if has_active && rail_tab == 0 {
+        Some(FindShortcutAction::ChatSearch)
+    } else {
+        Some(FindShortcutAction::GlobalSearch)
+    }
+}
 
 /// Cửa sổ chính của Zalux Mod trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
 /// Shell 3-pane, đồng thời gắn toàn bộ overlay tầng gốc.
@@ -98,6 +157,8 @@ pub struct RootShell {
     prev_person_open: bool,
     prev_group_open: bool,
     last_theme: String,
+    #[cfg(target_os = "windows")]
+    last_caption_theme: (String, bool),
     last_primary: String,
     raw_nav_hovered: bool,
     nav_hovered: bool,
@@ -214,6 +275,16 @@ impl RootShell {
         let mut subs = Vec::new();
         subs.push(cx.observe_in(&store, window, |this, _, window, cx| {
             crate::app::wallpaper::sync(&this.store, cx);
+            #[cfg(target_os = "windows")]
+            {
+                let settings = &this.store.read(cx).shell_settings;
+                if this.last_caption_theme.0 != settings.theme
+                    || this.last_caption_theme.1 != settings.oled_dark
+                {
+                    this.last_caption_theme = (settings.theme.clone(), settings.oled_dark);
+                    sync_native_titlebar(window, &settings.theme);
+                }
+            }
             let unread = this.store.read(cx).unread_total();
             if unread != this.last_title_unread {
                 this.last_title_unread = unread;
@@ -261,13 +332,22 @@ impl RootShell {
                 | AppEvent::QuitApp
                 | AppEvent::SyncIncomingCallWindow(_)
                 | AppEvent::SyncActiveCallWindow(_)
-                | AppEvent::FocusComposer => {}
+                | AppEvent::FocusComposer
+                | AppEvent::FocusChatSearch
+                | AppEvent::FocusGlobalSearch
+                | AppEvent::LightboxRunOcr
+                | AppEvent::StartScreenshotCapture { .. } => {}
             },
         ));
 
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             system::SystemManager::set_window_focused(active);
+            #[cfg(target_os = "windows")]
+            if active {
+                // Recheck contrast settings when coming back from Windows Settings.
+                sync_native_titlebar(window, &this.store.read(cx).shell_settings.theme);
+            }
             if !active {
                 this.cancel_droplet_drag(cx);
             } else if this.store.read(cx).logged_in {
@@ -312,6 +392,8 @@ impl RootShell {
         subs.push(cx.observe_window_appearance(window, |this, window, cx| {
             let changed = theme::sync_window_appearance(window.appearance());
             let cur_theme = this.store.read(cx).shell_settings.theme.clone();
+            #[cfg(target_os = "windows")]
+            sync_native_titlebar(window, &cur_theme);
             if changed && cur_theme.eq_ignore_ascii_case("system") {
                 theme::sync_gpui_component_theme(&cur_theme, Some(window), cx);
                 cx.notify();
@@ -331,6 +413,11 @@ impl RootShell {
         theme::set_primary_color(&initial_primary);
         theme::sync_window_appearance(window.appearance());
         theme::sync_gpui_component_theme(&initial_theme, Some(window), cx);
+        #[cfg(target_os = "windows")]
+        let last_caption_theme = {
+            sync_native_titlebar(window, &initial_theme);
+            (initial_theme.clone(), store.read(cx).shell_settings.oled_dark)
+        };
 
         Self {
             store,
@@ -367,6 +454,8 @@ impl RootShell {
             local_info_anim_gen: 0,
             prev_person_open: false,
             prev_group_open: false,
+            #[cfg(target_os = "windows")]
+            last_caption_theme,
             last_theme: initial_theme,
             last_primary: initial_primary,
             raw_nav_hovered: false,
@@ -818,9 +907,33 @@ impl RootShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Đang ghi phím tắt trong Settings: ủy quyền cho recorder, không kích hoạt shortcut nền.
+        if self.store.read(cx).settings_open
+            && self.settings_modal.read(cx).is_recording_hotkey_pub()
+        {
+            self.settings_modal.update(cx, |m, cx| {
+                m.try_handle_recording_key_down(event, window, cx);
+            });
+            cx.stop_propagation();
+            return;
+        }
+
         let key = event.keystroke.key.as_str();
         let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
+        let hotkeys = self.store.read(cx).shell_settings.hotkeys.clone();
+        let mods = &event.keystroke.modifiers;
+        let matches_hotkey = |combo: &str| {
+            system::window_state::HotkeyPrefs::matches_keystroke(
+                combo,
+                key,
+                mods.control,
+                mods.platform,
+                mods.alt,
+                mods.shift,
+                cfg!(target_os = "macos"),
+            )
+        };
 
         if key == "escape" {
             if self.droplet_dragging {
@@ -924,12 +1037,7 @@ impl RootShell {
             return;
         }
 
-        let quit_modifier = if cfg!(target_os = "macos") {
-            event.keystroke.modifiers.control
-        } else {
-            ctrl_or_cmd
-        };
-        if quit_modifier && !shift && key.eq_ignore_ascii_case("q") {
+        if matches_hotkey(&hotkeys.quit_app) {
             self.store.update(cx, |_, cx| {
                 cx.emit(AppEvent::QuitApp);
             });
@@ -937,7 +1045,7 @@ impl RootShell {
             return;
         }
 
-        if ctrl_or_cmd && !shift && key.eq_ignore_ascii_case("b") {
+        if matches_hotkey(&hotkeys.toggle_sidebar) {
             let (logged_in, is_mobile, rail_tab, has_active, compact, drawer_open) = {
                 let s = self.store.read(cx);
                 (
@@ -979,7 +1087,11 @@ impl RootShell {
             return;
         }
 
-        if ctrl_or_cmd && key.eq_ignore_ascii_case("f") {
+        // Chỉ tôn trọng phím tắt tìm kiếm ĐÃ cấu hình (Hotkey Studio) — không
+        // còn nhánh `Ctrl/Cmd+F` cứng để phím khác gán `Ctrl/Cmd+F` vẫn chạy.
+        let find_in_chat_match = matches_hotkey(&hotkeys.find_in_chat);
+        let find_global_match = matches_hotkey(&hotkeys.find_global);
+        if find_in_chat_match || find_global_match {
             let (logged_in, has_active, rail_tab, need_drawer) = {
                 let s = self.store.read(cx);
                 (
@@ -990,34 +1102,47 @@ impl RootShell {
                 )
             };
             if logged_in {
-                if has_active && rail_tab == 0 {
-                    self.store.update(cx, |s, cx| {
-                        s.chat_search_open = !s.chat_search_open;
-                        if !s.chat_search_open {
-                            s.chat_search_q.clear();
-                            s.chat_search_hits.clear();
-                        }
-                        cx.notify();
-                    });
-                } else {
-                    self.store.update(cx, |s, cx| {
-                        s.rail_tab = 0;
-                        s.search_open = true;
-                        if need_drawer {
-                            s.show_info = false;
-                        }
-                        cx.notify();
-                    });
-                    if need_drawer {
-                        self.open_floating_drawer(cx);
+                match resolve_configured_find_shortcut(
+                    find_in_chat_match,
+                    find_global_match,
+                    has_active,
+                    rail_tab,
+                ) {
+                    Some(FindShortcutAction::ChatSearch) => {
+                        // Bấm `Ctrl/Cmd+F` lần nữa chỉ focus lại ô tìm kiếm, KHÔNG đóng hộp;
+                        // đóng bằng `Esc` hoặc nút `×` (#192).
+                        self.store.update(cx, |s, cx| {
+                            s.chat_search_open = true;
+                            cx.notify();
+                        });
+                        self.store.update(cx, |_, cx| {
+                            cx.emit(AppEvent::FocusChatSearch);
+                        });
                     }
+                    Some(FindShortcutAction::GlobalSearch) => {
+                        self.store.update(cx, |s, cx| {
+                            s.rail_tab = 0;
+                            s.search_open = true;
+                            if need_drawer {
+                                s.show_info = false;
+                            }
+                            cx.notify();
+                        });
+                        if need_drawer {
+                            self.open_floating_drawer(cx);
+                        }
+                        self.store.update(cx, |_, cx| {
+                            cx.emit(AppEvent::FocusGlobalSearch);
+                        });
+                    }
+                    None => {}
                 }
                 cx.stop_propagation();
             }
             return;
         }
 
-        if ctrl_or_cmd && key.eq_ignore_ascii_case("k") {
+        if matches_hotkey(&hotkeys.quick_switch) {
             let (logged_in, need_drawer) = {
                 let s = self.store.read(cx);
                 (
@@ -1042,7 +1167,33 @@ impl RootShell {
             return;
         }
 
-        if (ctrl_or_cmd && key == ",") || (ctrl_or_cmd && shift && key.eq_ignore_ascii_case("p")) {
+        // Khoá ứng dụng: mirror đường capture Ctrl+L sẵn có của app_lock::track
+        // (shortcut() tự chuyển Unlock khi đã có PIN, Create khi chưa có).
+        if matches_hotkey(&hotkeys.screenshot_with_zalux) {
+            crate::app::screenshot_actions::request_screenshot(self.store.clone(), false, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if matches_hotkey(&hotkeys.screenshot_hide_zalux) {
+            crate::app::screenshot_actions::request_screenshot(self.store.clone(), true, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if matches_hotkey(&hotkeys.lock_app) {
+            self.store.update(cx, |s, cx| {
+                s.app_lock.shortcut();
+                if s.app_lock.locked() {
+                    s.emit_incoming_call_window(cx);
+                }
+                cx.notify();
+            });
+            cx.stop_propagation();
+            return;
+        }
+
+        if matches_hotkey(&hotkeys.open_settings)
+            || (ctrl_or_cmd && shift && key.eq_ignore_ascii_case("p"))
+        {
             if self.store.read(cx).logged_in {
                 self.store.update(cx, |s, cx| {
                     s.settings_open = !s.settings_open;
@@ -1148,6 +1299,12 @@ fn render_mobile_contacts_tabs(
         );
     }
     row.into_any_element()
+}
+
+#[cfg(target_os = "windows")]
+fn sync_native_titlebar(window: &Window, theme_name: &str) {
+    let pal = theme::palette(theme_name);
+    system::window_caption::sync(window, pal.bg2.to_rgb(), pal.text.to_rgb());
 }
 
 /// Thanh tiêu đề + vùng kéo đổi kích thước dự phòng (Client-Side Decorations)
@@ -1652,7 +1809,11 @@ impl Render for RootShell {
             .font_family(theme::current_ui_font_family())
             .bg(pal.bg)
             .text_color(pal.text);
-        root = app_lock::track(root, &self.store, cx);
+        let hotkey_recording = self.store.read(cx).settings_open
+            && self.settings_modal.read(cx).is_recording_hotkey_pub();
+        if !hotkey_recording {
+            root = app_lock::track(root, &self.store, cx);
+        }
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
 
         if needs_csd {
@@ -2577,5 +2738,83 @@ impl Render for RootShell {
         }
 
         root.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod find_shortcut_tests {
+    use super::{resolve_configured_find_shortcut, resolve_find_shortcut, FindShortcutAction};
+
+    #[test]
+    fn ctrl_or_cmd_f_without_active_thread_opens_global_search() {
+        assert_eq!(
+            resolve_find_shortcut(true, false, "f", false, 0),
+            Some(FindShortcutAction::GlobalSearch)
+        );
+        // Đang ở tab khác (Danh bạ/Thông báo…) → tìm toàn cục kể cả có hội thoại mở.
+        assert_eq!(
+            resolve_find_shortcut(true, false, "F", true, 1),
+            Some(FindShortcutAction::GlobalSearch)
+        );
+    }
+
+    #[test]
+    fn ctrl_or_cmd_f_with_active_thread_on_messages_tab_opens_chat_search() {
+        assert_eq!(
+            resolve_find_shortcut(true, false, "f", true, 0),
+            Some(FindShortcutAction::ChatSearch)
+        );
+    }
+
+    #[test]
+    fn ctrl_or_cmd_shift_f_always_opens_global_search() {
+        // Kể cả khi đang mở hội thoại ở tab Tin nhắn, `Shift` luôn thắng (#192).
+        assert_eq!(
+            resolve_find_shortcut(true, true, "f", true, 0),
+            Some(FindShortcutAction::GlobalSearch)
+        );
+        assert_eq!(
+            resolve_find_shortcut(true, true, "F", false, 2),
+            Some(FindShortcutAction::GlobalSearch)
+        );
+    }
+
+    #[test]
+    fn non_find_shortcuts_resolve_to_none() {
+        assert_eq!(resolve_find_shortcut(false, false, "f", true, 0), None);
+        assert_eq!(resolve_find_shortcut(false, true, "f", true, 0), None);
+        assert_eq!(resolve_find_shortcut(true, false, "g", true, 0), None);
+        assert_eq!(resolve_find_shortcut(true, true, "k", true, 0), None);
+        assert_eq!(resolve_find_shortcut(true, false, "", true, 0), None);
+    }
+
+    #[test]
+    fn configured_find_shortcuts_respect_hotkey_studio_choices() {
+        use super::FindShortcutAction::{ChatSearch, GlobalSearch};
+        // Đã đổi cả hai phím trong Hotkey Studio: không chặn `Ctrl/Cmd+F` nữa.
+        assert_eq!(resolve_configured_find_shortcut(false, false, true, 0), None);
+        assert_eq!(resolve_configured_find_shortcut(false, false, false, 2), None);
+        // Global luôn thắng khi khớp.
+        assert_eq!(
+            resolve_configured_find_shortcut(true, true, true, 0),
+            Some(GlobalSearch)
+        );
+        assert_eq!(
+            resolve_configured_find_shortcut(false, true, true, 0),
+            Some(GlobalSearch)
+        );
+        // In-chat: có hội thoại ở tab Tin nhắn → chat, ngược lại → global.
+        assert_eq!(
+            resolve_configured_find_shortcut(true, false, true, 0),
+            Some(ChatSearch)
+        );
+        assert_eq!(
+            resolve_configured_find_shortcut(true, false, false, 0),
+            Some(GlobalSearch)
+        );
+        assert_eq!(
+            resolve_configured_find_shortcut(true, false, true, 1),
+            Some(GlobalSearch)
+        );
     }
 }

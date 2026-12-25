@@ -231,6 +231,14 @@ pub fn current_ui_font_family() -> gpui::SharedString {
     }
 }
 
+/// Byte font Be Vietnam Pro Regular nhúng sẵn (dùng chung cho UI + rasterizer ảnh chụp).
+pub const BE_VIETNAM_PRO_REGULAR: &[u8] =
+    include_bytes!("../../assets/fonts/BeVietnamPro-Regular.ttf");
+
+/// Byte font Be Vietnam Pro Bold nhúng sẵn (dùng chung cho UI + rasterizer ảnh chụp).
+pub const BE_VIETNAM_PRO_BOLD: &[u8] =
+    include_bytes!("../../assets/fonts/BeVietnamPro-Bold.ttf");
+
 /// Nạp sẵn 8 face tĩnh OFL (4 Inter + 4 Be Vietnam Pro) để người dùng đổi phông tức thì
 /// trong Cài đặt → Chung mà không phụ thuộc font cài sẵn trên máy.
 pub fn bundled_ui_fonts() -> Vec<Cow<'static, [u8]>> {
@@ -239,10 +247,10 @@ pub fn bundled_ui_fonts() -> Vec<Cow<'static, [u8]>> {
         Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-Medium.ttf")),
         Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-SemiBold.ttf")),
         Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-Bold.ttf")),
-        Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-Regular.ttf")),
+        Cow::Borrowed(BE_VIETNAM_PRO_REGULAR),
         Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-Medium.ttf")),
         Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-SemiBold.ttf")),
-        Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-Bold.ttf")),
+        Cow::Borrowed(BE_VIETNAM_PRO_BOLD),
     ]
 }
 

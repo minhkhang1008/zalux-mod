@@ -118,6 +118,25 @@ pub fn fmt_time(ts_ms: i64) -> String {
     at(ts_ms).and_then(|d| d.format(HM).ok()).unwrap_or_default()
 }
 
+/// Dấu thời gian `dd/mm/yyyy HH:MM` (giờ cục bộ) cho nội dung copy nhiều tin nhắn.
+pub fn copy_stamp(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    at(ts_ms)
+        .map(|d| {
+            format!(
+                "{:02}/{:02}/{:04} {:02}:{:02}",
+                d.day(),
+                u8::from(d.month()),
+                d.year(),
+                d.hour(),
+                d.minute()
+            )
+        })
+        .unwrap_or_default()
+}
+
 /// Ngày giờ đầy đủ `HH:MM:SS · dd/mm/yyyy` cho modal Thông tin tin nhắn.
 pub fn full_datetime(ts_ms: i64) -> String {
     if ts_ms <= 0 {
@@ -740,6 +759,39 @@ pub fn request_emoji_for_store(
     if let Some(hit) = media_cache::request_emoji_cell(pos.to_string(), move |key| {
         let _ = tx.send(key);
     }) {
+        return Some(hit);
+    }
+    let store_c = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Ok(key) = rx.await {
+            schedule_media_notify(&store_c, key, cx);
+        }
+    })
+    .detach();
+    None
+}
+
+/// Tương tự [`request_emoji_for_store`] nhưng lấy bản đơn sắc theo Dark/Light
+/// cho nút thả cảm xúc nhanh khi người dùng chưa thả (nhận biết đúng emoji sẽ gửi).
+pub fn request_monochrome_emoji_for_store(
+    store: &Entity<AppStore>,
+    pos: &str,
+    is_dark: bool,
+    cx: &mut App,
+) -> Option<Arc<RenderImage>> {
+    let pos = pos.trim();
+    if pos.is_empty() {
+        return None;
+    }
+    if let Some(hit) = media_cache::get_cached_monochrome_emoji_cell(pos, is_dark) {
+        return Some(hit);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    if let Some(hit) =
+        media_cache::request_monochrome_emoji_cell(pos.to_string(), is_dark, move |key| {
+            let _ = tx.send(key);
+        })
+    {
         return Some(hit);
     }
     let store_c = store.clone();
@@ -2105,6 +2157,25 @@ pub fn clamp_popover_pos(x: f64, y: f64, pop_w: f64, pop_h: f64, vp: (f64, f64))
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_stamp_is_day_month_year_hour_minute() {
+        assert_eq!(copy_stamp(0), "");
+        let stamp = copy_stamp(1_766_300_700_000);
+        let d = at(1_766_300_700_000).expect("ts hợp lệ");
+        assert_eq!(
+            stamp,
+            format!(
+                "{:02}/{:02}/{:04} {:02}:{:02}",
+                d.day(),
+                u8::from(d.month()),
+                d.year(),
+                d.hour(),
+                d.minute()
+            )
+        );
+        assert_eq!(stamp.len(), "dd/mm/yyyy HH:MM".len());
+    }
 
     #[test]
     fn initials_vietnamese_and_fallback() {

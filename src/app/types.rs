@@ -2837,6 +2837,27 @@ pub enum AppEvent {
     ComposerInsertText(String),
     ComposerSetDraft(String),
     FocusComposer,
+    /// Focus vào ô tìm kiếm trong hội thoại hiện tại (`Ctrl/Cmd+F`, #192).
+    FocusChatSearch,
+    /// Focus vào ô tìm kiếm tất cả hội thoại ở sidebar (`Ctrl/Cmd+Shift+F`, #192).
+    FocusGlobalSearch,
+    /// Bắt đầu chụp ảnh màn hình (2 chế độ: kèm hoặc ẩn cửa sổ Zalux).
+    StartScreenshotCapture { exclude_zalux: bool },
+    /// Menu chuột phải ảnh trong Lightbox yêu cầu quét chữ OCR ngay (Slice S9).
+    LightboxRunOcr,
+}
+
+/// Phiên chụp màn hình đang chờ xử lý (Slice S6: đính kèm ngay; S7 mở editor overlay).
+#[derive(Clone, Debug)]
+pub struct ScreenshotSession {
+    pub session_id: u64,
+    pub session_gen: u64,
+    pub screen: std::sync::Arc<crate::system::screenshot::CapturedScreen>,
+    pub bg_preview: Option<std::sync::Arc<gpui::RenderImage>>,
+    pub exclude_zalux: bool,
+    pub target_thread_id: Option<String>,
+    pub target_display_id: Option<gpui::DisplayId>,
+    pub target_display_bounds: Option<gpui::Bounds<gpui::Pixels>>,
 }
 
 #[cfg(test)]

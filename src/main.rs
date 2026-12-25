@@ -194,6 +194,14 @@ fn open_main_window(
             *reopening_main.borrow_mut() = false;
             cx.update(|cx| {
                 cx.activate(true);
+                // Mở lại từ notification trên Wayland: dùng activation token của
+                // notification server để compositor cho cửa sổ mới nhận focus.
+                #[cfg(target_os = "linux")]
+                if let Some(token) = system::wayland_activation::take_pending_token() {
+                    let _ = handle.update(cx, |_, window, _| {
+                        system::wayland_activation::activate(window, &token)
+                    });
+                }
             });
         }
         Err(err) => {
@@ -208,6 +216,13 @@ fn open_main_window(
 struct LightboxWinSlot {
     handle: Option<WindowHandle<Root>>,
     opening: bool,
+}
+
+#[derive(Default)]
+struct ScreenshotWinSlot {
+    handle: Option<WindowHandle<Root>>,
+    opening: bool,
+    session_id: u64,
 }
 
 /// Mở cửa sổ lightbox riêng (ảnh/video toàn cảnh như Zalo Web) và đồng bộ vòng đời
@@ -387,6 +402,133 @@ fn sync_lightbox_window(
                 s.lightbox_in_window = false;
                 cx.notify();
             });
+        }
+    }
+}
+
+/// Đồng bộ cửa sổ editor chụp màn hình toàn màn hình theo `store.screenshot_session`:
+/// mở cửa sổ `zalux-mod-screenshot` chứa `ScreenshotEditorView` khi có phiên,
+/// đóng cửa sổ khi phiên kết thúc. Đóng cửa sổ (nút X/hệ thống) luôn gọi
+/// `close_screenshot_session` để khôi phục cửa sổ chính nếu chụp ẩn Zalux.
+fn sync_screenshot_window(
+    store: &Entity<app::AppStore>,
+    slot: &Rc<RefCell<ScreenshotWinSlot>>,
+    cx: &mut App,
+) {
+    match store.read(cx).screenshot_session.clone() {
+        Some(session) => {
+            {
+                let s = slot.borrow();
+                if s.session_id == session.session_id && (s.handle.is_some() || s.opening) {
+                    return;
+                }
+            }
+            slot.borrow_mut().opening = true;
+            slot.borrow_mut().session_id = session.session_id;
+            let display_bounds = session
+                .target_display_bounds
+                .or_else(|| cx.primary_display().map(|d| d.bounds()))
+                .unwrap_or_else(|| {
+                    Bounds::centered(None, ui::zoom::unscaled_window_size(1280.0, 720.0), cx)
+                });
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Fullscreen(display_bounds)),
+                titlebar: None,
+                window_decorations: Some(WindowDecorations::Client),
+                focus: true,
+                show: true,
+                is_resizable: false,
+                is_minimizable: false,
+                display_id: session.target_display_id,
+                app_id: Some("zalux-mod-screenshot".to_string()),
+                ..Default::default()
+            };
+            let store_entity = store.clone();
+            let slot_open = slot.clone();
+            let session_open = session.clone();
+            let open_task = cx.open_window(opts, move |window, cx| {
+                let store_close = store_entity.clone();
+                let slot_close = slot_open.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    {
+                        let mut s = slot_close.borrow_mut();
+                        s.handle = None;
+                        s.opening = false;
+                    }
+                    app::screenshot_actions::close_screenshot_session(store_close.clone(), cx);
+                    true
+                });
+                let view = cx.new(|cx| {
+                    ui::screenshot_editor::ScreenshotEditorView::new(
+                        store_entity.clone(),
+                        session_open.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                cx.new(|cx| Root::new(view, window, cx))
+            });
+            let slot_spawn = slot.clone();
+            let store_flag = store.clone();
+            let sid = session.session_id;
+            cx.spawn(async move |cx: &mut AsyncApp| match open_task.await {
+                Ok(handle) => {
+                    let still_open =
+                        store_flag.update(cx, |s, _cx| {
+                            s.screenshot_session
+                                .as_ref()
+                                .is_some_and(|sess| sess.session_id == sid)
+                        });
+                    let mut sl = slot_spawn.borrow_mut();
+                    sl.opening = false;
+                    if still_open {
+                        sl.handle = Some(handle);
+                        drop(sl);
+                        // Hide mode minimized the main window, so Windows' foreground lock would leave this window behind other apps.
+                        #[cfg(not(target_os = "linux"))]
+                        if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                            cx.update(|cx| cx.activate(true));
+                        }
+                    } else {
+                        drop(sl);
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                }
+                Err(err) => {
+                    tracing::error!("Không thể mở cửa sổ editor chụp màn hình: {err:?}");
+                    slot_spawn.borrow_mut().opening = false;
+                    let store_err = store_flag.clone();
+                    cx.update(|cx| {
+                        let lang = store_err.read(cx).lang();
+                        let msg = if lang.is_en() {
+                            "Could not open the screenshot editor."
+                        } else {
+                            "Không mở được trình chỉnh sửa ảnh chụp."
+                        };
+                        store_err.update(cx, |s, cx| {
+                            s.show_toast(msg.to_string(), true, cx);
+                        });
+                        app::screenshot_actions::close_screenshot_session(
+                            store_err.clone(),
+                            cx,
+                        );
+                    });
+                }
+            })
+            .detach();
+        }
+        None => {
+            let handle = {
+                let mut s = slot.borrow_mut();
+                if !s.opening {
+                    s.handle.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(h) = handle {
+                let _ = h.update(cx, |_, window, _| window.remove_window());
+            }
         }
     }
 }
@@ -726,6 +868,7 @@ fn main() {
         gpui_component::init(cx);
         system::tray::on_app_launched();
         system::notification::on_app_launched();
+        app::install_native_clipboard_bridge(cx);
 
         // Nạp sẵn bộ font OFL (Inter + Be Vietnam Pro) cho tuỳ chọn đổi font tức thì trong Cài đặt.
         if let Err(err) = cx.text_system().add_fonts(ui::theme::bundled_ui_fonts()) {
@@ -919,6 +1062,8 @@ fn main() {
             Rc::new(RefCell::new(None));
         let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
         let lightbox_win: Rc<RefCell<LightboxWinSlot>> = Rc::new(RefCell::new(LightboxWinSlot::default()));
+        let screenshot_win: Rc<RefCell<ScreenshotWinSlot>> =
+            Rc::new(RefCell::new(ScreenshotWinSlot::default()));
         // Đồng bộ cửa sổ lightbox riêng theo vòng đời `store.lightbox` (#105 mở rộng):
         // mở khi có lightbox, đóng (và lưu hình học) khi đóng.
         {
@@ -926,6 +1071,15 @@ fn main() {
             let lb_store = store.clone();
             cx.observe(&store, move |_, cx| {
                 sync_lightbox_window(&lb_store, &lb_slot, cx);
+            })
+            .detach();
+        }
+        // Đồng bộ cửa sổ editor chụp màn hình theo `store.screenshot_session`.
+        {
+            let ss_store = store.clone();
+            let ss_slot = screenshot_win.clone();
+            cx.observe(&store, move |_, cx| {
+                sync_screenshot_window(&ss_store, &ss_slot, cx);
             })
             .detach();
         }
@@ -986,6 +1140,9 @@ fn main() {
                             .update(cx, |_, window, _| window.is_window_active())
                             .unwrap_or(false);
                         if is_active {
+                            // Đã ở trước: bỏ token notification (nếu có) để không dùng nhầm về sau.
+                            #[cfg(target_os = "linux")]
+                            let _ = system::wayland_activation::take_pending_token();
                             return;
                         }
                         // Trên Linux/Wayland, GPUI chưa hỗ trợ `window.activate_window()` nên cửa sổ
@@ -993,6 +1150,20 @@ fn main() {
                         // tạo lại surface sạch (giữ nguyên toàn bộ `AppStore`) để Wayland map & focus.
                         #[cfg(target_os = "linux")]
                         {
+                            // Bấm notification: server cấp activation token (xdg-activation) →
+                            // compositor cho phép nâng thẳng cửa sổ hiện có, không cần tạo lại.
+                            if let Some(token) = system::wayland_activation::take_pending_token() {
+                                let raised = h
+                                    .update(cx, |_, window, _| {
+                                        system::wayland_activation::activate(window, &token)
+                                    })
+                                    .unwrap_or(false);
+                                if raised {
+                                    return;
+                                }
+                                // Không nâng được (X11 / thiếu protocol): giữ token cho cửa sổ mới.
+                                system::wayland_activation::set_pending_token(token);
+                            }
                             *reopening_sub.borrow_mut() = true;
                             let logged_in = store.read(cx).logged_in;
                             let _ = h.update(cx, |_, window, _| {
@@ -1097,6 +1268,233 @@ fn main() {
                         snap.clone(),
                         cx,
                     );
+                }
+                app::AppEvent::StartScreenshotCapture { exclude_zalux } => {
+                    let exclude_zalux = *exclude_zalux;
+                    if store.read(cx).screenshot_capturing
+                        || store.read(cx).screenshot_session.is_some()
+                    {
+                        return;
+                    }
+                    let scale_hint = match *main_win_sub.borrow() {
+                        Some(h) => h
+                            .update(cx, |_, window, _| window.scale_factor())
+                            .ok()
+                            .filter(|s| s.is_finite() && *s > 0.0)
+                            .unwrap_or(1.0),
+                        None => 1.0,
+                    };
+                    let target_thread_id = store.read(cx).active.clone();
+                    let lang = store.read(cx).lang();
+                    // Chụp đúng màn hình đang hoạt động: thu thập danh sách màn hình từ GPUI
+                    // (logical bounds) + màn hình chứa cửa sổ chính làm fallback khi OS không đọc được con trỏ.
+                    let all_displays = cx.displays();
+                    let display_meta: Vec<(
+                        gpui::DisplayId,
+                        gpui::Bounds<gpui::Pixels>,
+                    )> = all_displays
+                        .iter()
+                        .map(|d| (d.id(), d.bounds()))
+                        .collect();
+                    let display_rects: Vec<system::screenshot::DisplayRect> = display_meta
+                        .iter()
+                        .map(|(_, b)| system::screenshot::DisplayRect {
+                            x: f32::from(b.origin.x),
+                            y: f32::from(b.origin.y),
+                            w: f32::from(b.size.width),
+                            h: f32::from(b.size.height),
+                        })
+                        .collect();
+                    let main_display_id = {
+                        let main_display = (*main_win_sub.borrow())
+                            .and_then(|h| h.update(cx, |_, w, cx| w.display(cx)).ok().flatten());
+                        main_display.map(|d| d.id())
+                    };
+                    let preferred_display_id = main_display_id
+                        .or_else(|| cx.primary_display().map(|d| d.id()));
+                    let preferred_idx = preferred_display_id
+                        .and_then(|id| all_displays.iter().position(|d| d.id() == id))
+                        .or(if all_displays.is_empty() { None } else { Some(0) });
+                    store.update(cx, |s, cx| {
+                        s.screenshot_capturing = true;
+                        cx.notify();
+                    });
+                    if exclude_zalux {
+                        if let Some(h) = *main_win_sub.borrow() {
+                            let _ = h.update(cx, |_, window, _| window.minimize_window());
+                        }
+                    }
+                    let sess_gen = store.read(cx).session_gen;
+                    let store_spawn = store.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        if exclude_zalux {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(240))
+                                .await;
+                        }
+                        let cursor_idx = {
+                            let cursor_displays = display_rects.clone();
+                            let display_ids: Vec<u64> =
+                                display_meta.iter().map(|(id, _)| u64::from(*id)).collect();
+                            app::spawn_bg(async move {
+                                tokio::task::spawn_blocking(move || {
+                                    // Windows: khớp trực tiếp HMONITOR -> DisplayId để không lệch
+                                    // toạ độ vật lý vs logical khi chạy scaling 125%/150%/mixed DPI.
+                                    if let Some(raw_id) =
+                                        system::screenshot::active_cursor_display_id()
+                                    {
+                                        if let Some(idx) =
+                                            display_ids.iter().position(|id| *id == raw_id)
+                                        {
+                                            return Some(idx);
+                                        }
+                                    }
+                                    system::screenshot::active_cursor_point().and_then(|(px, py)| {
+                                        system::screenshot::select_display_for_point(
+                                            &cursor_displays,
+                                            px,
+                                            py,
+                                        )
+                                    })
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        };
+                        let chosen_idx = cursor_idx.or(preferred_idx);
+                        let target_display_id = chosen_idx
+                            .and_then(|i| display_meta.get(i))
+                            .map(|(id, _)| *id);
+                        let target_display_bounds = chosen_idx
+                            .and_then(|i| display_meta.get(i))
+                            .map(|(_, b)| *b);
+                        let capture_target = system::screenshot::CaptureTarget {
+                            displays: display_rects,
+                            preferred_idx: chosen_idx,
+                        };
+                        let result = app::spawn_bg(system::screenshot::capture_screen(
+                            scale_hint,
+                            capture_target,
+                        ))
+                        .await;
+                        match result {
+                            Ok(Ok(captured)) => {
+                                // Dựng preview GPU ở nền (spawn_blocking): ảnh
+                                // lớn phải resize + chuyển BGRA ngoài luồng UI.
+                                let (cap_w, cap_h) = (captured.width, captured.height);
+                                let rgba_for_preview = captured.rgba.clone();
+                                let bg_preview = app::spawn_bg(async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        if cap_w.max(cap_h) > 4096 {
+                                            let scale =
+                                                4096.0 / cap_w.max(cap_h) as f32;
+                                            let nw = ((cap_w as f32 * scale).round()
+                                                as u32)
+                                                .max(1);
+                                            let nh = ((cap_h as f32 * scale).round()
+                                                as u32)
+                                                .max(1);
+                                            let raw = image::imageops::resize(
+                                                &rgba_for_preview,
+                                                nw,
+                                                nh,
+                                                image::imageops::FilterType::Triangle,
+                                            )
+                                            .into_raw();
+                                            app::media_cache::render_image_from_rgba(
+                                                nw, nh, raw,
+                                            )
+                                        } else {
+                                            app::media_cache::render_image_from_rgba(
+                                                cap_w,
+                                                cap_h,
+                                                rgba_for_preview.into_raw(),
+                                            )
+                                        }
+                                    })
+                                    .await
+                                })
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .flatten();
+                                let discarded = store_spawn.update(cx, |s, cx| {
+                                    if !s.logged_in
+                                        || s.app_lock.locked()
+                                        || s.session_gen != sess_gen
+                                    {
+                                        s.screenshot_capturing = false;
+                                        cx.notify();
+                                        return true;
+                                    }
+                                    s.screenshot_seq = s.screenshot_seq.wrapping_add(1);
+                                    let session_id = s.screenshot_seq;
+                                    s.screenshot_session = Some(app::ScreenshotSession {
+                                        session_id,
+                                        session_gen: sess_gen,
+                                        screen: std::sync::Arc::new(captured),
+                                        bg_preview,
+                                        exclude_zalux,
+                                        target_thread_id,
+                                        target_display_id,
+                                        target_display_bounds,
+                                    });
+                                    s.screenshot_capturing = false;
+                                    cx.notify();
+                                    false
+                                });
+                                if discarded && exclude_zalux {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                            Ok(Err(system::screenshot::CaptureError::Cancelled)) => {
+                                store_spawn.update(cx, |s, cx| {
+                                    s.screenshot_capturing = false;
+                                    cx.notify();
+                                });
+                                if exclude_zalux {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                let msg = err.user_message(lang);
+                                store_spawn.update(cx, |s, cx| {
+                                    s.screenshot_capturing = false;
+                                    s.show_toast(msg, true, cx);
+                                });
+                                if exclude_zalux {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                            Err(join_err) => {
+                                store_spawn.update(cx, |s, cx| {
+                                    s.screenshot_capturing = false;
+                                    let msg = if lang.is_en() {
+                                        format!("Screenshot task failed: {join_err}")
+                                    } else {
+                                        format!("Tác vụ chụp màn hình lỗi: {join_err}")
+                                    };
+                                    s.show_toast(msg, true, cx);
+                                });
+                                if exclude_zalux {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                        }
+                    })
+                    .detach();
                 }
                 _ => {}
             })

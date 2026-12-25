@@ -2804,6 +2804,7 @@ pub fn render_message_row(
 
             let st_row_hov = store.clone();
             let st_row_mm = store.clone();
+            let st_row_md = store.clone();
             let mut outer = div()
                 .id(ElementId::Name(SharedString::from(format!("row-wrap-{idx}"))))
                 .w_full()
@@ -2816,7 +2817,27 @@ pub fn render_message_row(
                 .on_hover(move |hovered, _, cx| {
                     set_msg_hover(&st_row_hov, msg_idx, *hovered, cx);
                 })
+                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                    let ctrl_or_cmd = ev.modifiers.control || ev.modifiers.platform;
+                    let shift = ev.modifiers.shift;
+                    if ctrl_or_cmd {
+                        cx.stop_propagation();
+                        chat_actions::ctrl_toggle_select_msg(st_row_md.clone(), msg_idx, cx);
+                    } else if shift {
+                        cx.stop_propagation();
+                        chat_actions::shift_select_msg_range(st_row_md.clone(), msg_idx, cx);
+                    } else if select_mode {
+                        cx.stop_propagation();
+                        chat_actions::begin_drag_select_msg(st_row_md.clone(), msg_idx, cx);
+                    }
+                })
                 .on_mouse_move(move |ev, _, cx| {
+                    // Kéo chọn (#199): quét qua hàng tin khác khi đang nhấn giữ.
+                    if ev.pressed_button == Some(MouseButton::Left)
+                        && st_row_mm.read(cx).select_drag_active
+                    {
+                        chat_actions::extend_drag_select_msg(st_row_mm.clone(), msg_idx, cx);
+                    }
                     if !rail_compact {
                         let top_y = CHAT_COMPOSER_TOP_Y.with(|c| c.get());
                         if logical(ev.position.y) >= top_y - 2.0 {
@@ -2829,7 +2850,6 @@ pub fn render_message_row(
                 });
 
             if select_mode {
-                let st_sel = store.clone();
                 let chk_bg = if is_selected {
                     pal.accent
                 } else {
@@ -2848,9 +2868,10 @@ pub fn render_message_row(
                     })
                     .rounded(px(10.0))
                     .cursor_pointer()
+                    // Chọn/bỏ chọn đã xử lý ở `on_mouse_down` phía trên (kéo chọn
+                    // cũng vậy) — KHÔNG toggle lần 2 ở `on_click` (#199).
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        chat_actions::toggle_select_msg(st_sel.clone(), msg_idx, cx);
                     })
                     .child(
                         div()
@@ -2991,9 +3012,12 @@ fn render_hover_toolbar(
             Box::new(move |_, _, cx| {
                 st_fwd.update(cx, |s, cx| {
                     s.close_popovers();
-                    s.forward_batch = None;
+                    let is_group = s.active_thread().is_some_and(|t| t.group);
+                    let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+                    let album = run.len() > 1;
                     s.forward_media = None;
-                    s.forward_for = Some(idx);
+                    s.forward_for = (!album).then_some(idx);
+                    s.forward_batch = album.then_some(run);
                     s.forward_search.clear();
                     cx.notify();
                 });
@@ -4479,7 +4503,20 @@ fn render_photo_album(
 
 fn file_ext_label(title: &str, url: &str) -> String {
     let pick = |s: &str| {
-        let base = s.split('?').next().unwrap_or(s);
+        // Chuỗi là URL → CHỈ nhìn URL path, không bao giờ lấy đuôi hostname
+        // (`*.dlfl.vn` → `VN`) làm định dạng file (#220).
+        let owned_path: String;
+        let base: &str = if s.contains("://") {
+            match reqwest::Url::parse(s.trim()) {
+                Ok(u) => {
+                    owned_path = u.path().to_string();
+                    &owned_path
+                }
+                Err(_) => s.split(['?', '#']).next().unwrap_or(s),
+            }
+        } else {
+            s.split(['?', '#']).next().unwrap_or(s)
+        };
         let seg = base.rsplit('/').next().unwrap_or(base);
         seg.rsplit_once('.')
             .map(|(_, e)| e.trim().to_ascii_uppercase())
@@ -4538,6 +4575,24 @@ fn ensure_local_file_lookup(store: &Entity<AppStore>, title: &str, url: &str, cx
         }
     })
     .detach();
+}
+
+pub(crate) fn file_name_label(name: &str) -> gpui::Div {
+    let (head, tail) = crate::ui::media::split_file_name(name);
+    div()
+        .flex()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .child(div().min_w_0().truncate().child(head.to_string()))
+        .child(
+            div()
+                .flex_none()
+                .max_w_full()
+                .truncate()
+                .text_ellipsis_start()
+                .child(tail.to_string()),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4782,8 +4837,7 @@ fn render_file_bubble(
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.text)
-                        .truncate()
-                        .child(full_file_title),
+                        .child(file_name_label(&full_file_title)),
                 )
                 .child(
                     div()
@@ -8659,6 +8713,26 @@ mod tests {
         assert_eq!(card.account_no, "00A9");
         assert!(parse_bankcard_html(r#"<b id="bank_bin">12a456</b>"#).is_none());
         assert!(parse_bankcard_html(r#"<b class="number_text">12-3</b>"#).is_none());
+    }
+
+    #[test]
+    fn file_ext_label_uses_path_only_never_host() {
+        assert_eq!(file_ext_label("[HD] Bao cao Q4.pdf", ""), "PDF");
+        assert_eq!(file_ext_label("bao.cao.2026.v1.pdf", ""), "PDF");
+        assert_eq!(file_ext_label("tai_lieu.pdf", "https://f45-zpg-r.dlfl.vn/abc123"), "PDF");
+        assert_eq!(
+            file_ext_label("", "https://f45-zpg-r.dlfl.vn/path/Bao%20cao.pdf?sig=1"),
+            "PDF"
+        );
+        assert_eq!(
+            file_ext_label("", "https://f45-zpg-r.dlfl.vn/abc123noext"),
+            "FILE",
+            "fallback từ href không đuôi phải là FILE, không phải VN (hostname)"
+        );
+        assert_eq!(
+            file_ext_label("https://f45-zpg-r.dlfl.vn/abc123", ""),
+            "FILE"
+        );
     }
 
     #[test]

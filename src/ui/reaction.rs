@@ -246,6 +246,48 @@ pub fn render_reaction_glyph_for_store(
     render_fallback_unicode_glyph(norm, size_px)
 }
 
+/// Dựng bản giảm bão hoà màu (~86%, giữ nguyên toàn bộ chi tiết & khối 3D gốc) của đúng emoji
+/// mặc định cho nút thả cảm xúc nhanh: nhìn biết ngay biểu tượng sẽ gửi mà vẫn phân biệt nhẹ nhàng
+/// với pill cảm xúc đã thả có màu rực rỡ.
+pub fn render_monochrome_reaction_glyph_for_store(
+    store: &Entity<AppStore>,
+    code: &str,
+    size_px: f32,
+    is_dark: bool,
+    cx: &mut App,
+) -> AnyElement {
+    let norm = norm_icon(code);
+    if let Some(pos) = resolve_reaction_sprite_pos(norm) {
+        if let Some(cell) =
+            crate::ui::common::request_monochrome_emoji_for_store(store, &pos, is_dark, cx)
+        {
+            return div()
+                .size(px(size_px))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .opacity(0.86)
+                .child(
+                    img(ImageSource::Render(cell))
+                        .size(px(size_px))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element();
+        }
+        return div()
+            .size(px(size_px))
+            .rounded_full()
+            .bg(crate::ui::theme::hexa(0x94a3b8, 0.14))
+            .flex_shrink_0()
+            .into_any_element();
+    }
+    div()
+        .opacity(0.6)
+        .child(render_fallback_unicode_glyph(norm, size_px))
+        .into_any_element()
+}
+
 /// Dựng 1 biểu tượng cảm xúc không chặn UI (chỉ đọc RAM cache `get_cached_emoji_cell`, fallback Unicode).
 #[allow(dead_code)]
 pub fn render_reaction_glyph(code: &str, size_px: f32) -> AnyElement {
@@ -392,8 +434,9 @@ pub fn render_reaction_pills(
         )
     };
 
+    let quick_size = if large { 30.0 } else { 25.0 };
     let previews = reaction_preview(msg, 3);
-    let mut row = div().flex().items_center().gap(px(4.0));
+    let mut row = div().h(px(quick_size)).flex().items_center().gap(px(4.0));
 
     if total > 0 {
         let st_detail = store.clone();
@@ -535,7 +578,9 @@ pub fn render_reaction_pills(
         row = row.child(anim_pill);
     }
 
-    if can_react {
+    // Nút thả cảm xúc nhanh chỉ hiện khi rê chuột vào tin nhắn (hoặc trong lightbox) kể cả khi
+    // tin nhắn đã có reaction, và luôn dùng biểu tượng đơn sắc đồng nhất để tránh nhầm với pill đã thả.
+    if can_react && (is_hovered || large) {
         let st_quick = store.clone();
         let st_ctx = store.clone();
         let st_hov_btn = store.clone();
@@ -554,8 +599,14 @@ pub fn render_reaction_pills(
             pal.border_strong
         };
 
-        let quick_size = if large { 30.0 } else { 23.0 };
-        let quick_glyph = if large { 17.0 } else { 13.5 };
+        let quick_glyph = if large { 21.0 } else { 17.5 };
+        let quick_icon = render_monochrome_reaction_glyph_for_store(
+            store,
+            &quick_code,
+            quick_glyph,
+            pal.is_dark,
+            cx,
+        );
         let quick_btn = div()
             .id(btn_id)
             .size(px(quick_size))
@@ -591,7 +642,7 @@ pub fn render_reaction_pills(
                     cx.notify();
                 });
             })
-            .child(render_reaction_glyph_for_store(store, &quick_code, quick_glyph, cx));
+            .child(quick_icon);
 
         let mut quick_anchor = div()
             .relative()

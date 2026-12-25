@@ -4,8 +4,12 @@ mod font_picker;
 mod ringtone;
 mod account;
 mod connections;
+mod audio_call;
+mod capture_ocr;
+mod hotkeys;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -14,8 +18,8 @@ use gpui::prelude::*;
 use crate::ui::stepped_slider::{Scale, SteppedSlider};
 use crate::ui::zoom::{self, logical, px};
 use gpui::{
-    AnyElement, App, AsyncApp, Bounds, Context, ElementId, Entity, FontWeight, ImageSource,
-    MouseButton, ObjectFit, Pixels, Render, ScrollHandle, SharedString, Subscription, Window,
+    AnyElement, App, AsyncApp, Bounds, Context, ElementId, Entity, FocusHandle, FontWeight, ImageSource,
+    MouseButton, ObjectFit, Pixels, Render, ScrollHandle, SharedString, StyledText, Subscription, Window,
     canvas, div, img, linear_color_stop, linear_gradient, relative,
 };
 use gpui_component::Sizable as _;
@@ -31,6 +35,7 @@ use crate::system::updater::{self, UpdatePhase, UpdateState};
 use crate::system::{SystemManager, sound, window_state};
 use crate::ui::common::{action_btn, modal_backdrop, modal_header, pill_badge, vertical_scrollbar};
 use crate::ui::icons::{IconKind, icon};
+use hotkeys::HotkeyAction;
 use crate::ui::theme::{Palette, hex, hexa, palette, sync_gpui_component_theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,27 +46,35 @@ enum SettingsTab {
     QuickReply,
     Data,
     System,
+    CaptureOcr,
+    Hotkeys,
 }
 
 impl SettingsTab {
+    /// Index cố định tương thích ngược: `4` luôn là `System` (rail/mobile dock
+    /// mở thẳng index 4 khi có bản cập nhật). Hai tab mới chiếm 5 và 6.
     fn from_index(idx: usize) -> Self {
         match idx {
             1 => Self::Privacy,
             2 => Self::Sound,
             3 => Self::QuickReply,
             4 => Self::System,
-            5 => Self::Data,
+            5 => Self::CaptureOcr,
+            6 => Self::Hotkeys,
+            7 => Self::Data,
             _ => Self::General,
         }
     }
 
-    fn all() -> [Self; 6] {
+    fn all() -> [Self; 8] {
         [
             Self::General,
             Self::Data,
             Self::Privacy,
-            Self::Sound,
+            Self::CaptureOcr,
             Self::QuickReply,
+            Self::Sound,
+            Self::Hotkeys,
             Self::System,
         ]
     }
@@ -74,6 +87,8 @@ impl SettingsTab {
             Self::Sound => "set-tab-sound",
             Self::QuickReply => "set-tab-quickreply",
             Self::System => "set-tab-system",
+            Self::CaptureOcr => "set-tab-capture-ocr",
+            Self::Hotkeys => "set-tab-hotkeys",
         }
     }
 
@@ -82,9 +97,65 @@ impl SettingsTab {
             Self::Data => t(lang, "Dữ liệu", "Data"),
             Self::General => t(lang, "Chung", "General"),
             Self::Privacy => t(lang, "Riêng tư", "Privacy"),
-            Self::Sound => t(lang, "Âm thanh", "Sound"),
-            Self::QuickReply => t(lang, "Phản hồi", "Quick Reply"),
+            Self::Sound => t(lang, "Âm thanh & Cuộc gọi", "Audio & Calls"),
+            Self::QuickReply => t(lang, "Phản hồi nhanh", "Quick Reply"),
             Self::System => t(lang, "Hệ thống", "System"),
+            Self::CaptureOcr => t(lang, "Chụp & OCR", "Capture & OCR"),
+            Self::Hotkeys => t(lang, "Phím tắt", "Shortcuts"),
+        }
+    }
+
+    fn icon(self) -> IconKind {
+        match self {
+            Self::General => IconKind::Sliders,
+            Self::Data => IconKind::Folder,
+            Self::CaptureOcr => IconKind::Screenshot,
+            Self::Hotkeys => IconKind::Keyboard,
+            Self::Privacy => IconKind::Shield,
+            Self::Sound => IconKind::Volume,
+            Self::QuickReply => IconKind::Chat,
+            Self::System => IconKind::Settings,
+        }
+    }
+
+    fn subtitle(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Data => t(lang, "Lưu trữ, đồng bộ và nhập lịch sử", "Storage, sync and history import"),
+            Self::General => t(
+                lang,
+                "Giao diện, soạn thảo và thông báo",
+                "Appearance, messaging and notifications",
+            ),
+            Self::CaptureOcr => t(
+                lang,
+                "Chụp màn hình và nhận diện chữ cục bộ",
+                "Screenshot and on-device text recognition",
+            ),
+            Self::Hotkeys => t(
+                lang,
+                "Tuỳ chỉnh tổ hợp phím toàn cục",
+                "Customise global keyboard shortcuts",
+            ),
+            Self::Privacy => t(
+                lang,
+                "Khoá ứng dụng và quyền riêng tư",
+                "App lock and privacy controls",
+            ),
+            Self::Sound => t(
+                lang,
+                "Thiết bị gọi, lọc ồn micro, webcam và nhạc chuông",
+                "Call devices, mic noise suppression, webcam & ringtones",
+            ),
+            Self::QuickReply => t(
+                lang,
+                "Câu trả lời nhanh khi từ chối cuộc gọi",
+                "Quick replies when declining calls",
+            ),
+            Self::System => t(
+                lang,
+                "Phiên bản, cập nhật và cài đặt hệ thống",
+                "Version, updates and system settings",
+            ),
         }
     }
 }
@@ -189,6 +260,7 @@ fn grouped_toggle_row(
     row.into_any_element()
 }
 
+#[allow(dead_code)]
 fn kbd_row(label: &'static str, keys: &'static str, pal: Palette) -> AnyElement {
     div()
         .flex_1()
@@ -245,97 +317,386 @@ fn clean_inline_md(s: &str) -> String {
     out
 }
 
-fn render_release_markdown(body: &str, pal: Palette, lang: Lang) -> AnyElement {
+fn normalize_release_heading(s: &str) -> String {
+    let lowered = clean_inline_md(s).to_lowercase();
+    let mut buf = String::with_capacity(lowered.len());
+    for ch in lowered.chars() {
+        match ch {
+            '-' | '—' | '–' | ':' | '|' | '·' | '[' | ']' | '(' | ')' | '/' => buf.push(' '),
+            _ => buf.push(ch),
+        }
+    }
+    buf.split_whitespace()
+        .map(|tok| tok.trim_matches(|c: char| c == '.' || c == ','))
+        .filter(|tok| !tok.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_redundant_release_heading(
+    heading: &str,
+    rel_tag: &str,
+    rel_version: &str,
+    rel_title: &str,
+) -> bool {
+    let h = normalize_release_heading(heading);
+    if h.is_empty() {
+        return false;
+    }
+    let version_bare = rel_version
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V');
+    let tag_bare = rel_tag.trim().trim_start_matches('v').trim_start_matches('V');
+    let mut targets: Vec<String> = Vec::new();
+    for cand in [
+        rel_title.to_string(),
+        rel_tag.to_string(),
+        rel_version.to_string(),
+        format!("v{version_bare}"),
+        tag_bare.to_string(),
+        version_bare.to_string(),
+    ] {
+        let n = normalize_release_heading(&cand);
+        if !n.is_empty() && !targets.contains(&n) {
+            targets.push(n);
+        }
+    }
+    if targets.iter().any(|t| t == &h) {
+        return true;
+    }
+    let version_tokens: Vec<String> = [
+        normalize_release_heading(rel_version),
+        normalize_release_heading(&format!("v{version_bare}")),
+        normalize_release_heading(rel_tag),
+        normalize_release_heading(tag_bare),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
+    let tokens: Vec<&str> = h.split_whitespace().collect();
+    let is_decorative = |tok: &str| {
+        matches!(
+            tok,
+            "zalux" | "release" | "releases" | "phiên" | "bản" | "version" | "v" | "changelog"
+        ) || (tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()))
+            || (tok.len() == 2 && tok.bytes().all(|b| b.is_ascii_digit()))
+    };
+    tokens.iter().any(|tok| version_tokens.iter().any(|vt| vt == tok))
+        && tokens
+            .iter()
+            .all(|tok| is_decorative(tok) || version_tokens.iter().any(|vt| vt == tok))
+}
+
+fn markdown_indent_level(raw_line: &str) -> usize {
+    let mut spaces = 0usize;
+    for ch in raw_line.chars() {
+        match ch {
+            ' ' => spaces += 1,
+            '\t' => spaces += 2,
+            _ => break,
+        }
+    }
+    (spaces / 2).min(3)
+}
+
+fn split_bold_lead(raw_item: &str) -> (Option<String>, String) {
+    let s = raw_item.trim();
+    if let Some(after_open) = s.strip_prefix("**") {
+        if let Some(end) = after_open.find("**") {
+            let lead_raw = &after_open[..end];
+            let lead_clean = clean_inline_md(lead_raw)
+                .trim()
+                .trim_end_matches([':', '—', '–', '-'])
+                .trim()
+                .to_string();
+            if !lead_clean.is_empty() {
+                let mut rest = after_open[end + 2..].trim_start();
+                if let Some(first) = rest.chars().next() {
+                    if matches!(first, ':' | '—' | '–' | '-') {
+                        rest = &rest[first.len_utf8()..];
+                    }
+                }
+                let rest_clean = clean_inline_md(rest).trim().to_string();
+                return (Some(lead_clean), rest_clean);
+            }
+        }
+    }
+    (None, clean_inline_md(s))
+}
+
+fn strip_ordered_list_prefix(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start();
+    let digit_len: usize = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .map(|c| c.len_utf8())
+        .sum();
+    if digit_len == 0 {
+        return None;
+    }
+    let after = &trimmed[digit_len..];
+    let rest = after.strip_prefix('.')?;
+    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    Some((&trimmed[..digit_len + 1], rest.trim_start()))
+}
+
+fn bold_lead_styled_text(full: String, lead_len: Option<usize>) -> StyledText {
+    match lead_len {
+        Some(len) if len > 0 && len <= full.len() && full.is_char_boundary(len) => {
+            StyledText::new(full).with_highlights([(0..len, FontWeight::BOLD.into())])
+        }
+        _ => StyledText::new(full),
+    }
+}
+
+fn release_item_content(raw_item: &str) -> (String, Option<usize>, String) {
+    let (lead, rest) = split_bold_lead(raw_item);
+    match lead {
+        Some(lead) if !rest.is_empty() => {
+            let full = format!("{lead}: {rest}");
+            let classify = full.clone();
+            (full, Some(lead.len()), classify)
+        }
+        Some(lead) => {
+            let classify = lead.clone();
+            let lead_len = lead.len();
+            (lead, Some(lead_len), classify)
+        }
+        None => (rest.clone(), None, rest),
+    }
+}
+
+fn render_release_markdown(
+    body: &str,
+    rel_tag: &str,
+    rel_version: &str,
+    rel_title: &str,
+    pal: Palette,
+    lang: Lang,
+) -> AnyElement {
     let mut col = div().w_full().flex().flex_col().gap(px(5.0));
     let mut has_any = false;
+    let mut in_section = false;
     for raw_line in body.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line == "---" || line == "***" {
             continue;
         }
-        has_any = true;
+        let indent_level = markdown_indent_level(raw_line);
         if let Some(rest) = line.strip_prefix("### ") {
             col = col.child(
                 div()
-                    .mt(px(4.0))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(pal.accent_fg)
-                    .whitespace_normal()
-                    .child(clean_inline_md(rest.trim())),
+                    .when(has_any, |d| d.mt(px(6.0)))
+                    .pl(px(4.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .w(px(2.5))
+                            .h(px(12.0))
+                            .rounded_full()
+                            .bg(pal.accent)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.accent_fg)
+                            .whitespace_normal()
+                            .child(clean_inline_md(rest.trim())),
+                    ),
             );
+            in_section = true;
+            has_any = true;
         } else if let Some(rest) = line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")) {
+            let heading = rest.trim();
+            if is_redundant_release_heading(heading, rel_tag, rel_version, rel_title) {
+                continue;
+            }
             col = col.child(
                 div()
-                    .mt(px(6.0))
-                    .pb(px(3.0))
+                    .when(has_any, |d| d.mt(px(8.0)))
+                    .pb(px(4.0))
                     .border_b_1()
                     .border_color(pal.line_soft)
-                    .text_size(px(12.5))
+                    .text_size(px(13.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(pal.text)
                     .whitespace_normal()
-                    .child(clean_inline_md(rest.trim())),
+                    .child(clean_inline_md(heading)),
             );
+            in_section = true;
+            has_any = true;
         } else if let Some(rest) = line
             .strip_prefix("- ")
             .or_else(|| line.strip_prefix("* "))
             .or_else(|| line.strip_prefix("• "))
         {
-            let cleaned = clean_inline_md(rest.trim());
-            let lc = cleaned.to_ascii_lowercase();
-            let (marker, marker_color) = if lc.starts_with("fix")
-                || lc.contains("sửa")
-                || lc.contains("khắc phục")
-                || lc.contains("bug")
-            {
-                ("~", pal.accent_fg)
-            } else if lc.starts_with("sec") || lc.contains("bảo mật") {
-                ("!", pal.amber)
+            let (full_text, lead_len, cleaned) = release_item_content(rest.trim());
+            let base_pl = if in_section { 12.0 } else { 4.0 };
+            let pl = base_pl + (indent_level as f32) * 18.0;
+            let (text_size, line_h) = if indent_level == 0 {
+                (px(12.0), px(18.5))
             } else {
-                ("+", pal.green)
+                (px(11.8), px(18.0))
+            };
+            let marker_el: AnyElement = if indent_level == 0 {
+                let lc = cleaned.to_ascii_lowercase();
+                let (marker, marker_color) = if lc.starts_with("fix")
+                    || lc.contains("sửa")
+                    || lc.contains("khắc phục")
+                    || lc.contains("bug")
+                {
+                    ("~", pal.accent_fg)
+                } else if lc.starts_with("sec") || lc.contains("bảo mật") {
+                    ("!", pal.amber)
+                } else {
+                    ("+", pal.green)
+                };
+                div()
+                    .w(px(14.0))
+                    .h(px(16.0))
+                    .mt(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(pal.surface2)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(marker_color)
+                    .flex_shrink_0()
+                    .child(marker)
+                    .into_any_element()
+            } else {
+                let dot = div()
+                    .size(px(4.5))
+                    .mt(px(7.0))
+                    .rounded_full()
+                    .flex_shrink_0();
+                if indent_level == 1 {
+                    dot.bg(pal.muted).into_any_element()
+                } else {
+                    dot.border_1().border_color(pal.muted).into_any_element()
+                }
             };
             col = col.child(
                 div()
                     .w_full()
-                    .pl(px(4.0))
+                    .pl(px(pl))
                     .flex()
                     .items_start()
                     .gap(px(7.0))
-                    .child(
-                        div()
-                            .w(px(14.0))
-                            .h(px(16.0))
-                            .mt(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(pal.surface2)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(marker_color)
-                            .flex_shrink_0()
-                            .child(marker),
-                    )
+                    .child(marker_el)
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(12.0))
+                            .text_size(text_size)
+                            .line_height(line_h)
                             .text_color(pal.text2)
                             .whitespace_normal()
-                            .child(cleaned),
+                            .child(bold_lead_styled_text(full_text, lead_len)),
                     ),
             );
-        } else {
+            has_any = true;
+        } else if let Some((num, rest)) = strip_ordered_list_prefix(line) {
+            let (full_text, lead_len, _) = release_item_content(rest.trim());
+            let base_pl = if in_section { 12.0 } else { 4.0 };
+            let pl = base_pl + (indent_level as f32) * 18.0;
+            let (text_size, line_h) = if indent_level == 0 {
+                (px(12.0), px(18.5))
+            } else {
+                (px(11.8), px(18.0))
+            };
+            let marker_el: AnyElement = if indent_level == 0 {
+                div()
+                    .min_w(px(14.0))
+                    .h(px(16.0))
+                    .mt(px(1.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.accent_fg)
+                    .flex_shrink_0()
+                    .child(num.to_string())
+                    .into_any_element()
+            } else {
+                let dot = div()
+                    .size(px(4.5))
+                    .mt(px(7.0))
+                    .rounded_full()
+                    .flex_shrink_0();
+                if indent_level == 1 {
+                    dot.bg(pal.muted).into_any_element()
+                } else {
+                    dot.border_1().border_color(pal.muted).into_any_element()
+                }
+            };
             col = col.child(
                 div()
+                    .w_full()
+                    .pl(px(pl))
+                    .flex()
+                    .items_start()
+                    .gap(px(7.0))
+                    .child(marker_el)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(text_size)
+                            .line_height(line_h)
+                            .text_color(pal.text2)
+                            .whitespace_normal()
+                            .child(bold_lead_styled_text(full_text, lead_len)),
+                    ),
+            );
+            has_any = true;
+        } else if line.starts_with('>') {
+            let content = line.trim_start_matches('>').trim();
+            if content.is_empty() {
+                continue;
+            }
+            col = col.child(
+                div()
+                    .w_full()
+                    .pl(px(if in_section { 12.0 } else { 4.0 }))
+                    .child(
+                        div()
+                            .w_full()
+                            .pl(px(10.0))
+                            .py(px(3.0))
+                            .border_l_2()
+                            .border_color(pal.accent_border)
+                            .text_size(px(11.8))
+                            .line_height(px(18.0))
+                            .text_color(pal.muted)
+                            .whitespace_normal()
+                            .child(clean_inline_md(content)),
+                    ),
+            );
+            has_any = true;
+        } else {
+            let pl = (if in_section { 12.0 } else { 2.0 }) + (indent_level as f32) * 14.0;
+            col = col.child(
+                div()
+                    .w_full()
+                    .pl(px(pl))
                     .text_size(px(12.0))
-                    .text_color(pal.muted)
+                    .line_height(px(18.5))
+                    .text_color(pal.text2)
                     .whitespace_normal()
                     .child(clean_inline_md(line)),
             );
+            has_any = true;
         }
     }
     if !has_any {
@@ -838,6 +1199,8 @@ pub struct SettingsModalView {
     oled_reveal: ToggleMotion,
     oled_switch: ToggleMotion,
     sound_sub: usize, // 0 = Nhạc chuông, 1 = Thông báo
+    audio_call_section: usize, // 0 = Thiết bị & Cuộc gọi, 1 = Nhạc chuông & Thông báo
+    audio_call: audio_call::AudioCallState,
     playing_file: Option<String>,
     ring: ringtone::Draft,
     playing_seq: u64,
@@ -891,6 +1254,28 @@ pub struct SettingsModalView {
     noti_diag: Option<crate::system::notification::NotificationDiagReport>,
     last_lang: Lang,
     body_scroll: ScrollHandle,
+    sound_ring_scroll: ScrollHandle,
+    sound_noti_scroll: ScrollHandle,
+    /// Cần tự cuộn tới đúng dòng Nhạc chuông / Thông báo đang dùng khi vừa vào mục này.
+    sound_focus_pending: bool,
+    release_notes_scroll: ScrollHandle,
+    /// Đang ghi tổ hợp phím mới cho hành động này (Live Key Recorder, S5).
+    recording_hotkey: Option<HotkeyAction>,
+    /// Tổ hợp vừa ghi bị trùng với một hành động khác, chờ người dùng xác nhận ghi đè/huỷ.
+    hotkey_conflict: Option<(HotkeyAction, String, &'static str)>,
+    /// Kết quả thăm dò khả dụng từng phím tắt (chấm xanh/đỏ/vàng kiểu ShareX).
+    hotkey_probe_results: HashMap<&'static str, crate::system::hotkey_probe::HotkeyProbeStatus>,
+    /// Thế hệ lần thăm dò gần nhất để bỏ qua kết quả cũ về muộn.
+    hotkey_probe_gen: u64,
+    /// Mốc thời gian bắt đầu animation mở modal (180ms ease-out-quint).
+    open_anim_start: Option<Instant>,
+    /// Mốc thời gian bắt đầu animation đổi tab (140ms; 0ms khi đổi bằng bàn phím).
+    tab_anim_start: Option<Instant>,
+    tab_changed_by_keyboard: bool,
+    /// Focus handle của card modal khi đang ghi phím tắt (stop_propagation trước RootShell).
+    focus_handle: FocusHandle,
+    /// Focus handle của rail danh mục để ↑/↓ chuyển tab.
+    nav_focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -946,9 +1331,17 @@ impl SettingsModalView {
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&ai_search, window, |_, _, _: &InputEvent, _, cx| cx.notify()));
         subs.push(cx.observe(&store, |this, store, cx| {
+            let stop_audio_tests = {
+                let s = store.read(cx);
+                !s.settings_open || s.call_state.is_some() || s.group_call.is_some()
+            };
+            if stop_audio_tests {
+                this.audio_call.stop_all_tests();
+            }
             if !store.read(cx).settings_open {
                 sound::stop_preview();
                 this.playing_file = None;
+                this.playing_seq = this.playing_seq.wrapping_add(1);
                 this.ring.release();
                 let was_drag = this.picker_drag_sv || this.picker_drag_hue;
                 this.picker_drag_sv = false;
@@ -971,6 +1364,9 @@ impl SettingsModalView {
                 this.font_dropdown_open = false;
                 this.sidebar_config_open = false;
                 this.primary_hex_open = false;
+                this.recording_hotkey = None;
+                this.hotkey_conflict = None;
+                this.sound_focus_pending = true;
             }
             cx.notify();
         }));
@@ -1057,6 +1453,8 @@ impl SettingsModalView {
             oled_switch: ToggleMotion::default(),
             sound_sub: 0,
             ring: Default::default(),
+            audio_call_section: 0,
+            audio_call: Default::default(),
             playing_file: None,
             playing_seq: 0,
             pin_input,
@@ -1109,6 +1507,19 @@ impl SettingsModalView {
             pending_ai_model_sync: None,
             last_lang: lang,
             body_scroll: ScrollHandle::new(),
+            sound_ring_scroll: ScrollHandle::new(),
+            sound_noti_scroll: ScrollHandle::new(),
+            sound_focus_pending: true,
+            release_notes_scroll: ScrollHandle::new(),
+            recording_hotkey: None,
+            hotkey_conflict: None,
+            hotkey_probe_results: HashMap::new(),
+            hotkey_probe_gen: 0,
+            open_anim_start: None,
+            tab_anim_start: None,
+            tab_changed_by_keyboard: false,
+            focus_handle: cx.focus_handle(),
+            nav_focus_handle: cx.focus_handle(),
             _subs: subs,
         }
     }
@@ -1236,6 +1647,15 @@ impl SettingsModalView {
 
     /// Đóng lớp popup con trên cùng khi nhấn `Escape`; trả về `true` nếu đã tiêu thụ phím.
     pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.audio_call.open_dropdown.is_some() {
+            self.audio_call.open_dropdown = None;
+            cx.notify();
+            return true;
+        }
+        if self.recording_hotkey.is_some() {
+            self.cancel_hotkey_recording(cx);
+            return true;
+        }
         if self.primary_hex_open {
             let was_drag = self.picker_drag_sv || self.picker_drag_hue;
             self.picker_drag_sv = false;
@@ -1273,7 +1693,28 @@ impl SettingsModalView {
         false
     }
 
+    /// Đang ghi phím tắt? (RootShell dùng để chặn shortcut toàn cục khi ghi.)
+    pub fn is_recording_hotkey_pub(&self) -> bool {
+        self.recording_hotkey.is_some()
+    }
+
+    /// Ủy quyền keystroke cho Live Key Recorder khi đang ghi; `true` nếu đã tiêu thụ.
+    pub fn try_handle_recording_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.recording_hotkey.is_some() {
+            self.handle_recording_key_down(event, window, cx)
+        } else {
+            false
+        }
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
+        self.audio_call.stop_all_tests();
+        self.audio_call.release_bg_thumbs();
         sound::stop_preview();
         self.playing_file = None;
         self.editing_qr_idx = None;
@@ -1284,6 +1725,8 @@ impl SettingsModalView {
         self.font_dropdown_open = false;
         self.sidebar_config_open = false;
         self.primary_hex_open = false;
+        self.recording_hotkey = None;
+        self.hotkey_conflict = None;
         let was_drag = self.picker_drag_sv || self.picker_drag_hue;
         self.picker_drag_sv = false;
         self.picker_drag_hue = false;
@@ -1299,7 +1742,38 @@ impl SettingsModalView {
         });
     }
 
+    /// Thăm dò khả dụng toàn bộ phím tắt ở nền (không chặn UI thread): mỗi lần gọi
+    /// tăng thế hệ để kết quả cũ về muộn không ghi đè kết quả mới hơn.
+    pub(super) fn refresh_hotkey_probes(&mut self, cx: &mut Context<Self>) {
+        self.hotkey_probe_gen = self.hotkey_probe_gen.wrapping_add(1);
+        let gen = self.hotkey_probe_gen;
+        let prefs = self.store.read(cx).shell_settings.hotkeys.clone();
+        cx.spawn(async move |weak, cx| {
+            let results = crate::app::spawn_bg(async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::system::hotkey_probe::probe_all_hotkeys(&prefs)
+                })
+                .await
+                .unwrap_or_default()
+            })
+            .await
+            .ok()
+            .unwrap_or_default();
+            let _ = weak.update(cx, |this, cx| {
+                if this.hotkey_probe_gen == gen {
+                    this.hotkey_probe_results = results;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.tab == SettingsTab::Sound && tab != SettingsTab::Sound {
+            self.playing_seq = self.playing_seq.wrapping_add(1);
+            self.audio_call.stop_all_tests();
+        }
         if tab != SettingsTab::Sound && self.playing_file.is_some() {
             sound::stop_preview();
             self.playing_file = None;
@@ -1311,15 +1785,61 @@ impl SettingsModalView {
         self.font_dropdown_open = false;
         self.sidebar_config_open = false;
         self.primary_hex_open = false;
+        self.recording_hotkey = None;
+        self.hotkey_conflict = None;
         self.tab = tab;
         self.data.loaded = None;
+        self.tab_anim_start = Some(Instant::now());
+        self.tab_changed_by_keyboard = false;
         if tab == SettingsTab::System {
             updater_actions::load_releases_history(self.store.clone(), false, cx);
         }
         if tab == SettingsTab::Privacy {
             self.load_account_display_seen(false, cx);
         }
+        if tab == SettingsTab::Sound {
+            self.sound_focus_pending = true;
+            self.refresh_audio_call_devices(cx);
+        }
+        if matches!(tab, SettingsTab::CaptureOcr | SettingsTab::Hotkeys) {
+            self.refresh_hotkey_probes(cx);
+        }
         cx.notify();
+    }
+
+    /// Đổi tab bằng bàn phím (↑/↓ trên rail): tức thì, không animation.
+    fn select_tab_by_keyboard(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let all = SettingsTab::all();
+        let cur = all.iter().position(|t| *t == self.tab).unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(all.len() as isize) as usize;
+        self.tab_changed_by_keyboard = true;
+        self.tab_anim_start = None;
+        self.select_tab(all[next], cx);
+        // select_tab đặt lại cờ chuột; khôi phục cờ bàn phím sau khi đổi.
+        self.tab_changed_by_keyboard = true;
+        self.tab_anim_start = None;
+    }
+
+    /// ↑/↓ khi rail đang focus: chuyển tab tức thì. `true` nếu đã tiêu thụ phím.
+    pub fn handle_nav_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.recording_hotkey.is_some() {
+            return false;
+        }
+        match event.keystroke.key.as_str() {
+            "up" => {
+                self.select_tab_by_keyboard(-1, cx);
+                true
+            }
+            "down" => {
+                self.select_tab_by_keyboard(1, cx);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn open_release_preview(&mut self, cx: &mut Context<Self>) {
@@ -2432,12 +2952,216 @@ impl SettingsModalView {
     // Tab 1: Chung (General)
     // -----------------------------------------------------------------------
 
+    fn render_downloads(&self, lang: Lang, cfg: &window_state::ShellSettings, pal: Palette) -> AnyElement {
+        let downloads_card = {
+                let eff_dir = window_state::effective_download_dir();
+                let eff_str = eff_dir.to_string_lossy().to_string();
+                let is_custom = !cfg.download_dir.trim().is_empty();
+                let st_pick = self.store.clone();
+                let st_rst = self.store.clone();
+                let st_stor = self.store.clone();
+                let title_pick = t(
+                    lang,
+                    "Chọn thư mục tải xuống mặc định",
+                    "Choose default download folder",
+                )
+                .to_string();
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .size(px(30.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon(IconKind::Folder, 15.0, pal.accent_fg)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(t(
+                                                lang,
+                                                "Thư mục tải xuống mặc định",
+                                                "Default download folder",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.muted)
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(eff_str),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("set-dl-pick")
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(hexa(pal.accent_rgb, if pal.is_dark { 0.14 } else { 0.08 }))
+                                    .border_1()
+                                    .border_color(hexa(pal.accent_rgb, 0.24))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.accent_fg)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hexa(pal.accent_rgb, if pal.is_dark { 0.22 } else { 0.14 })))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let st = st_pick.clone();
+                                        let title = title_pick.clone();
+                                        let init = eff_dir.clone();
+                                        cx.spawn(async move |cx: &mut AsyncApp| {
+                                            let picked = crate::app::spawn_bg(async move {
+                                                crate::app::pick_folder_native(&title, Some(&init))
+                                                    .await
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                            if let Some(dir) = picked {
+                                                let _ = cx.update(|cx| {
+                                                    apply_shell_patch(
+                                                        &st,
+                                                        json!({ "download_dir": dir }),
+                                                        None,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    })
+                                    .child(icon(IconKind::Folder, 12.5, pal.accent_fg))
+                                    .child(t(lang, "Chọn thư mục", "Choose")),
+                            )
+                            .when(is_custom, |el| {
+                                el.child(
+                                    div()
+                                        .id("set-dl-reset")
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .bg(pal.surface)
+                                        .border_1()
+                                        .border_color(pal.border)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .text_color(pal.muted)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(pal.surface3))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            apply_shell_patch(
+                                                &st_rst,
+                                                json!({ "download_dir": "" }),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        })
+                                        .child(icon(IconKind::Refresh, 11.5, pal.muted))
+                                        .child(t(lang, "Mặc định", "Reset")),
+                                )
+                            })
+                            .child({
+                                let pie_fg = if pal.is_dark { hex(0xa78bfa) } else { hex(0x6d28d9) };
+                                div()
+                                    .id("set-open-storage")
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(hexa(0x8b5cf6, if pal.is_dark { 0.16 } else { 0.09 }))
+                                    .border_1()
+                                    .border_color(hexa(0x8b5cf6, 0.26))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pie_fg)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hexa(0x8b5cf6, if pal.is_dark { 0.24 } else { 0.16 })))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        st_stor.update(cx, |s, cx| {
+                                            s.settings_open = false;
+                                            s.storage_modal_open = true;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(icon(IconKind::PieChart, 12.5, pie_fg))
+                                    .child(t(lang, "Dung lượng", "Storage"))
+                            }),
+                    )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(section_title(t(lang, "Tải xuống", "Downloads"), pal))
+            .child(downloads_card)
+            .into_any_element()
+    }
+
     fn render_general_tab(
         &self,
         oled: Option<AnyElement>,
         lang: Lang,
         cfg: &window_state::ShellSettings,
         pal: Palette,
+        is_wide: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cur_lang = lang.code();
@@ -2654,6 +3378,7 @@ impl SettingsModalView {
                     .px(px(12.0))
                     .py(px(5.5))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
@@ -2687,6 +3412,7 @@ impl SettingsModalView {
                     .child(
                         div()
                             .w(px(282.0))
+                            .max_w_full()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -2960,6 +3686,7 @@ impl SettingsModalView {
                     .px(px(12.0))
                     .py(px(5.5))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
@@ -3393,6 +4120,7 @@ impl SettingsModalView {
                     .px(px(12.0))
                     .py(px(5.5))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
@@ -3426,6 +4154,7 @@ impl SettingsModalView {
                     .child(
                         div()
                             .w(px(APPEARANCE_CONTROL_WIDTH))
+                            .max_w_full()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -3449,6 +4178,7 @@ impl SettingsModalView {
                     .px(px(12.0))
                     .py(px(5.5))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
@@ -3482,6 +4212,7 @@ impl SettingsModalView {
                     .child(
                         div()
                             .w(px(APPEARANCE_CONTROL_WIDTH))
+                            .max_w_full()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -3865,200 +4596,20 @@ impl SettingsModalView {
             });
 
         div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(4.5))
+            .gap(px(if is_wide { 10.0 } else { 4.5 }))
             .child(section_title(
                 t(lang, "Giao diện & hiển thị", "Appearance & display"),
                 pal,
             ))
             .child(appearance_group)
-            .child(
-                div()
-                    .mt(px(2.0))
-                    .child(section_title(
-                        t(lang, "Soạn thảo & thông báo", "Messaging & notifications"),
-                        pal,
-                    )),
-            )
+            .child(section_title(
+                t(lang, "Soạn thảo & thông báo", "Messaging & notifications"),
+                pal,
+            ))
             .child(messaging_group)
-            .into_any_element()
-    }
-
-    fn render_downloads(&self, lang: Lang, cfg: &window_state::ShellSettings, pal: Palette) -> AnyElement {
-        div().flex().flex_col().gap(px(5.0))
-            .child(
-                div()
-                    .mt(px(2.0))
-                    .child(section_title(
-                        t(lang, "Tải xuống & lưu trữ", "Downloads & storage"),
-                        pal,
-                    )),
-            )
-            .child({
-                let eff_dir = window_state::effective_download_dir();
-                let eff_str = eff_dir.to_string_lossy().to_string();
-                let is_custom = !cfg.download_dir.trim().is_empty();
-                let st_pick = self.store.clone();
-                let st_rst = self.store.clone();
-                let st_stor = self.store.clone();
-                let title_pick = t(
-                    lang,
-                    "Chọn thư mục tải xuống mặc định",
-                    "Choose default download folder",
-                )
-                .to_string();
-                div()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(7.5))
-                    .rounded(px(11.0))
-                    .bg(pal.surface2)
-                    .border_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(icon(IconKind::Folder, 16.0, pal.accent_fg))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.text)
-                                    .child(t(
-                                        lang,
-                                        "Thư mục tải xuống mặc định",
-                                        "Default download folder",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(pal.muted)
-                                    .truncate()
-                                    .child(eff_str),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id("set-dl-pick")
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(hexa(pal.accent_rgb, if pal.is_dark { 0.14 } else { 0.08 }))
-                                    .border_1()
-                                    .border_color(hexa(pal.accent_rgb, 0.24))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.accent_fg)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hexa(pal.accent_rgb, if pal.is_dark { 0.22 } else { 0.14 })))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        let st = st_pick.clone();
-                                        let title = title_pick.clone();
-                                        let init = eff_dir.clone();
-                                        cx.spawn(async move |cx: &mut AsyncApp| {
-                                            let picked = crate::app::spawn_bg(async move {
-                                                crate::app::pick_folder_native(&title, Some(&init))
-                                                    .await
-                                            })
-                                            .await
-                                            .ok()
-                                            .flatten();
-                                            if let Some(dir) = picked {
-                                                let _ = cx.update(|cx| {
-                                                    apply_shell_patch(
-                                                        &st,
-                                                        json!({ "download_dir": dir }),
-                                                        None,
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        })
-                                        .detach();
-                                    })
-                                    .child(icon(IconKind::Folder, 12.5, pal.accent_fg))
-                                    .child(t(lang, "Chọn thư mục", "Choose")),
-                            )
-                            .when(is_custom, |el| {
-                                el.child(
-                                    div()
-                                        .id("set-dl-reset")
-                                        .px(px(8.0))
-                                        .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .bg(pal.surface)
-                                        .border_1()
-                                        .border_color(pal.border)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .text_size(px(11.5))
-                                        .text_color(pal.muted)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(pal.surface3))
-                                        .on_click(move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            apply_shell_patch(
-                                                &st_rst,
-                                                json!({ "download_dir": "" }),
-                                                Some(window),
-                                                cx,
-                                            );
-                                        })
-                                        .child(icon(IconKind::Refresh, 11.5, pal.muted))
-                                        .child(t(lang, "Mặc định", "Reset")),
-                                )
-                            })
-                            .child({
-                                let pie_fg = if pal.is_dark { hex(0xa78bfa) } else { hex(0x6d28d9) };
-                                div()
-                                    .id("set-open-storage")
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(hexa(0x8b5cf6, if pal.is_dark { 0.16 } else { 0.09 }))
-                                    .border_1()
-                                    .border_color(hexa(0x8b5cf6, 0.26))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pie_fg)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hexa(0x8b5cf6, if pal.is_dark { 0.24 } else { 0.16 })))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        st_stor.update(cx, |s, cx| {
-                                            s.settings_open = false;
-                                            s.storage_modal_open = true;
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(icon(IconKind::PieChart, 12.5, pie_fg))
-                                    .child(t(lang, "Dung lượng", "Storage"))
-                            }),
-                    )
-            })
             .into_any_element()
     }
 
@@ -4072,6 +4623,7 @@ impl SettingsModalView {
         cfg: &window_state::ShellSettings,
         _hidden_pin_count: usize,
         pal: Palette,
+        is_wide: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = cfg.privacy_count();
@@ -4121,6 +4673,8 @@ impl SettingsModalView {
                 })
                 .text_size(px(10.0))
                 .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .flex_shrink_0()
                 .text_color(if enabled { pal.green } else { pal.muted })
                 .child(if enabled {
                     t(lang, "Đang bật", "On")
@@ -4313,15 +4867,15 @@ impl SettingsModalView {
                     card = card.child(
                         div()
                             .w_full()
-                            .pl(px(55.0))
-                            .pr(px(14.0))
+                            .px(px(14.0))
                             .py(px(8.0))
                             .border_t_1()
                             .border_color(pal.line_soft)
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .text_size(px(11.5))
@@ -4336,18 +4890,18 @@ impl SettingsModalView {
                     );
                 }
             }
+            let lock_key =
+                hotkeys::format_combo_display(&cfg.hotkeys.lock_app, cfg!(target_os = "macos"));
             let hint = if enabled {
-                t(
-                    lang,
-                    "Nhấn Ctrl+L để khoá ngay · PIN chỉ lưu trên thiết bị này",
-                    "Press Ctrl+L to lock now · PIN stays on this device",
-                )
+                if lang.is_en() {
+                    format!("Press {lock_key} to lock now · PIN stays on this device")
+                } else {
+                    format!("Nhấn {lock_key} để khoá ngay · PIN chỉ lưu trên thiết bị này")
+                }
+            } else if lang.is_en() {
+                format!("Press {lock_key} to set up a PIN quickly")
             } else {
-                t(
-                    lang,
-                    "Nhấn Ctrl+L để tạo PIN nhanh",
-                    "Press Ctrl+L to set up a PIN quickly",
-                )
+                format!("Nhấn {lock_key} để tạo PIN nhanh")
             };
             card = card.child(
                 div()
@@ -4377,11 +4931,102 @@ impl SettingsModalView {
             card.into_any_element()
         };
 
-        div()
+        let info_note = div()
+            .w_full()
+            .overflow_hidden()
+            .px(px(12.0))
+            .py(px(9.0))
+            .rounded(px(10.0))
+            .bg(hexa(pal.accent_rgb, if pal.is_dark { 0.07 } else { 0.06 }))
+            .border_1()
+            .border_color(hexa(pal.accent_rgb, 0.20))
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .mt(px(1.0))
+                    .flex_shrink_0()
+                    .child(icon(IconKind::Info, 15.0, pal.accent_fg)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(11.5))
+                    .text_color(pal.text2)
+                    .child(t(
+                        lang,
+                        "Các tuỳ chọn trên chỉ áp dụng cục bộ trong Zalux Mod trên máy tính, không đổi cài đặt Zalo điện thoại.",
+                        "The shields above apply locally inside Zalux Mod on desktop without modifying your Zalo mobile settings.",
+                    )),
+            );
+
+        let account_seen_toggle = {
+            let view_toggle = cx.entity();
+            let acct_seen_on = self.account_display_seen.unwrap_or(cfg.account_display_seen);
+            toggle_row(
+                "set-account-display-seen",
+                IconKind::CheckDouble,
+                t(lang, "Hiển thị trạng thái \"Đã xem\"", "Show \"Seen\" status"),
+                t(
+                    lang,
+                    "Để đồng bộ trạng thái đã xem với đối phương",
+                    "Sync read status with the other person",
+                ),
+                acct_seen_on,
+                self.account_seen_saving,
+                pal,
+                move |v, _window, cx| {
+                    view_toggle.update(cx, |this, cx| {
+                        this.toggle_account_display_seen(v, cx);
+                    });
+                },
+            )
+        };
+
+        let status_strip = div()
+            .w_full()
+            .overflow_hidden()
+            .px(px(13.0))
+            .py(px(10.0))
+            .rounded(px(11.0))
+            .bg(if count > 0 {
+                hexa(0x22c55e, if pal.is_dark { 0.11 } else { 0.10 })
+            } else {
+                pal.surface
+            })
+            .border_1()
+            .border_color(if count > 0 {
+                hexa(0x22c55e, 0.30)
+            } else {
+                pal.border
+            })
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .child(
+                div()
+                    .size(px(8.0))
+                    .rounded_full()
+                    .bg(if count > 0 { pal.green } else { pal.faint })
+                    .flex_shrink_0(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(12.0))
+                    .text_color(if count > 0 { pal.green } else { pal.muted })
+                    .child(status_text),
+            );
+
+        let shields_col = div()
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .child(pin_row)
             .child(section_title(
                 t(
                     lang,
@@ -4443,160 +5088,54 @@ impl SettingsModalView {
                     apply_shell_patch(&st_seen, json!({ "hide_seen": v }), Some(window), cx);
                 },
             ))
-            // Info note (matches .za-info-note)
-            .child(
-                div()
-                    .w_full()
-                    .overflow_hidden()
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .rounded(px(10.0))
-                    .bg(hexa(pal.accent_rgb, if pal.is_dark { 0.07 } else { 0.06 }))
-                    .border_1()
-                    .border_color(hexa(pal.accent_rgb, 0.20))
-                    .flex()
-                    .items_start()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .mt(px(1.0))
-                            .flex_shrink_0()
-                            .child(icon(IconKind::Info, 15.0, pal.accent_fg)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_size(px(11.5))
-                            .text_color(pal.text2)
-                            .child(t(
-                                lang,
-                                "Các tuỳ chọn trên chỉ áp dụng cục bộ trong Zalux Mod trên máy tính, không đổi cài đặt Zalo điện thoại.",
-                                "The shields above apply locally inside Zalux Mod on desktop without modifying your Zalo mobile settings.",
-                            )),
-                    ),
-            )
-            // Cài đặt đồng bộ trạng thái Đã xem trên tài khoản (mặc định bật, lưu local)
-            .child({
-                let view_toggle = cx.entity();
-                let acct_seen_on = self.account_display_seen.unwrap_or(cfg.account_display_seen);
-                toggle_row(
-                    "set-account-display-seen",
-                    IconKind::CheckDouble,
-                    t(lang, "Hiển thị trạng thái \"Đã xem\"", "Show \"Seen\" status"),
-                    t(
-                        lang,
-                        "Để đồng bộ trạng thái đã xem với đối phương",
-                        "Sync read status with the other person",
-                    ),
-                    acct_seen_on,
-                    self.account_seen_saving,
-                    pal,
-                    move |v, _window, cx| {
-                        view_toggle.update(cx, |this, cx| {
-                            this.toggle_account_display_seen(v, cx);
-                        });
-                    },
+            .child(account_seen_toggle);
+
+        if is_wide {
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(9.0))
+                        .child(pin_row)
+                        .child(status_strip)
+                        .child(info_note),
                 )
-            })
-            // Privacy status strip (matches .za-status-strip)
-            .child(
-                div()
-                    .w_full()
-                    .overflow_hidden()
-                    .px(px(13.0))
-                    .py(px(10.0))
-                    .rounded(px(11.0))
-                    .bg(if count > 0 {
-                        hexa(0x22c55e, if pal.is_dark { 0.11 } else { 0.10 })
-                    } else {
-                        pal.surface
-                    })
-                    .border_1()
-                    .border_color(if count > 0 {
-                        hexa(0x22c55e, 0.30)
-                    } else {
-                        pal.border
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .child(
-                        div()
-                            .size(px(8.0))
-                            .rounded_full()
-                            .bg(if count > 0 { pal.green } else { pal.faint })
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_size(px(12.0))
-                            .text_color(if count > 0 { pal.green } else { pal.muted })
-                            .child(status_text),
-                    ),
-            )
-            .into_any_element()
+                .child(div().flex_1().min_w(px(0.0)).child(shields_col))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(9.0))
+                .child(pin_row)
+                .child(shields_col)
+                .child(info_note)
+                .child(status_strip)
+                .into_any_element()
+        }
     }
 
-    // -----------------------------------------------------------------------
-    // Tab 3: Âm thanh (Sound)
-    // -----------------------------------------------------------------------
-
-    fn render_sound_tab(
+#[allow(clippy::too_many_arguments)]
+    fn sound_list_rows(
         &self,
+        sub: usize,
+        list: Vec<sound::SoundItem>,
+        current_file: String,
+        dir: &std::path::Path,
         lang: Lang,
-        cfg: &window_state::ShellSettings,
         pal: Palette,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let dir = sound::sounds_dir();
-        let entries = sound::list_dir_names(&dir);
-        let mut ringtones = sound::list_by_prefix(&entries, "ringtone-");
-        ringtones.insert(
-            0,
-            sound::SoundItem {
-                file: String::new(),
-                name: t(lang, "Mặc định (Zalo)", "Default (Zalo)").into(),
-            },
-        );
-        let mut notis: Vec<sound::SoundItem> = sound::list_by_prefix(&entries, "noti-")
-            .into_iter()
-            .filter(|i| i.file != sound::PLACEHOLDER_FILE)
-            .collect();
-        if notis.is_empty() {
-            notis.push(sound::SoundItem {
-                file: sound::PLACEHOLDER_FILE.to_string(),
-                name: t(lang, "Mặc định (Ding)", "Default (Ding)").into(),
-            });
-        }
-        let ring_count = ringtones.len();
-        let noti_count = notis.len();
-        let sub = self.sound_sub;
-        let list = if sub == 0 { ringtones } else { notis };
-        let current_file = if sub == 0 {
-            cfg.ringtone.clone()
-        } else {
-            cfg.noti_sound.clone()
-        };
-
-        let on_sub0 = cx.listener(|this, _, _, cx| {
-            sound::stop_preview();
-            this.playing_file = None;
-            this.sound_sub = 0;
-            cx.notify();
-        });
-        let on_sub1 = cx.listener(|this, _, _, cx| {
-            sound::stop_preview();
-            this.playing_file = None;
-            this.sound_sub = 1;
-            cx.notify();
-        });
-
-        let mut list_col = div().w_full().flex().flex_col().gap(px(6.0));
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::with_capacity(list.len());
         for (idx, item) in list.into_iter().enumerate() {
             let is_selected = current_file == item.file;
             let preview_file = if item.file.is_empty() {
@@ -4616,11 +5155,11 @@ impl SettingsModalView {
             });
 
             let (row_bg, row_border) = if is_playing {
-                (pal.accent_soft, hexa(pal.accent_rgb, 0.45))
+                (pal.accent_soft, hexa(pal.accent_rgb, 0.55))
             } else if is_selected {
                 (
-                    hexa(0x22c55e, if pal.is_dark { 0.08 } else { 0.06 }),
-                    hexa(0x22c55e, 0.34),
+                    hexa(0x22c55e, if pal.is_dark { 0.16 } else { 0.11 }),
+                    hexa(0x22c55e, 0.62),
                 )
             } else {
                 (pal.surface, pal.border)
@@ -4631,14 +5170,15 @@ impl SettingsModalView {
                     .px(px(10.0))
                     .py(px(4.0))
                     .rounded_full()
-                    .bg(hexa(0x22c55e, if pal.is_dark { 0.16 } else { 0.12 }))
+                    .bg(hexa(0x22c55e, if pal.is_dark { 0.22 } else { 0.16 }))
                     .border_1()
-                    .border_color(hexa(0x22c55e, 0.34))
+                    .border_color(hexa(0x22c55e, 0.55))
                     .flex()
                     .items_center()
                     .gap(px(4.0))
+                    .flex_shrink_0()
                     .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_color(pal.green)
                     .child(icon(IconKind::Check, 11.5, pal.green))
                     .child(t(lang, "Đang dùng", "In use"))
@@ -4654,6 +5194,7 @@ impl SettingsModalView {
                     .bg(pal.surface2)
                     .border_1()
                     .border_color(pal.border)
+                    .flex_shrink_0()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.text2)
@@ -4683,6 +5224,16 @@ impl SettingsModalView {
                 .flex()
                 .items_center()
                 .gap(px(10.0))
+                .when(is_selected, |d| {
+                    d.child(
+                        div()
+                            .w(px(3.5))
+                            .h(px(22.0))
+                            .rounded_full()
+                            .bg(pal.green)
+                            .flex_shrink_0(),
+                    )
+                })
                 .child(
                     div()
                         .id(ElementId::Name(SharedString::from(format!(
@@ -4750,34 +5301,360 @@ impl SettingsModalView {
                 );
             }
 
-            list_col = list_col.child(row.child(right_el));
+            rows.push(row.child(right_el).into_any_element());
+        }
+        rows
+    }
+
+    pub(super) fn trigger_sound_focus_scroll(&mut self, cx: &mut Context<Self>) {
+        self.sound_focus_pending = true;
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 3: Âm thanh (Sound)
+    // -----------------------------------------------------------------------
+
+    fn render_sound_tab(
+        &self,
+        lang: Lang,
+        cfg: &window_state::ShellSettings,
+        pal: Palette,
+        is_wide: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.audio_call_section == 0 {
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(self.audio_call_segmented(lang, pal, cx))
+                .child(self.render_audio_call_section(lang, cfg, pal, is_wide, cx))
+                .into_any_element();
+        }
+        let dir = sound::sounds_dir();
+        let entries = sound::list_dir_names(&dir);
+        let mut ringtones = sound::list_by_prefix(&entries, "ringtone-");
+        ringtones.insert(
+            0,
+            sound::SoundItem {
+                file: String::new(),
+                name: t(lang, "Mặc định (Zalo)", "Default (Zalo)").into(),
+            },
+        );
+        let mut notis: Vec<sound::SoundItem> = sound::list_by_prefix(&entries, "noti-")
+            .into_iter()
+            .filter(|i| i.file != sound::PLACEHOLDER_FILE)
+            .collect();
+        if notis.is_empty() {
+            notis.push(sound::SoundItem {
+                file: sound::PLACEHOLDER_FILE.to_string(),
+                name: t(lang, "Mặc định (Ding)", "Default (Ding)").into(),
+            });
+        }
+        let ring_count = ringtones.len();
+        let noti_count = notis.len();
+        let effective_ringtone = resolve_effective_sound_file(&cfg.ringtone, &ringtones, "");
+        let resolved_noti_fallback = sound::resolve_notification_sound(&dir, cfg)
+            .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string()))
+            .unwrap_or_default();
+        let effective_noti =
+            resolve_effective_sound_file(&cfg.noti_sound, &notis, &resolved_noti_fallback);
+        let active_ring_idx = ringtones
+            .iter()
+            .position(|i| i.file == effective_ringtone)
+            .unwrap_or(0);
+        let active_noti_idx = notis
+            .iter()
+            .position(|i| i.file == effective_noti)
+            .unwrap_or(0);
+        let active_ring_name = ringtones
+            .get(active_ring_idx)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        let active_noti_name = notis
+            .get(active_noti_idx)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        let sub = if is_wide { 0 } else { self.sound_sub };
+
+        // Khi vừa mở phân mục Nhạc chuông & Thông báo (hoặc đổi sub-tab), tự cuộn ngay
+        // tới đúng dòng đang chọn sau 1 nhịp layout để người dùng thấy rõ ngay lập tức.
+        if self.sound_focus_pending {
+            let ring_h = self.sound_ring_scroll.clone();
+            let noti_h = self.sound_noti_scroll.clone();
+            let body_h = self.body_scroll.clone();
+            let narrow_idx = if sub == 0 {
+                active_ring_idx
+            } else {
+                active_noti_idx
+            };
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(24))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if !view.sound_focus_pending {
+                        return;
+                    }
+                    view.sound_focus_pending = false;
+                    if view.tab == SettingsTab::Sound && view.audio_call_section == 1 {
+                        if is_wide {
+                            ring_h.scroll_to_item(active_ring_idx + 1); // First item is the ringtone editor.
+                            noti_h.scroll_to_item(active_noti_idx);
+                        } else {
+                            let target_y = -((narrow_idx as f32 * 52.0).max(0.0));
+                            body_h.set_offset(gpui::point(px(0.0), px(target_y)));
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
 
         let st_sound_master = self.store.clone();
+        let master_toggle = toggle_row(
+            "set-sound-master",
+            IconKind::Volume,
+            t(
+                lang,
+                "Bật âm báo tin nhắn & nhạc chuông cuộc gọi",
+                "Enable message alerts & call ringtones",
+            ),
+            t(
+                lang,
+                "Phát âm thanh khi có tin nhắn mới hoặc cuộc gọi đến",
+                "Play audio for incoming messages and calls",
+            ),
+            cfg.sound,
+            false,
+            pal,
+            move |v, window, cx| {
+                apply_shell_patch(&st_sound_master, json!({ "sound": v }), Some(window), cx);
+            },
+        );
+
+        if is_wide {
+            let ring_rows = self.sound_list_rows(
+                0,
+                ringtones,
+                effective_ringtone.clone(),
+                &dir,
+                lang,
+                pal,
+                cx,
+            );
+            let noti_rows = self.sound_list_rows(
+                1,
+                notis,
+                effective_noti.clone(),
+                &dir,
+                lang,
+                pal,
+                cx,
+            );
+            return div()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w_full()
+                        .child(self.audio_call_segmented(lang, pal, cx)),
+                )
+                .child(div().flex_shrink_0().w_full().child(master_toggle))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(section_title(
+                                            t(lang, "Nhạc chuông", "Ringtones"),
+                                            pal,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .when(!active_ring_name.is_empty(), |d| {
+                                                    d.child(pill_badge(
+                                                        active_ring_name.clone(),
+                                                        hexa(0x22c55e, if pal.is_dark { 0.18 } else { 0.12 }),
+                                                        pal.green,
+                                                    ))
+                                                })
+                                                .child(pill_badge(
+                                                    ring_count.to_string(),
+                                                    pal.surface3,
+                                                    pal.muted,
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .id("set-sound-ring-scroll")
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.sound_ring_scroll)
+                                                .pr(px(8.0))
+                                                .pb(px(6.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .child(self.ringtone_editor(lang, pal, cx))
+                                                .children(ring_rows),
+                                        )
+                                        .child(vertical_scrollbar(
+                                            "set-sound-ring-scrollbar",
+                                            &self.sound_ring_scroll,
+                                            pal,
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(section_title(
+                                            t(lang, "Âm thanh thông báo", "Notification sounds"),
+                                            pal,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .when(!active_noti_name.is_empty(), |d| {
+                                                    d.child(pill_badge(
+                                                        active_noti_name.clone(),
+                                                        hexa(0x22c55e, if pal.is_dark { 0.18 } else { 0.12 }),
+                                                        pal.green,
+                                                    ))
+                                                })
+                                                .child(pill_badge(
+                                                    noti_count.to_string(),
+                                                    pal.surface3,
+                                                    pal.muted,
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .id("set-sound-noti-scroll")
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.sound_noti_scroll)
+                                                .pr(px(8.0))
+                                                .pb(px(6.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .children(noti_rows),
+                                        )
+                                        .child(vertical_scrollbar(
+                                            "set-sound-noti-scrollbar",
+                                            &self.sound_noti_scroll,
+                                            pal,
+                                        )),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let list = if sub == 0 { ringtones } else { notis };
+        let current_file = if sub == 0 {
+            effective_ringtone
+        } else {
+            effective_noti
+        };
+        let on_sub0 = cx.listener(|this, _, _, cx| {
+            sound::stop_preview();
+            this.playing_file = None;
+            this.sound_sub = 0;
+            this.sound_focus_pending = true;
+            cx.notify();
+        });
+        let on_sub1 = cx.listener(|this, _, _, cx| {
+            sound::stop_preview();
+            this.playing_file = None;
+            this.playing_seq = this.playing_seq.wrapping_add(1);
+            this.sound_sub = 1;
+            this.sound_focus_pending = true;
+            cx.notify();
+        });
+        let list_rows = self.sound_list_rows(sub, list, current_file, &dir, lang, pal, cx);
+        let list_col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .children(list_rows);
+
         div()
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(toggle_row(
-                "set-sound-master",
-                IconKind::Volume,
-                t(
-                    lang,
-                    "Bật âm báo tin nhắn & nhạc chuông cuộc gọi",
-                    "Enable message alerts & call ringtones",
-                ),
-                t(
-                    lang,
-                    "Phát âm thanh khi có tin nhắn mới hoặc cuộc gọi đến",
-                    "Play audio for incoming messages and calls",
-                ),
-                cfg.sound,
-                false,
-                pal,
-                move |v, window, cx| {
-                    apply_shell_patch(&st_sound_master, json!({ "sound": v }), Some(window), cx);
-                },
-            ))
+            .child(self.audio_call_segmented(lang, pal, cx))
+            .child(master_toggle)
             // 2 sub-tabs: Nhạc chuông / Thông báo
             .child(
                 div()
@@ -4898,6 +5775,7 @@ impl SettingsModalView {
         lang: Lang,
         cfg: &window_state::ShellSettings,
         pal: Palette,
+        is_wide: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let replies = cfg.quick_replies.clone();
@@ -5099,11 +5977,7 @@ impl SettingsModalView {
             }
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(toggle_row(
+        let toggle_el = toggle_row(
                 "set-qr-enabled",
                 IconKind::Sparkles,
                 t(
@@ -5127,8 +6001,8 @@ impl SettingsModalView {
                         cx,
                     );
                 },
-            ))
-            .child(
+            );
+        let head_el =
                 div()
                     .w_full()
                     .flex()
@@ -5168,10 +6042,8 @@ impl SettingsModalView {
                             }))
                             .child(icon(IconKind::RotateCw, 12.5, pal.accent_fg))
                             .child(t(lang, "Khôi phục mẫu", "Reset defaults")),
-                    ),
-            )
-            .child(list_col)
-            .child(
+                    );
+        let add_el =
                 div()
                     .w_full()
                     .pt(px(8.0))
@@ -5205,21 +6077,62 @@ impl SettingsModalView {
                                     .on_click(on_add)
                             })
                             .child(t(lang, "Thêm", "Add")),
-                    ),
-            )
-            .into_any_element()
+                    );
+
+        if is_wide {
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(toggle_el)
+                        .child(list_col),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(head_el)
+                        .child(add_el),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(toggle_el)
+                .child(head_el)
+                .child(list_col)
+                .child(add_el)
+                .into_any_element()
+        }
     }
 
     // -----------------------------------------------------------------------
     // Tab 5: Hệ thống (System)
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn render_system_tab(
         &self,
         lang: Lang,
         cfg: &window_state::ShellSettings,
         upd: &UpdateState,
         pal: Palette,
+        is_wide: bool,
+        min_body_h: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let logo_el: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
@@ -5577,34 +6490,20 @@ impl SettingsModalView {
                                             .text_size(px(14.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text)
+                                            .whitespace_nowrap()
                                             .child("Zalux Mod"),
                                     )
-                                    .child(pill_badge(
-                                        format!(
-                                            "{} {cur_ver}",
-                                            t(lang, "Hiện tại", "Current")
-                                        ),
-                                        pal.surface3,
-                                        pal.text2,
-                                    ))
+                                    .child(pill_badge(cur_ver.clone(), pal.surface3, pal.text2))
                                     .when_some(latest_ver_raw.clone(), |el, lv| {
-                                        let lv_lbl = if latest_is_newer {
-                                            format!("{} v{lv}", t(lang, "Mới", "Latest"))
+                                        if latest_is_newer {
+                                            el.child(pill_badge(
+                                                format!("{} v{lv}", t(lang, "Mới", "New")),
+                                                pal.accent_soft,
+                                                pal.accent_fg,
+                                            ))
                                         } else {
-                                            format!("{} v{lv}", t(lang, "Mới nhất", "Latest"))
-                                        };
-                                        let (bg, fg) = if latest_is_newer {
-                                            (pal.accent_soft, pal.accent_fg)
-                                        } else {
-                                            (
-                                                hexa(
-                                                    0x22c55e,
-                                                    if pal.is_dark { 0.18 } else { 0.13 },
-                                                ),
-                                                pal.green,
-                                            )
-                                        };
-                                        el.child(pill_badge(lv_lbl, bg, fg))
+                                            el
+                                        }
                                     }),
                             )
                             .child(
@@ -5642,9 +6541,7 @@ impl SettingsModalView {
         }
 
         // Hàng xem Release Notes dạng diff ngay trong ứng dụng (luôn hiện để người dùng click preview)
-        let preview_summary = if let Some(notes) = notes_line {
-            notes
-        } else if upd.releases_loading {
+        let preview_summary = if upd.releases_loading {
             t(
                 lang,
                 "Đang tải nhật ký phiên bản từ GitHub Releases…",
@@ -5653,24 +6550,29 @@ impl SettingsModalView {
             .to_string()
         } else if newer_count > 0 {
             if lang.is_en() {
-                format!("{newer_count} newer release(s) since {cur_ver} · Click to preview diff")
+                format!("{newer_count} newer release(s) available · Click to view changes")
             } else {
-                format!("Có {newer_count} bản phát hành mới kể từ {cur_ver} · Bấm để xem diff")
+                format!("Có {newer_count} bản phát hành mới · Bấm để xem thay đổi")
             }
-        } else if let Some(first) = upd.releases.first() {
-            if lang.is_en() {
-                format!("Release notes for {} · Click to preview in app", first.tag)
-            } else {
-                format!(
-                    "Ghi chú phát hành {} · Bấm để xem ngay trong ứng dụng",
-                    first.tag
-                )
-            }
+        } else if let Some(notes) = notes_line.as_deref().and_then(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#') && *l != "---" && *l != "***")
+                .map(|l| {
+                    clean_inline_md(
+                        l.trim_start_matches("- ")
+                            .trim_start_matches("* ")
+                            .trim_start_matches("• "),
+                    )
+                })
+                .filter(|s| !s.is_empty())
+        }) {
+            notes
         } else {
             t(
                 lang,
-                "Xem thay đổi các phiên bản (Release Notes) ngay trong ứng dụng",
-                "View version release notes & changelog in app",
+                "Xem ghi chú phát hành & lịch sử thay đổi ngay trong ứng dụng",
+                "View release notes & changelog history in app",
             )
             .to_string()
         };
@@ -5833,51 +6735,69 @@ impl SettingsModalView {
                 },
             ));
 
-        // Tầng 2b: Phím tắt dạng lưới 2×2 cân đối (bỏ nút Thoát Zalux Mod thừa)
-        let shortcuts_card = div()
+        // Tầng 2b (S5): thẻ lối tắt mở thẳng tab Phím tắt chuyên sâu (gỡ bảng phím tắt tĩnh cũ).
+        let hotkeys_jump_card = div()
+            .id("set-sys-goto-hotkeys")
             .w_full()
-            .p(px(10.0))
+            .px(px(12.0))
+            .py(px(10.0))
             .rounded(px(12.0))
             .bg(pal.surface)
             .border_1()
             .border_color(pal.border)
             .flex()
-            .flex_col()
-            .gap(px(8.0))
+            .items_center()
+            .gap(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(pal.border_strong).bg(pal.surface2))
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.select_tab(SettingsTab::Hotkeys, cx);
+            }))
             .child(
                 div()
-                    .w_full()
+                    .size(px(30.0))
+                    .rounded(px(8.0))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent_border)
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(kbd_row(
-                        t(lang, "Thiết lập", "Settings"),
-                        "Ctrl+Shift+P",
-                        pal,
-                    ))
-                    .child(kbd_row(
-                        t(lang, "Tìm hội thoại", "Search chats"),
-                        "Ctrl+K",
-                        pal,
-                    )),
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon(IconKind::Keyboard, 15.0, pal.accent_fg)),
             )
             .child(
                 div()
-                    .w_full()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(kbd_row(
-                        t(lang, "Dán ảnh / tệp", "Paste media"),
-                        "Ctrl+V",
-                        pal,
-                    ))
-                    .child(kbd_row(
-                        t(lang, "Thoát ứng dụng", "Quit app"),
-                        "Ctrl+Q",
-                        pal,
-                    )),
-            );
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .child(t(
+                                lang,
+                                "Phím tắt (Tuỳ chỉnh chuyên sâu…)",
+                                "Shortcuts (advanced customisation…)",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.muted)
+                            .whitespace_normal()
+                            .child(t(
+                                lang,
+                                "Đổi tổ hợp phím cho tìm kiếm, chụp màn hình, khoá và thoát ứng dụng",
+                                "Change shortcuts for search, screenshots, locking and quitting",
+                            )),
+                    ),
+            )
+            .child(icon(IconKind::ChevronRight, 15.0, pal.muted));
 
         // Tầng 3: Footer gọn — hàng link (3) nằm trên dòng disclaimer (4)
         let footer = div()
@@ -6060,29 +6980,364 @@ impl SettingsModalView {
                     .child(icon(IconKind::ChevronRight, 13.0, pal.accent_fg)),
             );
 
-        div()
-            .w_full()
-            .min_h(px(456.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(version_card)
-            .child(ai_entry_card)
-            .child(
-                div()
-                    .mt(px(2.0))
-                    .child(section_title(t(lang, "Hệ thống", "System"), pal)),
-            )
-            .child(system_group)
-            .child(
-                div()
-                    .mt(px(2.0))
-                    .child(section_title(t(lang, "Phím tắt", "Shortcuts"), pal)),
-            )
-            .child(shortcuts_card)
-            .child(div().flex_1().min_h(px(12.0)))
-            .child(footer)
-            .into_any_element()
+        if is_wide {
+            let st_auto_w = self.store.clone();
+            let st_start_minimized_w = self.store.clone();
+            let st_tray_w = self.store.clone();
+            let st_upd_w = self.store.clone();
+
+            let startup_card = div()
+                .flex_1()
+                .rounded(px(12.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(grouped_toggle_row(
+                    "set-sys-autostart",
+                    IconKind::Sparkles,
+                    t(
+                        lang,
+                        "Tự khởi động cùng hệ thống",
+                        "Start automatically on login",
+                    ),
+                    t(
+                        lang,
+                        "Tự mở Zalux Mod khi bạn đăng nhập máy tính",
+                        "Launch Zalux Mod automatically when you sign in",
+                    ),
+                    cfg.autostart,
+                    false,
+                    false,
+                    pal,
+                    move |v, window, cx| {
+                        apply_shell_patch(&st_auto_w, json!({ "autostart": v }), Some(window), cx);
+                    },
+                ))
+                .child(grouped_toggle_row(
+                    "set-sys-start-minimized",
+                    IconKind::Bell,
+                    t(
+                        lang,
+                        "Khởi động thu nhỏ xuống khay",
+                        "Start minimized to tray",
+                    ),
+                    t(
+                        lang,
+                        "Khi đã đăng nhập, bấm biểu tượng trên khay để mở cửa sổ chat",
+                        "When signed in, click the tray icon to open the chat window",
+                    ),
+                    cfg.start_minimized,
+                    !SystemManager::tray_available() && !cfg.start_minimized,
+                    true,
+                    pal,
+                    move |v, window, cx| {
+                        apply_shell_patch(
+                            &st_start_minimized_w,
+                            json!({ "start_minimized": v }),
+                            Some(window),
+                            cx,
+                        );
+                    },
+                ))
+                .child(grouped_toggle_row(
+                    "set-sys-minimize-tray",
+                    IconKind::Bell,
+                    t(
+                        lang,
+                        "Thu gọn xuống khay hệ thống khi bấm đóng",
+                        "Minimize to system tray when closing",
+                    ),
+                    t(
+                        lang,
+                        "Tắt tuỳ chọn này để bấm nút X thoát hẳn ứng dụng",
+                        "Turn off to quit Zalux Mod completely when closing the window",
+                    ),
+                    cfg.minimize_to_tray,
+                    false,
+                    true,
+                    pal,
+                    move |v, window, cx| {
+                        apply_shell_patch(
+                            &st_tray_w,
+                            json!({ "minimize_to_tray": v }),
+                            Some(window),
+                            cx,
+                        );
+                    },
+                ));
+
+            let hotkeys_row_wide = div()
+                .id("set-sys-goto-hotkeys")
+                .w_full()
+                .px(px(12.0))
+                .py(px(7.0))
+                .border_t_1()
+                .border_color(pal.line_soft)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.surface2))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.select_tab(SettingsTab::Hotkeys, cx);
+                }))
+                .child(
+                    div()
+                        .size(px(26.0))
+                        .rounded(px(7.5))
+                        .bg(pal.accent_soft)
+                        .border_1()
+                        .border_color(pal.accent_border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(icon(IconKind::Keyboard, 14.0, pal.accent_fg)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .whitespace_nowrap()
+                                .child(t(
+                                    lang,
+                                    "Phím tắt (Tuỳ chỉnh chuyên sâu…)",
+                                    "Shortcuts (advanced customisation…)",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.muted)
+                                .whitespace_normal()
+                                .child(t(
+                                    lang,
+                                    "Đổi tổ hợp phím cho tìm kiếm, chụp màn hình, khoá và thoát ứng dụng",
+                                    "Change shortcuts for search, screenshots, locking and quitting",
+                                )),
+                        ),
+                )
+                .child(div().flex_shrink_0().child(icon(IconKind::ChevronRight, 15.0, pal.muted)));
+
+            let build_row_wide = div()
+                .id("set-sys-build-license")
+                .w_full()
+                .px(px(12.0))
+                .py(px(7.0))
+                .border_t_1()
+                .border_color(pal.line_soft)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(26.0))
+                        .rounded(px(7.5))
+                        .bg(pal.accent_soft)
+                        .border_1()
+                        .border_color(pal.accent_border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(icon(IconKind::Shield, 14.0, pal.accent_fg)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .whitespace_nowrap()
+                                .child(t(lang, "Bản dựng & Giấy phép", "Build & License")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.muted)
+                                .whitespace_nowrap()
+                                .child(format!(
+                                    "{} / {} · GPL-3.0-only",
+                                    std::env::consts::OS,
+                                    std::env::consts::ARCH
+                                )),
+                        ),
+                );
+
+            let updates_card = div()
+                .flex_1()
+                .rounded(px(12.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(grouped_toggle_row(
+                    "set-sys-autocheck",
+                    IconKind::RotateCw,
+                    t(
+                        lang,
+                        "Tự động kiểm tra cập nhật",
+                        "Check for updates automatically",
+                    ),
+                    t(
+                        lang,
+                        "Kiểm tra phiên bản mới ở nền từ GitHub Releases",
+                        "Silently check for new releases in the background",
+                    ),
+                    cfg.auto_check_updates,
+                    false,
+                    false,
+                    pal,
+                    move |v, window, cx| {
+                        apply_shell_patch(
+                            &st_upd_w,
+                            json!({ "auto_check_updates": v }),
+                            Some(window),
+                            cx,
+                        );
+                    },
+                ))
+                .child(hotkeys_row_wide)
+                .child(build_row_wide);
+
+            let footer_wide = div()
+                .w_full()
+                .pt(px(12.0))
+                .border_t_1()
+                .border_color(pal.line_soft)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.faint)
+                        .whitespace_nowrap()
+                        .child(t(
+                            lang,
+                            "Zalux Mod là dự án độc lập, không liên kết với VNG / Zalo.",
+                            "Zalux Mod is an independent project, not affiliated with VNG / Zalo.",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(footer_link("set-sys-link-gh", "GitHub", updater::GITHUB_URL, pal))
+                        .child(div().text_size(px(11.0)).text_color(pal.faint).child("·"))
+                        .child(footer_link(
+                            "set-sys-link-rel",
+                            t(lang, "Ghi chú phát hành", "Release notes"),
+                            updater::RELEASES_URL,
+                            pal,
+                        ))
+                        .child(div().text_size(px(11.0)).text_color(pal.faint).child("·"))
+                        .child(footer_link(
+                            "set-sys-link-issues",
+                            t(lang, "Báo lỗi", "Report issue"),
+                            updater::ISSUES_URL,
+                            pal,
+                        )),
+                );
+
+            div()
+                .w_full()
+                .min_h(px(min_body_h))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(version_card)
+                .child(ai_entry_card)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_stretch()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(section_title(
+                                    t(
+                                        lang,
+                                        "Khởi động & Khay hệ thống",
+                                        "Startup & System tray",
+                                    ),
+                                    pal,
+                                ))
+                                .child(startup_card),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(section_title(
+                                    t(lang, "Cập nhật & Tuỳ chỉnh", "Updates & Customisation"),
+                                    pal,
+                                ))
+                                .child(updates_card),
+                        ),
+                )
+                .child(div().flex_1().min_h(px(6.0)))
+                .child(footer_wide)
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .min_h(px(456.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(version_card)
+                .child(ai_entry_card)
+                .child(
+                    div()
+                        .mt(px(2.0))
+                        .child(section_title(t(lang, "Hệ thống", "System"), pal)),
+                )
+                .child(system_group)
+                .child(
+                    div()
+                        .mt(px(2.0))
+                        .child(section_title(t(lang, "Phím tắt", "Shortcuts"), pal)),
+                )
+                .child(hotkeys_jump_card)
+                .child(div().flex_1().min_h(px(12.0)))
+                .child(footer)
+                .into_any_element()
+        }
     }
 
     fn render_release_notes_preview(
@@ -6090,6 +7345,7 @@ impl SettingsModalView {
         lang: Lang,
         upd: &UpdateState,
         modal_h: f32,
+        modal_w: f32,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -6143,7 +7399,8 @@ impl SettingsModalView {
                             .text_size(px(14.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
-                            .child(t(lang, "Nhật ký phiên bản (Release Notes)", "Release Notes")),
+                            .whitespace_nowrap()
+                            .child(t(lang, "Nhật ký phiên bản", "Release Notes")),
                     )
                     .child(pill_badge(
                         if updater::is_newer_version(cur_ver, latest_ver) {
@@ -6356,13 +7613,10 @@ impl SettingsModalView {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.green)
-                            .child(format!(
-                                "✓ {} (v{cur_ver})",
-                                t(
-                                    lang,
-                                    "Bạn đang sử dụng phiên bản mới nhất",
-                                    "You are already on the latest release"
-                                )
+                            .child(t(
+                                lang,
+                                "✓ Bạn đang sử dụng phiên bản mới nhất",
+                                "✓ You are on the latest release",
                             )),
                     );
                     upd.releases
@@ -6428,16 +7682,25 @@ impl SettingsModalView {
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if sel { pal.accent_fg } else { pal.text2 })
+                                .whitespace_nowrap()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.selected_release_tag = Some(tag_click.clone());
                                     cx.notify();
                                 }))
-                                .child(if is_cur {
-                                    format!("{} ({})", r.tag, t(lang, "đang dùng", "current"))
-                                } else {
-                                    r.tag.clone()
+                                .child(r.tag.clone())
+                                .when(is_cur, |el| {
+                                    el.child(
+                                        div()
+                                            .size(px(5.0))
+                                            .rounded_full()
+                                            .bg(pal.accent)
+                                            .flex_shrink_0(),
+                                    )
                                 }),
                         );
                     }
@@ -6495,7 +7758,12 @@ impl SettingsModalView {
                                                 .text_size(px(13.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(pal.text)
-                                                .child(rel.title.clone()),
+                                                .whitespace_nowrap()
+                                                .child(if rel.title.trim().is_empty() {
+                                                    rel.tag.clone()
+                                                } else {
+                                                    rel.title.clone()
+                                                }),
                                         )
                                         .when(is_newer, |el| {
                                             el.child(pill_badge(
@@ -6551,13 +7819,20 @@ impl SettingsModalView {
                                         ),
                                 ),
                         )
-                        .child(render_release_markdown(&rel.body, pal, lang)),
+                        .child(render_release_markdown(
+                            &rel.body,
+                            &rel.tag,
+                            &rel.version,
+                            &rel.title,
+                            pal,
+                            lang,
+                        )),
                 );
             }
         }
 
         let card = div()
-            .w(px(620.0))
+            .w(px((modal_w - 40.0).clamp(580.0, 760.0)))
             .h(px(modal_h))
             .rounded(px(16.0))
             .bg(pal.glass)
@@ -6571,13 +7846,30 @@ impl SettingsModalView {
             .child(mode_bar)
             .child(
                 div()
-                    .id("rn-body-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .child(content),
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("rn-body-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.release_notes_scroll)
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .child(content),
+                    )
+                    .child(vertical_scrollbar(
+                        "rn-body-scrollbar",
+                        &self.release_notes_scroll,
+                        pal,
+                    )),
             );
 
         let view_close = cx.entity();
@@ -7513,6 +8805,7 @@ impl SettingsModalView {
 
 impl Render for SettingsModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.audio_call.flush_stale_images(window);
         let (is_open, target_tab, open_ai_req, lang, cfg, hidden_pin_count, update_state) = {
             let s = self.store.read(cx);
             (
@@ -7526,6 +8819,11 @@ impl Render for SettingsModalView {
             )
         };
         if !is_open {
+            if self.was_open {
+                self.audio_call.stop_all_tests();
+                self.audio_call.release_bg_thumbs();
+                self.audio_call.flush_stale_images(window);
+            }
             self.was_open = false;
             self.data.loaded = None;
             return div().into_any_element();
@@ -7534,6 +8832,11 @@ impl Render for SettingsModalView {
             self.oled_reveal = ToggleMotion::default();
             self.oled_switch = ToggleMotion::default();
             self.was_open = true;
+            self.open_anim_start = Some(Instant::now());
+            self.tab_anim_start = None;
+            self.tab_changed_by_keyboard = false;
+            self.recording_hotkey = None;
+            self.hotkey_conflict = None;
             if let Some(idx) = target_tab {
                 self.tab = SettingsTab::from_index(idx);
             }
@@ -7542,6 +8845,15 @@ impl Render for SettingsModalView {
             }
             if self.tab == SettingsTab::Privacy {
                 self.load_account_display_seen(false, cx);
+            }
+            if self.tab == SettingsTab::Sound
+                && !self.audio_call.devices_loaded
+                && !self.audio_call.devices_loading
+            {
+                self.refresh_audio_call_devices(cx);
+            }
+            if matches!(self.tab, SettingsTab::CaptureOcr | SettingsTab::Hotkeys) {
+                self.refresh_hotkey_probes(cx);
             }
         }
         if open_ai_req {
@@ -7677,6 +8989,8 @@ impl Render for SettingsModalView {
                             .text_size(px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
+                            .whitespace_nowrap()
+                            .truncate()
                             .child(t(lang, "Thiết lập Zalux Mod", "Zalux Mod Settings")),
                     ),
             )
@@ -7711,6 +9025,7 @@ impl Render for SettingsModalView {
             .border_color(pal.border)
             .flex_shrink_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(3.0));
 
@@ -7746,10 +9061,10 @@ impl Render for SettingsModalView {
             };
             let mut tab_el = div()
                 .id(tab_item.id())
-                .flex_1()
-                .min_w_0()
+                .flex_auto()
+                .flex_shrink_0()
                 .py(px(6.5))
-                .px(px(4.0))
+                .px(px(10.0))
                 .rounded(px(8.5))
                 .bg(pill_bg)
                 .border_1()
@@ -7766,7 +9081,6 @@ impl Render for SettingsModalView {
                 })
                 .text_color(pill_fg)
                 .whitespace_nowrap()
-                .truncate()
                 .cursor_pointer()
                 .hover(move |s| {
                     if is_active {
@@ -7789,79 +9103,391 @@ impl Render for SettingsModalView {
             tab_bar = tab_bar.child(tab_el);
         }
 
+        // Responsive 3 bậc tính từ viewport logical (S5).
+        let vp_w = logical(window.viewport_size().width);
+        let vp_h = logical(window.viewport_size().height);
+        let is_wide = vp_w >= 920.0;
+        let is_medium = !is_wide && vp_w >= 680.0;
+        let is_narrow = !is_wide && !is_medium;
+        let (modal_w, modal_h) = if is_wide {
+            ((vp_w - 64.0).clamp(860.0, 1100.0), (vp_h - 68.0).clamp(520.0, 680.0))
+        } else if is_medium {
+            ((vp_w - 48.0).clamp(640.0, 860.0), (vp_h - 64.0).clamp(480.0, 680.0))
+        } else {
+            ((vp_w - 24.0).min(640.0), (vp_h - 48.0).clamp(320.0, 680.0))
+        };
+
+        // Animation mở modal (180ms) + đổi tab (140ms), tôn trọng reduce_motion.
+        let reduce_motion = cx.reduce_motion();
+        let open_p = if reduce_motion {
+            1.0f32
+        } else if let Some(start) = self.open_anim_start {
+            let t0 = (start.elapsed().as_secs_f32() * 1000.0 / 180.0).clamp(0.0, 1.0);
+            gpui::ease_out_quint()(t0)
+        } else {
+            1.0
+        };
+        let tab_p = if reduce_motion || self.tab_changed_by_keyboard {
+            1.0f32
+        } else if let Some(start) = self.tab_anim_start {
+            let t0 = (start.elapsed().as_secs_f32() * 1000.0 / 140.0).clamp(0.0, 1.0);
+            gpui::ease_out_quint()(t0)
+        } else {
+            1.0
+        };
+        if open_p < 1.0 || tab_p < 1.0 {
+            window.request_animation_frame();
+        }
+        let tab_opacity = 0.35 + 0.65 * tab_p;
+
         let body: AnyElement = match self.tab {
             SettingsTab::Data => self.render_data(lang, &cfg, pal, cx),
             SettingsTab::General => {
                 let oled = (reveal > 0.0)
                     .then(|| oled_slot(self.store.clone(), lang, pal, reveal, level));
-                self.render_general_tab(oled, lang, &cfg, pal, cx)
+                self.render_general_tab(oled, lang, &cfg, pal, is_wide, cx)
             }
             SettingsTab::Privacy => {
-                self.render_privacy_tab(lang, &cfg, hidden_pin_count, pal, cx)
+                self.render_privacy_tab(lang, &cfg, hidden_pin_count, pal, is_wide, cx)
             }
-            SettingsTab::Sound => self.render_sound_tab(lang, &cfg, pal, cx),
-            SettingsTab::QuickReply => self.render_quick_reply_tab(lang, &cfg, pal, cx),
-            SettingsTab::System => self.render_system_tab(lang, &cfg, &update_state, pal, cx),
+            SettingsTab::Sound => self.render_sound_tab(lang, &cfg, pal, is_wide, cx),
+            SettingsTab::QuickReply => {
+                self.render_quick_reply_tab(lang, &cfg, pal, is_wide, cx)
+            }
+            SettingsTab::System => self.render_system_tab(
+                lang,
+                &cfg,
+                &update_state,
+                pal,
+                is_wide,
+                (modal_h - 92.0).max(360.0),
+                cx,
+            ),
+            SettingsTab::CaptureOcr => {
+                self.render_capture_ocr_tab(lang, &cfg, pal, is_wide, cx)
+            }
+            SettingsTab::Hotkeys => {
+                self.render_hotkeys_tab(lang, &cfg, pal, is_wide, cx)
+            }
         };
-
-        let vp_h = logical(window.viewport_size().height);
-        let modal_h = (vp_h - 68.0).clamp(200.0, 760.0);
 
         if self.ai_subview_open {
             return self.render_ai_subview(lang, &cfg, modal_h, pal, window, cx);
         }
 
         if self.release_preview_open {
-            return self.render_release_notes_preview(lang, &update_state, modal_h, pal, cx);
+            return self.render_release_notes_preview(lang, &update_state, modal_h, modal_w, pal, cx);
         }
 
-        let card = div()
+        let body_px = if is_wide { 22.0 } else if is_medium { 18.0 } else { 16.0 };
+        let body_py = if is_wide { 16.0 } else { 6.0 };
+        let sound_wide_dual =
+            is_wide && self.tab == SettingsTab::Sound && self.audio_call_section == 1;
+        let body_el = if sound_wide_dual {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .px(px(body_px))
+                .pt(px(body_py))
+                .pb(px(12.0))
+                .opacity(tab_opacity)
+                .when(tab_p < 1.0, |d| d.mt(px(6.0 * (1.0 - tab_p))))
+                .child(body)
+                .into_any_element()
+        } else {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .opacity(tab_opacity)
+                .when(tab_p < 1.0, |d| d.mt(px(6.0 * (1.0 - tab_p))))
+                .child(
+                    div()
+                        .id("settings-body-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.body_scroll)
+                        .px(px(body_px))
+                        .pt(px(body_py))
+                        .pb(px(10.0))
+                        .child(body),
+                )
+                .child(vertical_scrollbar(
+                    "settings-body-scrollbar",
+                    &self.body_scroll,
+                    pal,
+                ))
+                .into_any_element()
+        };
+
+        let card_radius = px(16.0);
+        let mut card = div()
+            .id("settings-modal-card")
             .relative()
-            .w(px(580.0))
+            .w(px(modal_w))
             .max_w_full()
             .h(px(modal_h))
             .max_h(px(780.0))
-            .rounded(px(16.0))
+            .rounded(card_radius)
             .bg(pal.glass)
             .border_1()
             .border_color(pal.border_strong)
             .shadow_lg()
             .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(tab_bar)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
+            .opacity(open_p)
+            .when(open_p < 1.0, |d| d.mt(px(8.0 * (1.0 - open_p))));
+
+        if is_narrow {
+            card = card
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(tab_bar)
+                .child(body_el);
+        } else {
+            // Left Category Rail (224px Wide / 196px Medium) + Right Stage.
+            let rail_w = if is_wide { 224.0 } else { 196.0 };
+            let mut nav_col = div()
+                .px(px(10.0))
+                .py(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(3.0));
+            for tab_item in SettingsTab::all() {
+                let is_active = self.tab == tab_item;
+                let fg = if is_active { pal.text } else { pal.text2 };
+                let mut nav_item = div()
+                    .id(tab_item.id())
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(if is_active {
+                        pal.accent_soft
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        pal.accent_border
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .gap(px(9.0))
+                    .flex_shrink_0()
+                    .text_size(px(12.5))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.bg(pal.surface2).text_color(pal.text)
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&this.nav_focus_handle, cx);
+                        this.select_tab(tab_item, cx);
+                    }))
+                    .child(icon(
+                        tab_item.icon(),
+                        15.0,
+                        if is_active { pal.accent_fg } else { pal.muted },
+                    ))
                     .child(
                         div()
-                            .id("settings-body-scroll")
                             .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.body_scroll)
-                            .px(px(16.0))
-                            .pt(px(6.0))
-                            .pb(px(10.0))
-                            .child(body),
-                    )
-                    .child(vertical_scrollbar(
-                        "settings-body-scrollbar",
-                        &self.body_scroll,
-                        pal,
-                    )),
-            )
-            .when(self.sidebar_config_open, |el| {
-                el.child(self.render_sidebar_config_popup(lang, &cfg, modal_h, pal, cx))
+                            .min_w(px(0.0))
+                            .truncate()
+                            .whitespace_nowrap()
+                            .child(tab_item.label(lang)),
+                    );
+                if tab_item == SettingsTab::System && has_update_notice {
+                    nav_item = nav_item.child(
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if update_ready { pal.green } else { pal.accent }),
+                    );
+                }
+                nav_col = nav_col.child(nav_item);
+            }
+            let rail_logo: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
+                img(ImageSource::Render(logo))
+                    .size(px(28.0))
+                    .rounded(px(7.0))
+                    .object_fit(ObjectFit::Cover)
+                    .flex_shrink_0()
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(28.0))
+                    .rounded(px(7.0))
+                    .bg(pal.accent_soft)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon(IconKind::Settings, 15.0, pal.accent_fg))
+                    .into_any_element()
+            };
+            // GPUI's overflow mask is rectangular. Match the card's inner arc
+            // on the independently painted rail, inset by the card's 1 px border.
+            let rail_radius = card_radius - gpui::Pixels::from(1.0);
+            let rail = div()
+                .w(px(rail_w))
+                .flex_shrink_0()
+                .h_full()
+                .rounded_tl(rail_radius)
+                .rounded_bl(rail_radius)
+                .bg(pal.bg2)
+                .border_r_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .track_focus(&self.nav_focus_handle)
+                .on_key_down(cx.listener(|this, ev, _, cx| {
+                    if this.handle_nav_key_down(ev, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .flex_shrink_0()
+                        .child(rail_logo)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.text)
+                                        .whitespace_nowrap()
+                                        .child(t(lang, "Thiết lập", "Settings")),
+                                )
+                                .child(pill_badge(
+                                    format!("v{}", env!("CARGO_PKG_VERSION")),
+                                    pal.surface3,
+                                    pal.muted,
+                                )),
+                        ),
+                )
+                .child(nav_col)
+                .child(div().flex_1());
+
+            let on_close_stage = cx.listener(|this, _, _, cx| {
+                this.close(cx);
             });
+            let stage_header = div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(18.0))
+                .py(px(12.0))
+                .border_b_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(15.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(pal.text)
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(self.tab.label(lang)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.muted)
+                                .truncate()
+                                .whitespace_nowrap()
+                                .child(self.tab.subtitle(lang)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-close-btn-stage")
+                        .size(px(28.0))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(on_close_stage)
+                        .child(icon(IconKind::Close, 16.0, pal.muted)),
+                );
+
+            card = card
+                .flex()
+                .flex_row()
+                .child(rail)
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .min_w(px(0.0))
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(stage_header)
+                        .child(body_el),
+                );
+        }
+
+        if self.recording_hotkey.is_some() {
+            card = card
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(|this, ev, window, cx| {
+                    if this.handle_recording_key_down(ev, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }));
+        }
+
+        let card = card.when(self.sidebar_config_open, |el| {
+            el.child(self.render_sidebar_config_popup(lang, &cfg, modal_h, pal, cx))
+        });
 
         let backdrop = modal_backdrop(
             "settings-modal-backdrop",
@@ -8306,6 +9932,28 @@ pub fn render_sync_modal(
     )
 }
 
+/// Xác định tên file âm thanh đang thực sự có hiệu lực trong danh sách hiển thị
+/// để luôn focus đúng 1 mục "Đang dùng" (kể cả khi `saved` đang rỗng mặc định).
+fn resolve_effective_sound_file(
+    saved: &str,
+    items: &[sound::SoundItem],
+    fallback: &str,
+) -> String {
+    if items.iter().any(|i| i.file == saved) {
+        return saved.to_string();
+    }
+    if !fallback.is_empty() && items.iter().any(|i| i.file == fallback) {
+        return fallback.to_string();
+    }
+    items.first().map(|i| i.file.clone()).unwrap_or_default()
+}
+
+impl Drop for SettingsModalView {
+    fn drop(&mut self) {
+        self.audio_call.stop_all_tests();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8339,5 +9987,117 @@ mod tests {
         assert_eq!(motion.sample(true, end, 220.0), 1.0);
         motion.sample(false, end, 220.0);
         assert_eq!(motion.sample(false, end + Duration::from_millis(220), 220.0), 0.0);
+    }
+
+    #[test]
+    fn release_markdown_filters_duplicate_version_headings() {
+        let tag = "v1.3.1";
+        let ver = "1.3.1";
+        let title = "Zalux v1.3.1";
+        for heading in [
+            "Zalux v1.3.1",
+            "v1.3.1",
+            "1.3.1",
+            "Release v1.3.1",
+            "Phiên bản 1.3.1",
+            "**Zalux v1.3.1**",
+            "[v1.3.1] - 2026-12-20",
+            "v1.3.1 (2026-12-20)",
+        ] {
+            assert!(
+                is_redundant_release_heading(heading, tag, ver, title),
+                "expected redundant: {heading}"
+            );
+        }
+        for heading in [
+            "Tính năng mới",
+            "Sửa lỗi",
+            "What's Changed",
+            "Highlights",
+            "Release Notes",
+            "Version 2 improvements",
+        ] {
+            assert!(
+                !is_redundant_release_heading(heading, tag, ver, title),
+                "expected kept: {heading}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_markdown_parses_indent_levels_and_bold_lead() {
+        assert_eq!(markdown_indent_level("- item"), 0);
+        assert_eq!(markdown_indent_level("  - item"), 1);
+        assert_eq!(markdown_indent_level("    - item"), 2);
+        assert_eq!(markdown_indent_level("      - item"), 3);
+        assert_eq!(markdown_indent_level("        - item"), 3);
+        assert_eq!(markdown_indent_level("\t- item"), 1);
+        assert_eq!(markdown_indent_level("\t\t- item"), 2);
+
+        assert_eq!(
+            split_bold_lead("**Fix:** login crash"),
+            (Some("Fix".to_string()), "login crash".to_string())
+        );
+        assert_eq!(
+            split_bold_lead("**New** — dark mode"),
+            (Some("New".to_string()), "dark mode".to_string())
+        );
+        assert_eq!(
+            split_bold_lead("**Perf** - faster sync"),
+            (Some("Perf".to_string()), "faster sync".to_string())
+        );
+        assert_eq!(split_bold_lead("plain `code` text").0, None);
+        assert_eq!(split_bold_lead("plain `code` text").1, "plain code text");
+        assert_eq!(split_bold_lead("**unclosed lead").0, None);
+
+        assert_eq!(
+            strip_ordered_list_prefix("1. First"),
+            Some(("1.", "First"))
+        );
+        assert_eq!(
+            strip_ordered_list_prefix("10. Tenth"),
+            Some(("10.", "Tenth"))
+        );
+        assert_eq!(strip_ordered_list_prefix("- bullet"), None);
+        assert_eq!(strip_ordered_list_prefix("1) no dot"), None);
+    }
+
+    #[test]
+    fn settings_tabs_order_and_effective_sound_selection() {
+        assert_eq!(
+            SettingsTab::all(),
+            [
+                SettingsTab::General,
+                SettingsTab::Data,
+                SettingsTab::Privacy,
+                SettingsTab::CaptureOcr,
+                SettingsTab::QuickReply,
+                SettingsTab::Sound,
+                SettingsTab::Hotkeys,
+                SettingsTab::System,
+            ]
+        );
+        let items = vec![
+            sound::SoundItem {
+                file: "noti-bells.mp3".into(),
+                name: "Bells".into(),
+            },
+            sound::SoundItem {
+                file: "noti-pop.mp3".into(),
+                name: "Pop".into(),
+            },
+        ];
+        assert_eq!(
+            resolve_effective_sound_file("", &items, "noti-pop.mp3"),
+            "noti-pop.mp3"
+        );
+        assert_eq!(
+            resolve_effective_sound_file("noti-bells.mp3", &items, "noti-pop.mp3"),
+            "noti-bells.mp3"
+        );
+        assert_eq!(
+            resolve_effective_sound_file("missing.mp3", &items, ""),
+            "noti-bells.mp3"
+        );
     }
 }

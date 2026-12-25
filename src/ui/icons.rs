@@ -124,6 +124,22 @@ pub enum IconKind {
     Contrast,
     Globe,
     Sliders,
+    Screenshot,
+    ScanText,
+    Keyboard,
+    MousePointer,
+    Square,
+    Circle,
+    ArrowUpRight,
+    MinusLine,
+    Pen,
+    Highlighter,
+    TypeText,
+    MessageBubble,
+    HashBadge,
+    BlurGrid,
+    Undo,
+    Redo,
 }
 
 /// Trả về dữ liệu SVG tĩnh cho từng loại biểu tượng [`IconKind`].
@@ -390,6 +406,52 @@ pub fn svg_bytes(kind: IconKind) -> &'static [u8] {
         IconKind::Sliders => icon_svg!(
             r#"<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>"#
         ),
+        IconKind::Screenshot => icon_svg!(
+            r#"<path d="M21 9.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h4.5"/><circle cx="14" cy="19" r="2"/><circle cx="19" cy="14" r="2"/><path d="M14.2 17 11.6 8.2"/><path d="M17 14.2 8.2 11.6"/>"#
+        ),
+        IconKind::ScanText => icon_svg!(
+            r#"<path d="M3 8V5a2 2 0 0 1 2-2h3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M21 16v3a2 2 0 0 1-2 2h-3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="12.5" x2="14.5" y2="12.5"/><line x1="7" y1="16" x2="16" y2="16"/>"#
+        ),
+        IconKind::Keyboard => icon_svg!(
+            r#"<rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M6 14h.01M18 14h.01"/><rect x="9" y="13" width="6" height="2.6" rx="1.3"/>"#
+        ),
+        IconKind::MousePointer => icon_svg!(
+            r#"<path d="M4.5 3.5l7 17 2.3-6.8 6.8-2.3z"/><path d="M13.8 13.8L19 19"/>"#
+        ),
+        IconKind::Square => icon_svg!(
+            r#"<rect x="4" y="4" width="16" height="16" rx="2.5"/>"#
+        ),
+        IconKind::Circle => icon_svg!(r#"<circle cx="12" cy="12" r="8.5"/>"#),
+        IconKind::ArrowUpRight => icon_svg!(
+            r#"<line x1="6" y1="18" x2="18" y2="6"/><polyline points="8.5 6 18 6 18 15.5"/>"#
+        ),
+        IconKind::MinusLine => icon_svg!(
+            r#"<line x1="4" y1="12" x2="20" y2="12"/><circle cx="4.5" cy="12" r="1.1"/><circle cx="19.5" cy="12" r="1.1"/>"#
+        ),
+        IconKind::Pen => icon_svg!(
+            r#"<path d="M14.5 3.5l6 6L8 22l-5-1 1-5z"/><path d="M13 6l5 5"/><path d="M4.5 15.5l4 4"/>"#
+        ),
+        IconKind::Highlighter => icon_svg!(
+            r#"<path d="M15.6 3.4a2 2 0 0 1 2.8 0l2.2 2.2a2 2 0 0 1 0 2.8L11 18l-4.2-4.2z"/><path d="M6.8 13.8L3 17.6V21h3.4l3.8-3.8"/><line x1="3" y1="22" x2="21" y2="22"/>"#
+        ),
+        IconKind::TypeText => icon_svg!(
+            r#"<path d="M4 7V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v2"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="8" y1="20" x2="16" y2="20"/>"#
+        ),
+        IconKind::MessageBubble => icon_svg!(
+            r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#
+        ),
+        IconKind::HashBadge => icon_svg!(
+            r#"<circle cx="12" cy="12" r="9"/><path d="M10 8.5l-1 7M15 8.5l-1 7M8.3 10.8h7.4M7.9 13.6h7.4"/>"#
+        ),
+        IconKind::BlurGrid => icon_svg!(
+            r#"<rect x="3.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.2"/>"#
+        ),
+        IconKind::Undo => icon_svg!(
+            r#"<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>"#
+        ),
+        IconKind::Redo => icon_svg!(
+            r#"<path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>"#
+        ),
     }
 }
 
@@ -488,6 +550,22 @@ pub const fn icon_path(kind: IconKind) -> &'static str {
         IconKind::Moon => "icons/moon.svg",
         IconKind::Globe => "icons/globe.svg",
         IconKind::Sliders => "icons/sliders.svg",
+        IconKind::Screenshot => "icons/screenshot.svg",
+        IconKind::ScanText => "icons/scan-text.svg",
+        IconKind::Keyboard => "icons/keyboard.svg",
+        IconKind::MousePointer => "icons/mouse-pointer.svg",
+        IconKind::Square => "icons/square.svg",
+        IconKind::Circle => "icons/circle.svg",
+        IconKind::ArrowUpRight => "icons/arrow-up-right.svg",
+        IconKind::MinusLine => "icons/minus-line.svg",
+        IconKind::Pen => "icons/pen.svg",
+        IconKind::Highlighter => "icons/highlighter.svg",
+        IconKind::TypeText => "icons/type-text.svg",
+        IconKind::MessageBubble => "icons/message-bubble.svg",
+        IconKind::HashBadge => "icons/hash-badge.svg",
+        IconKind::BlurGrid => "icons/blur-grid.svg",
+        IconKind::Undo => "icons/undo.svg",
+        IconKind::Redo => "icons/redo.svg",
     }
 }
 
@@ -585,6 +663,22 @@ fn icon_from_path(path: &str) -> Option<IconKind> {
         "icons/moon.svg" => IconKind::Moon,
         "icons/globe.svg" => IconKind::Globe,
         "icons/sliders.svg" => IconKind::Sliders,
+        "icons/screenshot.svg" => IconKind::Screenshot,
+        "icons/scan-text.svg" => IconKind::ScanText,
+        "icons/keyboard.svg" => IconKind::Keyboard,
+        "icons/mouse-pointer.svg" => IconKind::MousePointer,
+        "icons/square.svg" => IconKind::Square,
+        "icons/circle.svg" => IconKind::Circle,
+        "icons/arrow-up-right.svg" => IconKind::ArrowUpRight,
+        "icons/minus-line.svg" => IconKind::MinusLine,
+        "icons/pen.svg" => IconKind::Pen,
+        "icons/highlighter.svg" => IconKind::Highlighter,
+        "icons/type-text.svg" => IconKind::TypeText,
+        "icons/message-bubble.svg" => IconKind::MessageBubble,
+        "icons/hash-badge.svg" => IconKind::HashBadge,
+        "icons/blur-grid.svg" => IconKind::BlurGrid,
+        "icons/undo.svg" => IconKind::Undo,
+        "icons/redo.svg" => IconKind::Redo,
         _ => return None,
     })
 }

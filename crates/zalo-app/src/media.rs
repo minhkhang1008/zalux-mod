@@ -967,6 +967,9 @@ impl AppCore {
             req = req.header("Cookie", cookie_hdr);
         }
         let mut resp = req.send().await.map_err(|e| e.to_string())?;
+        if matches!(resp.status().as_u16(), 404 | 410) {
+            return Err("Tệp không còn trên máy chủ Zalo (đã hết hạn hoặc bị xoá), không thể tải về".into());
+        }
         if !resp.status().is_success() {
             return Err(format!("tải media: HTTP {}", resp.status()));
         }
@@ -1710,7 +1713,7 @@ impl AppCore {
         };
         let type_param = if is_group { "11" } else { "2" };
         let upload_id = upload_id(thread_id);
-        let client_id = now_ms();
+        let client_id = next_client_id();
         let ua = parts
             .ctx
             .user_agent
@@ -1875,7 +1878,7 @@ impl AppCore {
                 };
                 let mut p = json!({
                     "photoId": up.get("photoId").cloned().unwrap_or(Value::Null),
-                    "clientId": now_ms().to_string(),
+                    "clientId": next_client_id().to_string(),
                     "desc": desc,
                     "width": width,
                     "height": height,
@@ -2024,7 +2027,7 @@ impl AppCore {
                     "totalSize": plan.size,
                     "fileSize": plan.size.to_string(),
                     "fileName": file_name,
-                    "clientId": up.get("clientFileId").cloned().unwrap_or(json!(now_ms())),
+                    "clientId": up.get("clientFileId").cloned().unwrap_or(json!(next_client_id())),
                     "fType": f_type,
                     "fileCount": file_count,
                     "fdata": fdata,
@@ -2698,8 +2701,21 @@ pub fn sanitize_download_name(name: &str, url_path: &str) -> String {
         return String::new();
     }
     const MAX: usize = 120;
-    let cut: String = base.chars().take(MAX).collect();
-    cut.trim_matches('.').to_string()
+    if base.chars().count() <= MAX {
+        return base.trim_matches('.').to_string();
+    }
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e))
+            if !s.is_empty()
+                && (1..=8).contains(&e.len())
+                && e.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            (s, format!(".{e}"))
+        }
+        _ => (base.as_str(), String::new()),
+    };
+    let cut: String = stem.chars().take(MAX - ext.len()).collect();
+    format!("{}{ext}", cut.trim_matches('.'))
 }
 
 /// Đọc body HTTP theo từng chunk, dừng và báo lỗi ngay khi vượt `limit` byte
@@ -2757,6 +2773,29 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Giá trị `clientId` cuối cùng đã cấp cho upload/send media.
+static LAST_CLIENT_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Cấp `clientId` duy nhất, luôn `>= now_ms()` và tăng nghiêm ngặt đơn điệu
+/// kể cả khi nhiều tệp upload đồng thời trong cùng 1ms (tránh va chạm
+/// `clientId = now_ms()` khiến server nuốt các tệp gửi song song).
+// `fetch_update` đã đổi tên thành `try_update` ở Rust mới (chỉ cảnh báo deprecated).
+#[allow(deprecated)]
+pub(crate) fn next_client_id() -> i64 {
+    use std::sync::atomic::Ordering;
+    loop {
+        let now = now_ms();
+        match LAST_CLIENT_ID.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
+            Some((prev + 1).max(now))
+        }) {
+            // `fetch_update` trả về giá trị TRƯỚC khi cập nhật; giá trị vừa
+            // ghi chính là `max(prev + 1, now)` tương ứng với `prev` đó.
+            Ok(prev) => return (prev + 1).max(now),
+            Err(_) => continue,
+        }
+    }
+}
+
 /// Percent-encode cho giá trị `params` trên query string.
 fn pct_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -2793,11 +2832,25 @@ fn media_from_rows(rows: Vec<(String, String, String)>) -> Value {
 }
 
 fn file_ext_badge(title: &str, href: &str) -> String {
-    let from_title = Path::new(title)
+    // Title dạng URL → chỉ lấy đuôi từ URL path; fallback href cũng chỉ
+    // nhìn path — tuyệt đối không nhận đuôi hostname (`.vn`) làm badge (#220).
+    let title_path: String;
+    let title_for_ext: &str = if title.contains("://") {
+        match url::Url::parse(title.trim()) {
+            Ok(u) => {
+                title_path = u.path().to_string();
+                &title_path
+            }
+            Err(_) => title,
+        }
+    } else {
+        title
+    };
+    let from_title = Path::new(title_for_ext)
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty() && s.len() <= 5);
+        .filter(|s| !s.is_empty() && s.len() <= 5 && s.chars().all(|c| c.is_ascii_alphanumeric()));
     if let Some(ext) = from_title {
         return ext;
     }
@@ -2806,7 +2859,7 @@ fn file_ext_badge(title: &str, href: &str) -> String {
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty() && s.len() <= 5)
+            .filter(|s| !s.is_empty() && s.len() <= 5 && s.chars().all(|c| c.is_ascii_alphanumeric()))
         {
             return ext;
         }
@@ -3119,15 +3172,10 @@ fn image_dimensions(path: &Path) -> (Option<i32>, Option<i32>) {
     }
 }
 
-/// Mã upload id cho event `upload-progress`.
+/// Mã upload id cho event `upload-progress`. Dùng `next_client_id()` thay vì
+/// mốc ms thuần để các upload song song trong cùng 1ms không đè progress id.
 fn upload_id(thread_id: &str) -> String {
-    format!(
-        "{thread_id}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    )
+    format!("{thread_id}-{}", next_client_id())
 }
 
 /// Chuẩn bị gói Opus cho tin thoại (A2): đọc WAV PCM → mono → resample 16kHz
@@ -3588,6 +3636,20 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn file_ext_badge_never_uses_hostname() {
+        assert_eq!(file_ext_badge("[HD] Bao cao Q4.pdf", ""), "PDF");
+        assert_eq!(file_ext_badge("bao.cao.2026.v1.pdf", ""), "PDF");
+        assert_eq!(
+            file_ext_badge("", "https://f45-zpg-r.dlfl.vn/abc123noext"),
+            "FILE"
+        );
+        assert_eq!(
+            file_ext_badge("", "https://f45-zpg-r.dlfl.vn/path/Bao%20cao.pdf?sig=1"),
+            "PDF"
+        );
+    }
 
     #[test]
     fn next_available_download_path_increments_on_collision() {
@@ -4127,6 +4189,11 @@ mod tests {
         let long = "x".repeat(200);
         let out = sanitize_download_name(&long, "");
         assert_eq!(out.chars().count(), 120);
+        let name = "File_Tai_lieu.vn.ct.vn.1.pdf";
+        assert_eq!(sanitize_download_name(name, ""), name);
+        let out = sanitize_download_name(&format!("{long}.pdf"), "");
+        assert_eq!(out.chars().count(), 120);
+        assert!(out.ends_with(".pdf"));
     }
 
     #[test]
@@ -4504,6 +4571,39 @@ mod tests {
         let json_doc = Path::new("/tmp/config.json");
         assert!(validate_media_content_type(json_doc, "application/json").is_ok());
         assert!(validate_downloaded_media_header(json_doc, b"{\"ok\":true}", 11).is_ok());
+    }
+
+    #[test]
+    fn next_client_id_is_unique_and_monotonic() {
+        // Đơn luồng: 500 lần gọi liên tiếp phải tăng nghiêm ngặt và >= now_ms.
+        let start = now_ms();
+        let mut prev = 0i64;
+        for _ in 0..500 {
+            let id = next_client_id();
+            assert!(id > prev, "clientId phải tăng nghiêm ngặt: {id} <= {prev}");
+            assert!(id >= start, "clientId phải >= now_ms: {id} < {start}");
+            prev = id;
+        }
+        // Đa luồng: 8 luồng x 125 lần = 1000 giá trị, tất cả phải duy nhất.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            handles.push(std::thread::spawn(|| {
+                (0..125).map(|_| next_client_id()).collect::<Vec<i64>>()
+            }));
+        }
+        let mut all: Vec<i64> = Vec::new();
+        for h in handles {
+            let mut ids = h.join().expect("luồng cấp clientId");
+            // Trong một luồng, thứ tự cấp phải tăng dần.
+            assert!(ids.windows(2).all(|w| w[1] > w[0]), "clientId trong luồng phải tăng dần");
+            all.append(&mut ids);
+        }
+        assert_eq!(all.len(), 1000);
+        let mut sorted = all.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 1000, "1000 clientId đa luồng phải duy nhất");
+        assert!(all.iter().all(|&id| id >= start));
     }
 }
 

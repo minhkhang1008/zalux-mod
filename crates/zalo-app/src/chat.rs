@@ -566,6 +566,7 @@ impl AppCore {
         // Nhóm: gọi `getlg/v4` dạng plain GET trước để lấy
         // TOÀN BỘ `gridVerMap` (đầy đủ hơn v3 vốn incremental), sau đó vẫn giữ `getlg/v3`.
         let mut seen_groups = std::collections::HashSet::<String>::new();
+        let groups_fetch_started = unix_ms();
         if let Ok(g4) = zalo_core::api::pc_get_plain(
             &ctx,
             &secret,
@@ -586,6 +587,7 @@ impl AppCore {
                     .collect();
                 if !v4_ids.is_empty() {
                     self.db.merge_group_ids(&v4_ids);
+                    seen_groups.extend(v4_ids);
                 }
             }
         }
@@ -661,7 +663,8 @@ impl AppCore {
                 }
             }
         }
-        let _ = seen_groups;
+        self.db
+            .clear_rejoined_groups(&seen_groups, groups_fetch_started);
 
         // Tin nhắn cuối + số chưa đọc (preloadconvers/get-last-msgs) và cache SQLite.
         let mut unread: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2701,7 +2704,7 @@ impl AppCore {
                     "ttl": 0,
                     "visibility": 0,
                     "msgType": 6,
-                    "msgInfo": msg_info,
+                    "msgInfo": msg_info.to_string(),
                 }),
             )
         } else {
@@ -2713,7 +2716,7 @@ impl AppCore {
                     "clientId": client_id,
                     "ttl": 0,
                     "msgType": 6,
-                    "msgInfo": msg_info,
+                    "msgInfo": msg_info.to_string(),
                 }),
             )
         };
@@ -2734,7 +2737,7 @@ impl AppCore {
     /// Chuyển tiếp tin nhắn & Lưu vào Cloud của tôi:
     /// - Text / Sticker / Link đa đích: `POST /api/message/mforward` (12440) / `/api/group/mforward` (12442)
     /// - Ảnh / Video / Tệp / GIF / Voice (hoặc chuyển tiếp đơn): `POST /api/message/forward` (11199) /
-    ///   `/api/group/forward` (11818) với `MSGTYPE_FORWARD_*` đúng chuẩn (`1=FILE, 2=PHOTO, 3=VOICE, 4=GIF, 5=VIDEO, 8=TEXT, 9=STICKER, 10=LINK`).
+    ///   `/api/group/forward` (11818) với `MSGTYPE_FORWARD_*` đúng chuẩn (`1=FILE, 2=PHOTO, 3=VOICE, 4=GIF, 5=VIDEO, 6=CARD, 8=TEXT, 9=STICKER, 10=LINK`).
     /// Luôn kiểm tra `error_code != 0` thay vì trả thành công giả!
     pub async fn forward_message(
         &self,
@@ -2778,7 +2781,7 @@ impl AppCore {
             }
         }
 
-        let use_single_forward = matches!(single_type, 1 | 2 | 3 | 4 | 5);
+        let use_single_forward = matches!(single_type, 1 | 2 | 3 | 4 | 5 | 6);
         let mut last_resp = json!({"ok": true});
 
         if use_single_forward {
@@ -3562,6 +3565,10 @@ impl AppCore {
         self.db.recent_activity_events(my_name, limit)
     }
 
+    pub fn threads_with_unread_mention(&self, threads: &[(String, i64, i64, i64)], own_uid: &str) -> Vec<String> {
+        self.db.threads_with_unread_mention(threads, own_uid)
+    }
+
     /// Danh sách tin đang ghim của hội thoại (1-1 `friendboard/list`,
     /// nhóm `board/pin/list`), chuẩn hoá cho banner đầu khung chat.
     pub async fn get_pinned(&self, thread_id: &str) -> Result<Value, String> {
@@ -3650,12 +3657,27 @@ impl AppCore {
     }
 
     /// Ghim/bỏ ghim hội thoại trong sidebar (`pinconvers/updatev2`).
+    /// Không gửi trường `"tab"` (máy chủ bỏ qua lệnh bỏ ghim nếu gửi thừa `tab`, #224/#228),
+    /// đồng thời chuẩn hoá tiền tố `g`/`u` tránh ghép trùng `ggroup_...`.
     pub async fn set_pin_conversation(&self, thread_id: &str, pinned: bool) -> Result<Value, String> {
         let parts = self.session_parts()?;
         let mut ctx: Context = parts.ctx;
         ctx.api_type = PC_API_TYPE;
         ctx.api_version = PC_API_VERSION;
-        let prefix = if self.is_group(thread_id) { "g" } else { "u" };
+        let is_group = self.is_group(thread_id);
+        let clean = normalize_group_id(thread_id);
+        let clean = clean
+            .strip_prefix('g')
+            .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+            .or_else(|| {
+                clean
+                    .strip_prefix('u')
+                    .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+            })
+            .unwrap_or(&clean)
+            .to_string();
+        let prefix = if is_group { "g" } else { "u" };
+        let wire_id = format!("{prefix}{clean}");
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["conversation"])
             .unwrap_or_else(|| "https://tt-convers-wpa.chat.zalo.me".to_string());
         let r = zalo_core::api::pc_post(
@@ -3665,15 +3687,21 @@ impl AppCore {
             "/api/pinconvers/updatev2",
             &json!({
                 "actionType": if pinned { 1 } else { 2 },
-                "conversations": [format!("{prefix}{thread_id}")],
-                "tab": 1,
+                "conversations": [&wire_id],
             }),
             Some(&parts.cookies),
         )
         .await
         .map_err(|e| e.to_string());
         if r.is_ok() {
-            self.db.set_conversation_flags(thread_id, None, None, Some(pinned), None);
+            if !clean.is_empty() {
+                self.db
+                    .set_conversation_flags(&clean, None, None, Some(pinned), None);
+            }
+            if thread_id != clean {
+                self.db
+                    .set_conversation_flags(thread_id, None, None, Some(pinned), None);
+            }
         }
         r
     }
@@ -3755,6 +3783,10 @@ impl AppCore {
         // Cờ ẩn cục bộ chỉ ghi khi server đã xác nhận (để UI khớp mọi thiết bị).
         self.db
             .set_conversation_flags(thread_id, Some(hidden), None, None, None);
+        if !hidden {
+            // Bỏ ẩn: hội thoại không còn khoá PIN cục bộ nữa.
+            self.db.set_conversation_pin(thread_id, None);
+        }
         Ok(r)
     }
 
@@ -3787,6 +3819,10 @@ impl AppCore {
         .await
         .map_err(|e| e.to_string())?;
         check_zalo_ec(&resp, "Đặt mã ẩn trò chuyện")?;
+        // Lưu MD5 vừa đặt làm mốc server hiện tại để `sync_hidden_flags` kế
+        // tiếp không tưởng nhầm là PIN đổi từ thiết bị khác (và không hạ cấp
+        // Argon2id vừa đặt trên các dòng đã mở khoá).
+        self.db.set_setting("server_hidden_pin_md5", &pin_md5);
         Ok(resp)
     }
 
@@ -3863,6 +3899,13 @@ impl AppCore {
         }
         self.db.set_conversation_pin(thread_id, pin);
         Ok(())
+    }
+
+    /// Đồng bộ cờ `hidden` + PIN MD5 cấp tài khoản từ server vào SQLite
+    /// (xem `Db::sync_hidden_flags`): bỏ ẩn các hội thoại đã bỏ ẩn trên thiết
+    /// bị khác (#191) và gán PIN server cho hội thoại ẩn chưa có PIN (#190).
+    pub fn sync_hidden_flags(&self, hidden_ids: &[String], server_pin_md5: Option<&str>) {
+        self.db.sync_hidden_flags(hidden_ids, server_pin_md5);
     }
 
     /// Danh sách id hội thoại đã đặt mật mã (cho `Thread.pin_protected`).
@@ -4278,6 +4321,10 @@ impl AppCore {
         self.db
             .delete_thread_local(thread_id, cutoff, guard.db_gen)
             .map_err(|e| format!("Chưa xoá được lịch sử trên máy: {e}"))?;
+        let norm_gid = normalize_group_id(thread_id);
+        if self.db.left_groups().contains_key(&norm_gid) {
+            self.db.mark_group_left(&norm_gid, unix_ms());
+        }
         Ok(r)
     }
 
@@ -7006,23 +7053,35 @@ impl AppCore {
 
     /// Rời nhóm (`POST /api/group/leave`).
     pub async fn group_leave(&self, group_id: &str, silent: bool) -> Result<Value, String> {
+        self.group_leave_with_options(group_id, silent, true).await
+    }
+
+    /// Rời nhóm kèm tuỳ chọn `silent` (rời im lặng) và `delete_chat` (xoá hội thoại & lịch sử
+    /// trên thiết bị này sau khi rời; `false` = giữ lại hội thoại để xem lại tin nhắn cũ).
+    pub async fn group_leave_with_options(
+        &self,
+        group_id: &str,
+        silent: bool,
+        delete_chat: bool,
+    ) -> Result<Value, String> {
         let grid = normalize_group_id(group_id);
         if grid.is_empty() {
             return Err("Thiếu id nhóm".into());
         }
+        let guard = self.session_guard();
         let parts = self.session_parts()?;
         let mut ctx: Context = parts.ctx;
         ctx.api_type = PC_API_TYPE;
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["group"])
             .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
-        zalo_core::api::pc_post(
+        let res = zalo_core::api::pc_post(
             &ctx,
             &parts.secret,
             &host,
             "/api/group/leave",
             &json!({
-                "grids": [grid],
+                "grids": [&grid],
                 "imei": parts.imei,
                 "silent": if silent { 1 } else { 0 },
                 "language": "vi",
@@ -7030,7 +7089,19 @@ impl AppCore {
             Some(&parts.cookies),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+        if delete_chat {
+            self.db.mark_group_left(&grid, unix_ms());
+            if self.delete_conversation(&grid).await.is_err() && self.check_session_guard(&guard) {
+                if let Ok(cutoff) = self.db.thread_delete_cutoff(&grid) {
+                    let _ = self.db.delete_thread_local(&grid, cutoff, guard.db_gen);
+                }
+            }
+        } else {
+            self.db.mark_group_left_keep_visible(&grid);
+        }
+        Ok(res)
     }
 
     /// Giải tán nhóm (`POST /api/group/disperse` — chỉ trưởng nhóm).
@@ -7051,13 +7122,14 @@ impl AppCore {
             &host,
             "/api/group/disperse",
             &json!({
-                "grid": grid,
+                "grid": &grid,
                 "imei": parts.imei,
             }),
             Some(&parts.cookies),
         )
         .await
         .map_err(|e| e.to_string())
+        .inspect(|_| self.db.mark_group_left(&grid, unix_ms()))
     }
 
     /// Lấy / tạo mới / tắt link tham gia nhóm (`GET /api/group/link/{detail|new|disable}`).
@@ -8763,14 +8835,14 @@ fn sanitize_contact_card_phone(raw: &str) -> Option<String> {
 }
 
 /// Dựng chuỗi JSON `msgInfo` gửi danh thiếp (`msgType = 6`), tuỳ chọn đính kèm `phone`.
-fn build_contact_card_msg_info(contact_uid: &str, qr_url: &str, phone: Option<&str>) -> String {
+fn build_contact_card_msg_info(contact_uid: &str, qr_url: &str, phone: Option<&str>) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("contactUid".into(), json!(contact_uid));
     obj.insert("qrCodeUrl".into(), json!(qr_url));
     if let Some(p) = phone.and_then(sanitize_contact_card_phone) {
         obj.insert("phone".into(), json!(p));
     }
-    Value::Object(obj).to_string()
+    Value::Object(obj)
 }
 
 /// Kiểm tra `error_code` từ phản hồi API (khác 0 → trả lỗi rõ ràng kèm thông điệp).
@@ -8856,15 +8928,46 @@ fn build_forward_payload(msg_type: &str, message: &Value) -> (&'static str, i64,
             .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
             .unwrap_or(0)
     };
+    let val_string = |v: &Value| -> Option<String> {
+        match v {
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    };
     let pstr = |k: &str| -> String {
         params
             .get(k)
             .or_else(|| message.get(k))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string()
+            .and_then(|v| val_string(v))
+            .unwrap_or_default()
     };
+    let action = sfield(&["action"]).to_ascii_lowercase();
+    if matches!(action.as_str(), "recommened.user" | "recommend.user")
+        || matches!(kind.as_str(), "chat.contact" | "chat.vcard")
+    {
+        let desc: Value = serde_json::from_str(&sfield(&["description"])).unwrap_or(Value::Null);
+        let dstr = |k: &str| desc.get(k).and_then(|v| val_string(v)).unwrap_or_default();
+        let pick = |a: String, b: String| if a.is_empty() || a == "0" { b } else { a };
+        let qr = pick(dstr("qrCodeUrl"), pstr("qrCodeUrl"));
+        let raw_uid = match message.get("params") {
+            Some(Value::String(s)) if !looks_like_raw_json(s) => s.trim().to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        };
+        let uid = [dstr("uid"), dstr("gUid"), pstr("uid"), pstr("gUid")]
+            .into_iter()
+            .fold(raw_uid, pick);
+        if !uid.is_empty() && uid != "0" && !qr.is_empty() {
+            let phone = pick(dstr("phone"), pstr("phone"));
+            let phone = (!phone.is_empty()).then_some(phone.as_str());
+            return ("1", 6, build_contact_card_msg_info(&uid, &qr, phone));
+        }
+    }
+
 
     match kind.as_str() {
         "chat.photo" | "chat.doodle" | "2" => {
@@ -9198,8 +9301,10 @@ pub(crate) fn merge_thread_sources(
             .unwrap_or("")
             .to_string();
         let r = reg.get(id.as_str());
-        let hidden = t.get("hidden").and_then(Value::as_bool).unwrap_or(false)
-            || r.map(|x| x.hidden).unwrap_or(false);
+        // Registry (đã được `sync_hidden_flags` đối chiếu với server) là chân
+        // lý khi có dòng: tránh giữ `hidden=true` cũ sau khi đã bỏ ẩn (#191).
+        let api_hidden = t.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+        let hidden = r.map(|x| x.hidden).unwrap_or(api_hidden);
         t["hidden"] = json!(hidden);
         let Some(r) = r else { continue };
         if r.muted {
@@ -9288,15 +9393,19 @@ pub(crate) fn merge_thread_sources(
             .get(&id)
             .map(|(_, _, c)| *c)
             .unwrap_or(0);
+        let wm_id = watermarks.get(&id).map(String::as_str);
+        let wm_ts = wm_id.and_then(|w| db.msg_ts_by_id(&id, w));
         let n = resolve_unread(
             reg.get(id.as_str()).copied(),
             hint,
             unread.contains(&id),
-            watermarks.get(&id).map(String::as_str),
+            wm_id,
+            wm_ts,
             db,
             &id,
         );
         t["unread"] = json!(n);
+        t["readTs"] = json!(wm_ts.unwrap_or(0));
         computed.insert(id, n);
     }
     persist_unread(db, &computed, &reg);
@@ -9401,11 +9510,14 @@ pub(crate) fn merge_thread_sources(
         let hidden = r.map(|x| x.hidden).unwrap_or(false);
         // Cùng công thức với dòng API phía trên — không đếm kép giữa
         // server/registry/cache; kết quả ghi ngược registry.
+        let wm_id = watermarks.get(id).map(String::as_str);
+        let wm_ts = wm_id.and_then(|w| db.msg_ts_by_id(id, w));
         let unread_n = resolve_unread(
             r.copied(),
             count,
             unread.contains(id),
-            watermarks.get(id).map(String::as_str),
+            wm_id,
+            wm_ts,
             db,
             id,
         );
@@ -9421,6 +9533,7 @@ pub(crate) fn merge_thread_sources(
             "last": preview,
             "lastTs": ts,
             "unread": unread_n,
+            "readTs": wm_ts.unwrap_or(0),
             "avatar": r.map(|x| x.avatar.clone()).unwrap_or_default(),
             "memberAvatars": member_avatars,
             "group": group,
@@ -9733,10 +9846,26 @@ fn ingest_preload_messages_blocking(
         if thread.is_empty() || thread == "0" {
             continue;
         }
+        let msg_type = s("msgType");
+        let ts = s("ts").parse::<i64>().unwrap_or(0);
+        let mid = ["msgId", "globalMsgId", "realMsgId"]
+            .into_iter()
+            .map(s)
+            .find(|id| !id.trim().is_empty() && id.trim() != "0")
+            .unwrap_or_default();
+        let cid = s("cliMsgId");
+        let mid_opt = (!mid.is_empty()).then_some(mid.as_str());
+        let cid_opt = (!cid.is_empty()).then_some(cid.as_str());
+        // Ignore replay before computing unread counts or scheduling catch-up work.
+        if msg_type != "chat.delete"
+            && (core.db.is_message_deleted(&thread, mid_opt, cid_opt, ts)
+                || core.db.is_message_trashed_or_hidden(&thread, mid_opt, cid_opt, ts))
+        {
+            continue;
+        }
         if key_is_group && !discovered_groups.iter().any(|g| g == &thread) {
             discovered_groups.push(thread.clone());
         }
-        let msg_type = s("msgType");
         let mentions_val = extract_mentions_from_msg(m);
         let content = embed_oa_extras_in_content(
             embed_meta_in_content(
@@ -9758,7 +9887,6 @@ fn ingest_preload_messages_blocking(
         if text.trim().is_empty() {
             text = media_label(&msg_type).to_string();
         }
-        let ts = s("ts").parse::<i64>().unwrap_or(0);
         let count = m
             .pointer("/paramsExt/countUnread")
             .and_then(|x| x.as_i64())
@@ -9782,16 +9910,6 @@ fn ingest_preload_messages_blocking(
             }
         }
         if !text.is_empty() && ts > 0 {
-            let mid = {
-                let m1 = s("msgId");
-                if !m1.is_empty() {
-                    m1
-                } else {
-                    let m2 = s("globalMsgId");
-                    if !m2.is_empty() { m2 } else { s("realMsgId") }
-                }
-            };
-            let cid = s("cliMsgId");
             let me = from == me_uid || from == "0";
             if from == "0" && to.is_empty() {
                 continue;
@@ -9833,13 +9951,6 @@ fn ingest_preload_messages_blocking(
                         );
                     }
                 }
-                continue;
-            }
-            let mid_opt = if mid.is_empty() { None } else { Some(mid.as_str()) };
-            let cid_opt = if cid.is_empty() { None } else { Some(cid.as_str()) };
-            if core.db.is_message_deleted(&thread, mid_opt, cid_opt, ts)
-                || core.db.is_message_trashed_or_hidden(&thread, mid_opt, cid_opt, ts)
-            {
                 continue;
             }
             if msg_type == "chat.undo" {
@@ -9971,6 +10082,9 @@ fn ingest_preload_messages_blocking(
                             updated_at = excluded.updated_at",
                     ) {
                         for (tid, label, mtype, ts, mid, cid, _) in &conv_last_ops {
+                            if core.db.is_message_deleted(tid, Some(mid), Some(cid), *ts) {
+                                continue;
+                            }
                             let _ = upd_last.execute(rusqlite::params![
                                 tid.trim(),
                                 label.trim(),
@@ -10339,6 +10453,7 @@ fn resolve_unread(
     hint: i64,
     in_unread_set: bool,
     watermark: Option<&str>,
+    watermark_ts: Option<i64>,
     db: &crate::db::Db,
     id: &str,
 ) -> i64 {
@@ -10368,7 +10483,7 @@ fn resolve_unread(
         n = 0;
     } else if let Some(w) = watermark {
         let local_seen_ts = reg_row.map(|r| r.last_seen_ts).unwrap_or(0);
-        n = match db.msg_ts_by_id(id, w) {
+        n = match watermark_ts {
             Some(ts_w) => db.count_unread_after(id, ts_w.max(local_seen_ts)),
             None => {
                 let last_id = reg_row
@@ -10485,6 +10600,13 @@ pub(crate) fn normalize_group_id(thread_id: &str) -> String {
         .strip_prefix("group/")
         .unwrap_or(thread_id.trim())
         .to_string()
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Định tuyến endpoint và dựng payload gửi tin nhắn văn bản cho `send_text_with`:
@@ -11054,6 +11176,71 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let core = crate::core::AppCore::new(dir.clone(), tx).expect("AppCore::new");
         (core, dir)
+    }
+
+    #[test]
+    fn thread_delete_drops_stale_preload_after_reopen_without_dropping_new_message() {
+        let (core, dir) = temp_core("delete-preload");
+        let account = "1001";
+        let tid = "2001";
+        let replay = |core: &AppCore, mid: &str, cid: &str, text: &str| {
+            let guard = core.session_guard_for_uid(account.into());
+            ingest_preload_messages_blocking(
+                core,
+                &guard,
+                account,
+                &Default::default(),
+                vec![(
+                    json!({
+                        "uidFrom": tid,
+                        "idTo": account,
+                        "msgId": mid,
+                        "cliMsgId": cid,
+                        "msgType": "webchat",
+                        "content": text,
+                        "ts": 1000,
+                        "paramsExt": {"countUnread": 1},
+                    }),
+                    false,
+                    false,
+                )],
+            )
+            .expect("fixture session is current")
+        };
+        core.db.switch_account(&dir, account).unwrap();
+        assert!(replay(&core, "100", "c100", "old").1.contains_key(tid));
+        let cutoff = core.db.thread_delete_cutoff(tid).unwrap();
+        core.db
+            .delete_thread_local(tid, cutoff, core.db.current_db_gen())
+            .unwrap();
+        drop(core);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).unwrap();
+        core.db.switch_account(&dir, account).unwrap();
+        assert!(!core.db.is_message_deleted("2002", Some("100"), Some("c100"), 1000));
+        let old = replay(&core, "100", "c100", "old");
+        assert!(!old.0.contains(tid) && !old.1.contains_key(tid) && !old.4);
+        assert!(core.db.conversations().iter().all(|c| c.id != tid));
+        assert!(core.db.history(tid, None, None, 10).unwrap().is_empty());
+
+        let fresh = replay(&core, "101", "c101", "new");
+        assert!(fresh.0.contains(tid) && fresh.1.contains_key(tid));
+        let old_again = replay(&core, "100", "c100", "old");
+        assert!(!old_again.0.contains(tid) && !old_again.1.contains_key(tid) && !old_again.4);
+        let history = core.db.history(tid, None, None, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["msgId"], "101");
+        let conv = core
+            .db
+            .conversations()
+            .into_iter()
+            .find(|c| c.id == tid)
+            .unwrap();
+        assert_eq!(conv.last_msg_id, "101");
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -13372,6 +13559,53 @@ mod live_debug_tests {
     }
 
     #[test]
+    fn sync_hidden_flags_enables_server_pin_verify_upgrade_and_unhide() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-chat-hidden-sync-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
+        core.db
+            .switch_account(&dir, "1000777")
+            .expect("switch_account");
+        let md5_2580 = format!("{:x}", md5::compute(b"2580"));
+        let md5_9999 = format!("{:x}", md5::compute(b"9999"));
+
+        // Đồng bộ ẩn từ mobile kèm PIN server: nhập đúng PIN 4 số phải khớp
+        // (#190), sai PIN bị từ chối fail-closed, và tự nâng cấp lên Argon2id.
+        core.sync_hidden_flags(&["t_hidden1".to_string()], Some(&md5_2580));
+        assert!(core.thread_pin_ids().iter().any(|id| id == "t_hidden1"));
+        assert!(!core.verify_thread_pin("t_hidden1", "0000"));
+        assert!(core.verify_thread_pin("t_hidden1", "2580"));
+        let (_, upgraded_hash) = core
+            .db
+            .conversation_pin("t_hidden1")
+            .expect("pin sau nâng cấp");
+        assert!(
+            upgraded_hash.starts_with("argon2id$"),
+            "PIN server MD5 phải được nâng cấp lên Argon2id: {upgraded_hash}"
+        );
+        // Sync lại cùng PIN server không được hạ cấp Argon2id vừa nâng cấp.
+        core.sync_hidden_flags(&["t_hidden1".to_string()], Some(&md5_2580));
+        assert!(core.verify_thread_pin("t_hidden1", "2580"));
+
+        // Đổi PIN trên mobile: PIN cũ bị từ chối, PIN mới khớp.
+        core.sync_hidden_flags(&["t_hidden1".to_string()], Some(&md5_9999));
+        assert!(!core.verify_thread_pin("t_hidden1", "2580"));
+        assert!(core.verify_thread_pin("t_hidden1", "9999"));
+
+        // Bỏ ẩn trên mobile (#191): hidden=false, hết PIN, verify fail-closed.
+        core.sync_hidden_flags(&[], None);
+        assert!(!core.db.is_conversation_hidden("t_hidden1").unwrap_or(true));
+        assert!(!core.thread_pin_ids().iter().any(|id| id == "t_hidden1"));
+        assert!(!core.verify_thread_pin("t_hidden1", "9999"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn merge_thread_sources_never_surfaces_hidden_message_preview() {
         let dir = std::env::temp_dir().join(format!(
             "zalo-app-chat-hidden-preview-{}-{}",
@@ -13537,8 +13771,8 @@ mod live_debug_tests {
 
 #[cfg(test)]
 mod send_card_tests {
-    use super::{build_contact_card_msg_info, extract_card_qr_url};
-    use serde_json::{Value, json};
+    use super::{build_contact_card_msg_info, build_forward_payload, extract_card_qr_url};
+    use serde_json::json;
 
     #[test]
     fn extracts_card_qr_url_from_every_known_response_shape() {
@@ -13563,41 +13797,78 @@ mod send_card_tests {
 
     #[test]
     fn builds_contact_card_msg_info_with_optional_phone() {
-        let no_phone: Value =
-            serde_json::from_str(&build_contact_card_msg_info("u1", "https://qr", None)).unwrap();
+        let no_phone = build_contact_card_msg_info("u1", "https://qr", None);
         assert_eq!(no_phone["contactUid"], "u1");
         assert_eq!(no_phone["qrCodeUrl"], "https://qr");
         assert!(no_phone.get("phone").is_none());
 
-        let blank_phone: Value =
-            serde_json::from_str(&build_contact_card_msg_info("u1", "https://qr", Some("   ")))
-                .unwrap();
+        let blank_phone = build_contact_card_msg_info("u1", "https://qr", Some("   "));
         assert!(blank_phone.get("phone").is_none());
 
-        let with_phone: Value = serde_json::from_str(&build_contact_card_msg_info(
-            "u1",
-            "https://qr",
-            Some(" +84368983631 "),
-        ))
-        .unwrap();
+        let with_phone = build_contact_card_msg_info("u1", "https://qr", Some(" +84368983631 "));
         assert_eq!(with_phone["phone"], "+84368983631");
 
         // Từ chối chuỗi chứa ký tự điều khiển hoặc quá dài (>32 ký tự).
-        let bad_ctrl: Value = serde_json::from_str(&build_contact_card_msg_info(
-            "u1",
-            "https://qr",
-            Some("0909\n123456"),
-        ))
-        .unwrap();
+        let bad_ctrl = build_contact_card_msg_info("u1", "https://qr", Some("0909\n123456"));
         assert!(bad_ctrl.get("phone").is_none());
 
         let too_long = "0".repeat(40);
-        let bad_len: Value = serde_json::from_str(&build_contact_card_msg_info(
-            "u1",
-            "https://qr",
-            Some(&too_long),
-        ))
-        .unwrap();
+        let bad_len = build_contact_card_msg_info("u1", "https://qr", Some(&too_long));
         assert!(bad_len.get("phone").is_none());
+    }
+
+    #[test]
+    fn forwards_received_contact_card_as_card() {
+        let card = json!({
+            "action": "recommened.user",
+            "title": "Linh",
+            "href": "https://www.zaloapp.com",
+            "thumb": "https://t",
+            "params": "810680440",
+            "description": "{\"qrCodeUrl\":\"https://qr-talk.zdn.vn/1/810680440/x.jpg\",\"gUid\":\"4NL2S\"}"
+        });
+        let (_, single, info) = build_forward_payload("chat.recommended", &card);
+        assert_eq!(single, 6);
+        assert_eq!(info["contactUid"], "810680440");
+        assert_eq!(info["qrCodeUrl"], "https://qr-talk.zdn.vn/1/810680440/x.jpg");
+        assert!(info.get("phone").is_none());
+
+        let mut no_params = card.clone();
+        no_params.as_object_mut().unwrap().remove("params");
+        let (_, single, info) = build_forward_payload("chat.recommended", &no_params);
+        assert_eq!(single, 6);
+        assert_eq!(info["contactUid"], "4NL2S");
+
+        let mut no_qr = card.clone();
+        no_qr["description"] = json!("{\"gUid\":\"4NL2S\"}");
+        let (_, single, _) = build_forward_payload("chat.recommended", &no_qr);
+        assert_eq!(single, 10);
+
+        let link = json!({"href": "https://a.b", "title": "x"});
+        let (_, single, _) = build_forward_payload("chat.link", &link);
+        assert_eq!(single, 10);
+
+        // `uid` trong `description` dạng JSON number vẫn tách ra đúng uid.
+        let mut num_desc = card.clone();
+        num_desc["params"] = json!("0");
+        num_desc["description"] = json!(
+            "{\"uid\":810680440,\"qrCodeUrl\":\"https://qr-talk.zdn.vn/1/810680440/x.jpg\"}"
+        );
+        let (_, single, info) = build_forward_payload("chat.recommended", &num_desc);
+        assert_eq!(single, 6);
+        assert_eq!(info["contactUid"], "810680440");
+
+        // `params` dạng object với `uid` là number cũng đọc được.
+        let obj_params = json!({
+            "action": "recommened.user",
+            "title": "Linh",
+            "params": {
+                "uid": 810680440,
+                "qrCodeUrl": "https://qr-talk.zdn.vn/1/810680440/x.jpg"
+            }
+        });
+        let (_, single, info) = build_forward_payload("chat.recommended", &obj_params);
+        assert_eq!(single, 6);
+        assert_eq!(info["contactUid"], "810680440");
     }
 }
