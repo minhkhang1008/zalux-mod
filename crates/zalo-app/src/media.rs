@@ -647,17 +647,24 @@ impl AppCore {
         }
 
         let fk = media_file_key(url);
-        if let Some(existing) = self.db.lookup_local_file(&fk) {
-            // #84: cache lookup phải kiểm tra file còn tồn tại và > 0 byte — file rác
-            // (đứt ngang giữa chừng / HTML lỗi CDN) được cache trước đây sẽ làm video
-            // không phát vĩnh viễn; bỏ entry hỏng để tải lại ngay bên dưới.
-            let valid = std::fs::metadata(&existing.local_path)
-                .map(|md| md.len() > 0)
-                .unwrap_or(false);
-            if valid {
-                return Ok(PathBuf::from(existing.local_path));
+        let video = kind == "video" || infer_media_kind(file_name, parsed.path()) == "video";
+        let existing = self.db.lookup_local_file(&fk);
+        let cached_size = |path: &Path| {
+            let expected = existing.as_ref()
+                .filter(|row| Path::new(&row.local_path) == path)
+                .map_or(0, |row| row.size_bytes);
+            usable_cached_size(path, video, expected)
+        };
+        if let Some(row) = &existing {
+            let path = Path::new(&row.local_path);
+            if cached_size(path).is_some() {
+                return Ok(path.to_owned());
             }
-            self.db.delete_local_file_entry(&fk);
+            // Preserve the recorded length across failed downloads when it is
+            // the only indication that an otherwise plausible file is partial.
+            if !video || usable_cached_size(path, true, 0).is_none() {
+                self.db.delete_local_file_entry(&fk);
+            }
         }
 
         let name = sanitize_download_name(file_name, parsed.path());
@@ -673,26 +680,15 @@ impl AppCore {
             .join(&thread_seg)
             .join(&legacy_key_seg)
             .join(&name);
-        let (final_path, size_bytes) = if let Ok(md) = std::fs::metadata(&legacy_dest_path) {
-            if md.len() > 0 {
-                (legacy_dest_path, md.len())
-            } else {
-                let p = dest_dir.join(&name);
-                let sz = self.stream_download_to_path(url, &p).await?;
-                (p, sz)
-            }
+        let (final_path, size_bytes) = if let Some(size) = cached_size(&legacy_dest_path) {
+            (legacy_dest_path, size)
         } else {
             let dest_path = dest_dir.join(&name);
-            let sz = if let Ok(md) = std::fs::metadata(&dest_path) {
-                if md.len() > 0 {
-                    md.len()
-                } else {
-                    self.stream_download_to_path(url, &dest_path).await?
-                }
-            } else {
-                self.stream_download_to_path(url, &dest_path).await?
+            let size = match cached_size(&dest_path) {
+                Some(size) => size,
+                None => self.stream_download_to_path(url, &dest_path, video).await?,
             };
-            (dest_path, sz)
+            (dest_path, size)
         };
 
         let now = SystemTime::now()
@@ -854,7 +850,7 @@ impl AppCore {
         }
         let size_bytes = match copied_size {
             Some(sz) => sz,
-            None => self.stream_download_to_path(url, dest_path).await?,
+            None => self.stream_download_to_path(url, dest_path, false).await?,
         };
 
         // Chỉ ghi vào `local_files` nếu đích nằm ngay trong kho nội bộ `accounts/<uid>/files/`;
@@ -927,14 +923,19 @@ impl AppCore {
                 return Ok(out);
             }
         }
-        let _ = self.stream_download_to_path(url, &out).await?;
+        let _ = self.stream_download_to_path(url, &out, false).await?;
         Ok(out)
     }
 
     /// Stream trực tiếp từng chunk từ CDN Zalo ra file `.part` trên đĩa rồi rename atomic:
     /// - Không nạp cả file vào RAM (hỗ trợ tệp/video nặng hàng trăm MB / GB).
     /// - Không timeout tổng 90s; chỉ timeout 60s nếu kết nối đứng im không nhận được chunk mới.
-    async fn stream_download_to_path(&self, url: &str, dest_path: &Path) -> Result<u64, String> {
+    async fn stream_download_to_path(
+        &self,
+        url: &str,
+        dest_path: &Path,
+        video: bool,
+    ) -> Result<u64, String> {
         use tokio::io::AsyncWriteExt as _;
 
         let parent = dest_path
@@ -979,7 +980,8 @@ impl AppCore {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if let Err(reason) = validate_media_content_type(dest_path, &ct) {
+        let validation_path = if video { Path::new("video.mp4") } else { dest_path };
+        if let Err(reason) = validate_media_content_type(validation_path, &ct) {
             return Err(reason);
         }
 
@@ -1025,7 +1027,7 @@ impl AppCore {
             return Err(e.to_string());
         }
         drop(writer);
-        if let Err(reason) = validate_downloaded_media_header(dest_path, &head_buf, total) {
+        if let Err(reason) = validate_downloaded_media_header(validation_path, &head_buf, total) {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(reason);
         }
@@ -3393,6 +3395,27 @@ fn infer_media_kind(name: &str, url_path: &str) -> &'static str {
     }
 }
 
+// Older cache entries may predate validation at download time. Check all
+// lookup paths, including legacy files that have no database row.
+fn usable_cached_size(path: &Path, video: bool, expected: u64) -> Option<u64> {
+    use std::io::Read;
+
+    let size = file_len(path);
+    if size == 0 {
+        return None;
+    }
+    if video {
+        if expected != 0 && size != expected {
+            return None;
+        }
+        let mut head = [0; 32];
+        std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+        // Signed download paths may have no extension.
+        validate_downloaded_media_header(Path::new("video.mp4"), &head, size).ok()?;
+    }
+    Some(size)
+}
+
 fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path)
         .map(|m| if m.is_file() { m.len() } else { 0 })
@@ -4551,6 +4574,20 @@ mod tests {
         assert_eq!(std::fs::read(&saved).unwrap(), payload);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_cache_rejects_error_pages_and_partial_files() {
+        let dir = create_private_temp_dir("video-cache-test").unwrap();
+        let path = dir.join("download");
+        std::fs::write(&path, format!("<html>{}</html>", "x".repeat(100))).unwrap();
+        assert_eq!(usable_cached_size(&path, true, 0), None);
+        std::fs::write(&path, [0; 48]).unwrap();
+        assert_eq!(usable_cached_size(&path, true, 0), None);
+        std::fs::write(&path, [0; 128]).unwrap();
+        assert_eq!(usable_cached_size(&path, true, 256), None);
+        assert_eq!(usable_cached_size(&path, true, 128), Some(128));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

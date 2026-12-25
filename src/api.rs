@@ -482,6 +482,14 @@ impl StickerHit {
     }
 }
 
+fn message_id_text(value: &Value) -> String {
+    match value {
+        Value::String(id) if id.trim() != "0" => id.trim().to_owned(),
+        Value::Number(id) if id.as_u64().is_some_and(|n| n != 0) => id.to_string(),
+        _ => String::new(),
+    }
+}
+
 fn str_of(v: &Value, key: &str) -> String {
     v.get(key)
         .and_then(|x| x.as_str())
@@ -2405,16 +2413,11 @@ pub fn message_from_row(v: &Value) -> Message {
 
     let raw = compact_raw_for_ram(content, rich.is_some());
 
+    let mid = message_id_text(&v["msgId"]);
+    let cli_id = message_id_text(&v["cliMsgId"]);
     Message {
-        id: {
-            let mid = str_of(v, "msgId");
-            if mid.is_empty() {
-                str_of(v, "cliMsgId")
-            } else {
-                mid
-            }
-        },
-        cli_id: str_of(v, "cliMsgId"),
+        id: if mid.is_empty() { cli_id.clone() } else { mid },
+        cli_id,
         text,
         ts: num_of(v, "ts"),
         mine: str_of(v, "from") == "me",
@@ -3128,19 +3131,12 @@ pub async fn history_around(
 }
 
 fn sent_ids(v: &Value) -> (String, String) {
-    let val_to_str = |x: &Value| -> String {
-        match x {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            _ => String::new(),
-        }
-    };
-    let cli = v.get("clientId").map(val_to_str).unwrap_or_default();
-    let mid = v
-        .get("msgId")
-        .or_else(|| v.pointer("/msg/data/msgId"))
-        .or_else(|| v.pointer("/msg/msgId"))
-        .map(val_to_str)
+    let cli = v.get("clientId").map(message_id_text).unwrap_or_default();
+    let mid = ["/msgId", "/msg/data/msgId", "/msg/msgId"]
+        .into_iter()
+        .filter_map(|path| v.pointer(path))
+        .map(message_id_text)
+        .find(|id| !id.is_empty())
         .unwrap_or_default();
     (cli, mid)
 }
@@ -11171,6 +11167,14 @@ mod tests {
         assert!(thread_media_cache().lock().unwrap().is_empty());
         assert!(user_mini_cache().lock().unwrap().contains_key("u_keep"));
         clear_all_caches();
+    }
+
+    #[test]
+    fn message_ids_ignore_zero_and_preserve_numeric_ids() {
+        let m = message_from_event(&json!({"msgId":" 0 ", "cliMsgId":0}));
+        assert!(m.id.is_empty() && m.cli_id.is_empty());
+        assert_eq!(sent_ids(&json!({"msgId":0, "msg":{"data":{"msgId":123}}, "clientId":" 45 "})),
+                   ("45".into(), "123".into()));
     }
 
     #[test]

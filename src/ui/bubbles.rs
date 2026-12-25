@@ -33,7 +33,7 @@ use crate::ui::common::{
 };
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::media as m;
-use crate::ui::reaction::{render_heart_bursts, render_reaction_pills};
+use crate::ui::reaction::{QUICK_OVERHANG, QUICK_SIZE, render_heart_bursts, render_reaction_pills};
 use crate::ui::rich::{extract_first_url, render_link_preview_card, render_rich_card};
 use crate::ui::rows::Row;
 use crate::ui::theme::{Palette, hex, hexa};
@@ -1793,7 +1793,7 @@ pub fn render_message_row(
                 msg_opt,
                 select_mode,
                 is_selected,
-                flash_ts,
+                is_flashing,
                 thread_av,
                 thread_name,
                 member_index,
@@ -1807,7 +1807,12 @@ pub fn render_message_row(
                     s.messages.get(*idx).cloned(),
                     s.select_mode,
                     s.selected_msgs.contains(idx),
-                    s.flash_ts,
+                    s.flash_message.as_ref().is_some_and(|(mid, cid, ts)| {
+                        let matches = |i: &usize| s.messages.get(*i).is_some_and(|m| {
+                            m.ts == *ts && m.id == *mid && m.cli_id == *cid
+                        });
+                        matches(idx) || run.iter().any(matches)
+                    }),
                     th.map(|t| t.avatar.clone()).unwrap_or_default(),
                     th.map(|t| t.name.clone()).unwrap_or_default(),
                     Arc::clone(&s.group_member_index),
@@ -1984,7 +1989,6 @@ pub fn render_message_row(
                     .attachment
                     .as_ref()
                     .is_some_and(|a| matches!(a.kind.as_str(), "image" | "gif" | "video"));
-            let is_flashing = flash_ts > 0 && msg.ts == flash_ts;
 
             let quote = if is_recalled || is_sticker_row {
                 None
@@ -2647,7 +2651,8 @@ pub fn render_message_row(
                     bubble_anchor = bubble_anchor.child(
                         div()
                             .w_full()
-                            .mt(px(-9.0))
+                            // Match the hover-only button position after the first reaction.
+                            .mt(px(QUICK_OVERHANG - QUICK_SIZE))
                             .px(px(6.0))
                             .flex()
                             .items_center()
@@ -2665,7 +2670,7 @@ pub fn render_message_row(
                             move |bounds, _, window, _| {
                                 let top_y = CHAT_COMPOSER_TOP_Y.with(|c| c.get());
                                 let clipped = !rail_compact
-                                    && logical(bounds.bottom()) + 10.0 > top_y;
+                                    && logical(bounds.bottom()) + QUICK_OVERHANG + 2.0 > top_y;
                                 let prev = HOVER_RX_CLIPPED.with(|c| c.get());
                                 if prev != Some((msg_idx, clipped)) {
                                     HOVER_RX_CLIPPED.with(|c| c.set(Some((msg_idx, clipped))));
@@ -2679,7 +2684,7 @@ pub fn render_message_row(
                         .size_full(),
                     );
                     if !rx_clipped {
-                        // Giữ nguyên vị trí thả tim góc dưới-phải quen thuộc (`bottom: -8px`, `right: 6px`),
+                        // Giữ nguyên vị trí thả tim góc dưới-phải quen thuộc (`right: 6px`),
                         // bọc `gpui::deferred(...).with_priority(8)` để nút luôn vẽ đè sắc nét lên trên
                         // bong bóng tiếp theo (không bị cắt nửa trên/dưới) và giữ hover ổn định khi rê xuống.
                         let st_rx_hov = store.clone();
@@ -2689,7 +2694,7 @@ pub fn render_message_row(
                                     .id(ElementId::Name(SharedString::from(format!("rx-defer-{idx}"))))
                                     .absolute()
                                     .right(px(6.0))
-                                    .bottom(px(-8.0))
+                                    .bottom(px(-QUICK_OVERHANG))
                                     .flex()
                                     .items_center()
                                     .justify_end()

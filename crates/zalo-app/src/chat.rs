@@ -47,6 +47,15 @@ pub fn sanitize_bank_account_number(raw: &str) -> Option<String> {
         .then_some(clean)
 }
 
+// A transfer acknowledgement can arrive without a message ID. In that case
+// the normal message event owns the card, including its server-assigned IDs.
+fn bank_card_message_id(response: &Value) -> Option<String> {
+    ["/data/msgId", "/msgId"]
+        .into_iter()
+        .map(|path| id_text(response.pointer(path)).trim().to_owned())
+        .find(|id| !id.is_empty() && id != "0")
+}
+
 fn bank_details(bin: i64, number: &str) -> Result<String, String> {
     if !(100_000..=999_999).contains(&bin) {
         return Err("Mã ngân hàng không hợp lệ".into());
@@ -289,7 +298,9 @@ impl AppCore {
         .map_err(|e| e.to_string())?;
         check_zalo_ec(&resp, "Gửi mã QR ngân hàng")?;
         if self.check_session_guard(&guard) {
-            let mid = id_text(resp.pointer("/data/msgId").or_else(|| resp.get("msgId")));
+            let Some(mid) = bank_card_message_id(&resp) else {
+                return Ok(resp);
+            };
             let short = short_name_hint.unwrap_or_default();
             let name = bank_name_hint.unwrap_or_default();
             let holder = holder.unwrap_or_default();
@@ -315,7 +326,7 @@ impl AppCore {
                 "",
                 label,
                 ts_msg,
-                (!mid.is_empty()).then_some(mid.as_str()),
+                Some(mid.as_str()),
                 Some(&cli_msg_id),
                 "chat.webcontent",
                 &content_str,
@@ -366,6 +377,15 @@ mod transfer_tests {
             check_transfer_uid("new", Some("old")).unwrap_err(),
             "Phiên đăng nhập đã thay đổi"
         );
+    }
+
+    #[test]
+    fn bank_card_cache_requires_a_server_message_id() {
+        for ack in [json!({}), json!({"data":{"msgId":0}}), json!({"msgId":" 0 "}), json!({"msgId":"", "cliMsgId":"99"})] {
+            assert_eq!(bank_card_message_id(&ack), None);
+        }
+        assert_eq!(bank_card_message_id(&json!({"data":{"msgId":123}})).as_deref(), Some("123"));
+        assert_eq!(bank_card_message_id(&json!({"msgId":"456"})).as_deref(), Some("456"));
     }
 
     #[test]

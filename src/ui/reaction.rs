@@ -19,6 +19,8 @@ use gpui::{
     point,
 };
 
+use gpui_component::tooltip::Tooltip;
+use crate::ui::icons::{IconKind, icon};
 use crate::api;
 use crate::app::{AppStore, chat_actions, media_cache};
 use crate::i18n::{Lang, t};
@@ -39,7 +41,15 @@ pub const LIKE_PULSE_MS: u64 = 220;
 pub const PICKER_ANIM_MS: u64 = 140;
 pub const HOVER_STRIP_ANIM_MS: u64 = 185;
 pub const HOVER_ICON_ZOOM_MS: u64 = 140;
-pub const HOVER_STRIP_GRACE_MS: u64 = 165;
+pub const HOVER_STRIP_GRACE_MS: u64 = 220;
+pub const QUICK_SIZE: f32 = 25.0;
+pub const QUICK_OVERHANG: f32 = QUICK_SIZE - 9.0;
+
+// The deferred strip can receive enter before the button receives leave.
+// Only the current owner may arm a close timer.
+fn owns_hover(active: Option<usize>, over_strip: bool, idx: usize, strip: bool) -> bool {
+    active == Some(idx) && over_strip == strip
+}
 
 fn ease_out_back(delta: f32) -> f32 {
     let c1 = 1.70158_f32;
@@ -68,10 +78,11 @@ pub fn hover_strip_anchor(mine: bool) -> StripHorizontalAnchor {
 
 /// Quản lý trạng thái mở thanh emote nổi khi rê chuột lên nút Tim góc bong bóng,
 /// có độ trễ thoát `HOVER_STRIP_GRACE_MS` và đồng bộ giữ `hovered_msg_idx` để nút Tim không biến mất.
-pub fn set_quick_react_hover(
+fn set_quick_react_hover(
     store: &Entity<AppStore>,
     msg_idx: usize,
     hovered: bool,
+    strip: bool,
     cx: &mut App,
 ) {
     if hovered {
@@ -87,6 +98,7 @@ pub fn set_quick_react_hover(
                 }
                 return;
             }
+            s.rx_over_strip = strip;
             s.rx_hover_gen = s.rx_hover_gen.wrapping_add(1);
             s.hovered_msg_gen = s.hovered_msg_gen.wrapping_add(1);
             let mut changed = false;
@@ -104,25 +116,28 @@ pub fn set_quick_react_hover(
             }
         });
     } else {
-        let gen = store.update(cx, |s, _| {
-            s.rx_hover_gen = s.rx_hover_gen.wrapping_add(1);
-            s.rx_hover_gen
-        });
+        let s = store.read(cx);
+        if !owns_hover(s.rx_hover_for, s.rx_over_strip, msg_idx, strip) {
+            return;
+        }
+        let gen = s.rx_hover_gen;
+        let row_gen = s.hovered_msg_gen;
         let st = store.clone();
         cx.spawn(async move |cx: &mut gpui::AsyncApp| {
             cx.background_executor()
                 .timer(Duration::from_millis(HOVER_STRIP_GRACE_MS))
                 .await;
-            let _ = st.update(cx, |s, cx| {
-                if s.rx_hover_gen == gen && s.rx_hover_for == Some(msg_idx) {
-                    s.rx_hover_for = None;
-                    s.rx_hover_icon = None;
-                    cx.notify();
+            let closed = st.update(cx, |s, cx| {
+                if s.rx_hover_gen != gen || s.rx_hover_for != Some(msg_idx) {
+                    return false;
                 }
+                s.clear_quick_react_hover();
+                cx.notify();
+                s.hovered_msg_idx == Some(msg_idx) && s.hovered_msg_gen == row_gen
             });
-            let _ = cx.update(|cx| {
-                crate::ui::bubbles::set_msg_hover(&st, msg_idx, false, cx);
-            });
+            if closed {
+                cx.update(|cx| crate::ui::bubbles::set_msg_hover(&st, msg_idx, false, cx));
+            }
         })
         .detach();
     }
@@ -409,7 +424,8 @@ pub fn render_reaction_pills(
         } else {
             s.quick_react_code.clone()
         };
-        let mine_rx = my_reaction(&s.messages, msg_idx, &s.my_uid).is_some();
+        let uid = if s.my_uid.trim().is_empty() { &s.me.uid } else { &s.my_uid };
+        let mine_rx = my_reaction(&s.messages, msg_idx, uid).is_some();
         let open = s.lightbox.is_none()
             && !s.settings_open
             && !s.sticker_open
@@ -434,7 +450,7 @@ pub fn render_reaction_pills(
         )
     };
 
-    let quick_size = if large { 30.0 } else { 25.0 };
+    let quick_size = if large { 30.0 } else { QUICK_SIZE };
     let previews = reaction_preview(msg, 3);
     let mut row = div().h(px(quick_size)).flex().items_center().gap(px(4.0));
 
@@ -491,12 +507,13 @@ pub fn render_reaction_pills(
                         .map(|th| (th.name.clone(), th.group))
                         .unwrap_or_default();
                     let extra_map = crate::ui::menu::snapshot_react_profiles();
-                    let people = reaction_people(&msg_for_tip, &s.my_uid, &peer_name, is_group);
+                    let uid = if s.my_uid.trim().is_empty() { &s.me.uid } else { &s.my_uid };
+                    let people = reaction_people(&msg_for_tip, uid, &peer_name, is_group);
                     let mut saw_self = has_my_react;
                     let mut seen_uids = std::collections::HashSet::new();
                     let mut others = Vec::new();
                     for p in people {
-                        if !s.my_uid.is_empty() && p.uid == s.my_uid {
+                        if !uid.is_empty() && p.uid == *uid {
                             saw_self = true;
                             continue;
                         }
@@ -609,6 +626,7 @@ pub fn render_reaction_pills(
         );
         let quick_btn = div()
             .id(btn_id)
+            .occlude()
             .size(px(quick_size))
             .rounded_full()
             .bg(btn_bg)
@@ -621,7 +639,7 @@ pub fn render_reaction_pills(
             .cursor_pointer()
             .hover(move |s| s.bg(btn_hover))
             .on_hover(move |hovered, _, cx| {
-                set_quick_react_hover(&st_hov_btn, msg_idx, *hovered, cx);
+                set_quick_react_hover(&st_hov_btn, msg_idx, *hovered, false, cx);
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -646,7 +664,7 @@ pub fn render_reaction_pills(
 
         let mut quick_anchor = div()
             .relative()
-            .size(px(23.0))
+            .size(px(quick_size))
             .flex_shrink_0()
             .child(quick_btn);
 
@@ -655,6 +673,8 @@ pub fn render_reaction_pills(
                 store,
                 msg_idx,
                 msg.mine,
+                has_my_react,
+                quick_size,
                 &quick_code,
                 &personal_bar,
                 hovered_icon.as_deref(),
@@ -676,6 +696,8 @@ fn render_floating_emote_strip(
     store: &Entity<AppStore>,
     msg_idx: usize,
     mine: bool,
+    has_my_react: bool,
+    quick_size: f32,
     active_default: &str,
     personal_bar: &[String],
     hovered_icon: Option<&str>,
@@ -805,7 +827,6 @@ fn render_floating_emote_strip(
             })
             .on_hover(move |hovered, _, cx| {
                 if *hovered {
-                    set_quick_react_hover(&st_hov_item, msg_idx, true, cx);
                     st_hov_item.update(cx, |s, cx| {
                         if s.rx_hover_icon.as_deref() != Some(norm_enter.as_str()) {
                             s.rx_hover_icon = Some(norm_enter.clone());
@@ -906,17 +927,48 @@ fn render_floating_emote_strip(
         .child("+");
 
     pill = pill.child(more_btn);
+    if has_my_react {
+        let st_remove = store.clone();
+        pill = pill.child(
+            div()
+                .id(("rx-strip-remove", msg_idx))
+                .size(px(27.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(hexa(0xf05d67, 0.14))
+                .hover(|s| s.bg(hexa(0xf05d67, 0.24)))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t(lang, "Gỡ cảm xúc của tôi", "Remove my reactions")).build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    st_remove.update(cx, |s, cx| {
+                        s.clear_quick_react_hover();
+                        cx.notify();
+                    });
+                    chat_actions::react_to(st_remove.clone(), msg_idx, "", cx);
+                })
+                .child(icon(IconKind::Close, 13.0, pal.danger)),
+        );
+    }
 
     let mut wrapper = div()
         .id(ElementId::Name(SharedString::from(format!(
             "rx-strip-wrap-{msg_idx}"
         ))))
         .absolute()
-        // Cầu nối chuột vô hình `pb(11px)` chồng khít lên mép trên của nút Tim 23×23
-        // để rê chéo chuột lên thanh emote không bao giờ rơi vào khoảng hở.
-        .pb(px(11.0))
+        // Keep the hitbox fixed throughout the fade. The transparent bottom
+        // edge overlaps the button by one pixel, including at fractional zoom.
+        .bottom(px(quick_size - 1.0))
+        .pb(px(1.0))
+        .occlude()
         .on_hover(move |hovered, _, cx| {
-            set_quick_react_hover(&st_bridge, msg_idx, *hovered, cx);
+            set_quick_react_hover(&st_bridge, msg_idx, *hovered, true, cx);
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
@@ -933,10 +985,7 @@ fn render_floating_emote_strip(
             ElementId::Name(SharedString::from(format!("rx-strip-open-{msg_idx}"))),
             Animation::new(Duration::from_millis(HOVER_STRIP_ANIM_MS))
                 .with_easing(ease_out_back),
-            |el, delta| {
-                let y = 19.0 - (1.0 - delta) * 7.0;
-                el.bottom(px(y)).opacity(delta.clamp(0.0, 1.0))
-            },
+            |el, delta| el.opacity(delta.clamp(0.0, 1.0)),
         )
         .into_any_element()
 }
@@ -1217,6 +1266,15 @@ mod tests {
         );
         let lines_en_plural = format_reaction_hover_lines(&others, false, Lang::En);
         assert_eq!(lines_en_plural.last().map(String::as_str), Some("and 2 others"));
+    }
+
+    #[test]
+    fn late_leave_cannot_close_the_other_hover_target() {
+        assert!(!owns_hover(Some(2), true, 2, false));
+        assert!(!owns_hover(Some(2), false, 2, true));
+        assert!(!owns_hover(Some(2), true, 1, true));
+        assert!(owns_hover(Some(2), true, 2, true));
+        assert!(owns_hover(Some(2), false, 2, false));
     }
 
     #[test]

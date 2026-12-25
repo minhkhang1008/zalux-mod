@@ -114,6 +114,7 @@ pub struct AppStore {
     pub loading_threads: bool,
     pub loading_chat: bool,
     pub chat_seq: u64,
+    pub jump_seq: u64,
     pub background_hibernated: bool,
     pub has_older: bool,
     pub has_newer: bool,
@@ -235,6 +236,7 @@ pub struct AppStore {
     pub react_for: Option<usize>,
     pub rx_hover_for: Option<usize>,
     pub rx_hover_gen: u64,
+    pub rx_over_strip: bool,
     pub rx_hover_icon: Option<String>,
     /// Lịch sử `@AI` riêng tư của **đúng hội thoại đang mở** (giới hạn <= 25 mục trong RAM, tự dọn khi chuyển chat).
     pub ai_turns: Vec<AiTurn>,
@@ -295,7 +297,7 @@ pub struct AppStore {
     /// Các hội thoại đã đóng banner nhắc tin mã hoá đầu cuối trong phiên này (#105).
     pub e2ee_banner_dismissed: HashSet<String>,
     pub group_link_preview: Option<GroupLinkPreviewState>,
-    pub flash_ts: i64,
+    pub flash_message: Option<(String, String, i64)>,
     pub shell_settings: ShellSettings,
 
     // --- Hồ sơ & Điều hướng Rail/Sidebar ---
@@ -446,6 +448,7 @@ impl AppStore {
             loading_threads: false,
             loading_chat: false,
             chat_seq: 0,
+            jump_seq: 0,
             background_hibernated: false,
             has_older: true,
             has_newer: false,
@@ -557,6 +560,7 @@ impl AppStore {
             react_for: None,
             rx_hover_for: None,
             rx_hover_gen: 0,
+            rx_over_strip: false,
             rx_hover_icon: None,
             ai_turns: Vec::new(),
             ai_turns_rev: 0,
@@ -608,7 +612,7 @@ impl AppStore {
             msg_detail: None,
             e2ee_banner_dismissed: HashSet::new(),
             group_link_preview: None,
-            flash_ts: 0,
+            flash_message: None,
             shell_settings: settings.clone(),
             me: api::MeProfile::default(),
             person_card: None,
@@ -1386,7 +1390,7 @@ impl AppStore {
         self.msg_detail = None;
         self.msg_preview_modal = None;
         self.reminder_detail = None;
-        self.flash_ts = 0;
+        self.flash_message = None;
         self.lightbox = None;
 
         self.chat_search_open = false;
@@ -1817,6 +1821,7 @@ impl AppStore {
     pub fn clear_quick_react_hover(&mut self) {
         self.rx_hover_gen = self.rx_hover_gen.wrapping_add(1);
         self.rx_hover_for = None;
+        self.rx_over_strip = false;
         self.rx_hover_icon = None;
     }
 

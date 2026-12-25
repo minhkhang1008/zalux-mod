@@ -440,6 +440,7 @@ impl LightboxView {
         self.video_player.stop();
         self.video_url = url.clone();
         if url.trim().is_empty() {
+            self.video_player.set_error("Video không có đường dẫn phát".into());
             return;
         }
         self.video_player.set_loading(true);
@@ -448,29 +449,21 @@ impl LightboxView {
         let hint = m::file_name_hint("video", "", &url);
         let url_check = url.clone();
         cx.spawn(async move |this, cx| {
-            let local_res = if PathBuf::from(&url).is_file() {
-                Ok(PathBuf::from(&url))
-            } else {
-                spawn_bg(async move { api::save_media(&url, &hint).await })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-                    .map(PathBuf::from)
-            };
-            // Dò thông số video (`ffprobe`) trên luồng nền thay vì chặn luồng UI GPUI.
-            let probed_res = match local_res {
-                Ok(path) => {
-                    let path_probe = path.clone();
-                    let probe = spawn_bg(async move {
-                        tokio::task::spawn_blocking(move || probe_video(&path_probe))
-                            .await
-                            .unwrap_or_default()
-                    })
-                    .await
-                    .unwrap_or_default();
-                    Ok((path, probe))
-                }
-                Err(err) => Err(err),
-            };
+            let probed_res = spawn_bg(async move {
+                let path = if tokio::fs::metadata(&url).await.is_ok_and(|m| m.is_file()) {
+                    PathBuf::from(url)
+                } else {
+                    PathBuf::from(api::save_media_for_thread("", "", "video", &url, &hint).await?)
+                };
+                tokio::task::spawn_blocking(move || {
+                    let probe = probe_video(&path);
+                    (path, probe)
+                })
+                .await
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |view, cx| {
                 if view.video_url != url_check {
                     return;
@@ -1745,7 +1738,7 @@ impl Render for LightboxView {
                         .text_color(hex(0xffb8be))
                         .child(err.clone())
                         // #84: nút "Tải lại" — xoá cache hỏng + tải lại từ CDN rồi phát lại ngay
-                        .child(
+                        .when(url_retry.starts_with("https://"), |el| el.child(
                             div()
                                 .id("video-retry-btn")
                                 .px(px(12.0))
@@ -1808,7 +1801,7 @@ impl Render for LightboxView {
                                     })
                                     .detach();
                                 }),
-                        ),
+                        )),
                 );
             } else if snap.loading {
                 canvas = canvas.child(
@@ -1908,7 +1901,9 @@ impl Render for LightboxView {
                 )
                 .child(hit_row);
 
-            let time_txt = if total_dur > 0.0 {
+            let time_txt = if total_dur > 0.0 && total_dur < 1.0 {
+                format!("{:.0} / {:.0} ms", cur_pos * 1000.0, total_dur * 1000.0)
+            } else if total_dur > 0.0 {
                 format!(
                     "{} / {}",
                     fmt_video_time(cur_pos),
@@ -3336,6 +3331,8 @@ impl Render for LightboxView {
                             };
                             let row_text = api::preview_text(m);
                             let row_ts = m.ts;
+                            let row_mid = m.id.clone();
+                            let row_cid = m.cli_id.clone();
                             let row_tid = item.thread_id.clone();
                             let st_jump = self.store.clone();
                             let st_row_reply = self.store.clone();
@@ -3355,12 +3352,14 @@ impl Render for LightboxView {
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     st_jump.update(cx, |s, cx| {
-                                        s.flash_ts = row_ts;
                                         s.lightbox = None;
                                         cx.emit(AppEvent::FocusMainWindow);
                                         cx.notify();
                                     });
-                                    chat_actions::select_thread(st_jump.clone(), row_tid.clone(), cx);
+                                    chat_actions::select_thread_for_jump(st_jump.clone(), row_tid.clone(), cx);
+                                    if st_jump.read(cx).active.as_ref() == Some(&row_tid) {
+                                        chat_actions::jump_to(st_jump.clone(), row_mid.clone(), row_cid.clone(), row_ts, cx);
+                                    }
                                 });
                             if let Some(att) = m.attachment.as_ref() {
                                 let tsrc = if !att.thumb.trim().is_empty() {

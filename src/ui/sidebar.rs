@@ -3128,17 +3128,10 @@ impl SidebarView {
                     push_recent_search(s, tid_sel.clone());
                 });
                 this.close_search(window, cx);
-                chat_actions::select_thread_for_jump(this.store.clone(), tid_sel, cx);
-                let st_jump = this.store.clone();
-                cx.spawn(async move |_this, cx: &mut AsyncApp| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(100))
-                        .await;
-                    cx.update(|cx| {
-                        chat_actions::jump_to(st_jump, mid2, cid2, ts, cx);
-                    });
-                })
-                .detach();
+                chat_actions::select_thread_for_jump(this.store.clone(), tid_sel.clone(), cx);
+                if this.store.read(cx).active.as_ref() == Some(&tid_sel) {
+                    chat_actions::jump_to(this.store.clone(), mid2, cid2, ts, cx);
+                }
             }))
             .child(av)
             .child(

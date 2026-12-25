@@ -287,11 +287,19 @@ impl VideoPlayer {
         self.open_file_probed(path, probe, start_sec);
     }
 
+    fn playback_probe(&self) -> Option<VideoProbe> {
+        let mut probe = self.current_probe.clone()?;
+        if probe.duration <= 0.0 {
+            probe.duration = self.snapshot().duration;
+        }
+        Some(probe)
+    }
+
     pub fn toggle_play(&mut self) {
         let snap = self.snapshot();
         if snap.ended {
             if let (Some(path), Some(probe)) =
-                (self.current_path.clone(), self.current_probe.clone())
+                (self.current_path.clone(), self.playback_probe())
             {
                 self.start_pipeline(path, probe, 0.0);
                 return;
@@ -307,7 +315,7 @@ impl VideoPlayer {
     }
 
     pub fn seek(&mut self, target_sec: f64) {
-        let (Some(path), Some(probe)) = (self.current_path.clone(), self.current_probe.clone())
+        let (Some(path), Some(probe)) = (self.current_path.clone(), self.playback_probe())
         else {
             return;
         };
@@ -346,7 +354,7 @@ impl VideoPlayer {
             let children_ref = Arc::clone(&self.active_children);
             let path_v = path.clone();
 
-            std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name("zalux-video-dec".to_string())
                 .spawn(move || {
                     run_video_decode_loop(
@@ -363,7 +371,10 @@ impl VideoPlayer {
                         children_ref,
                     );
                 })
-                .ok();
+            {
+                self.set_error(format!("Không thể khởi động bộ giải mã video: {err}"));
+                return;
+            }
         }
 
         // 2. Luồng giải mã & phát âm thanh đồng bộ qua cpal (đa nền tảng Linux/macOS/Windows)
@@ -479,9 +490,15 @@ pub fn probe_video(path: &Path) -> VideoProbe {
     }
 
     if let Some(streams) = v.get("streams").and_then(|x| x.as_array()) {
+        let mut found_video = false;
         for st in streams {
             let codec_type = st.get("codec_type").and_then(|x| x.as_str()).unwrap_or("");
-            if codec_type == "video" && probe.width == 640 && probe.height == 360 {
+            // Keep metadata aligned with FFmpeg's first non-cover video stream (0:V:0).
+            if codec_type == "video" && !found_video {
+                if st.pointer("/disposition/attached_pic").and_then(|v| v.as_u64()) == Some(1) {
+                    continue;
+                }
+                found_video = true;
                 let mut w = st.get("width").and_then(|x| x.as_u64()).unwrap_or(640) as u32;
                 let mut h = st.get("height").and_then(|x| x.as_u64()).unwrap_or(360) as u32;
                 // Xử lý rotation metadata từ video quay dọc trên điện thoại (90° / 270°)
@@ -557,10 +574,14 @@ fn spawn_ffmpeg_video(
     if start_sec > 0.05 {
         cmd.args(["-ss", &format!("{start_sec:.3}")]);
     }
-    let vf = format!("scale={width}:{height}:flags=fast_bilinear,fps={fps:.3}");
+    let vf = format!("scale={width}:{height}:flags=fast_bilinear,fps={fps:.3}:eof_action=pass");
     cmd.arg("-i")
         .arg(path)
         .args([
+            "-map",
+            "0:V:0",
+            "-threads:v",
+            "1",
             "-an",
             "-sn",
             "-dn",
@@ -658,7 +679,7 @@ fn run_video_decode_loop(
                     // Ngoại lệ false-positive: tua sát cuối (probe duration > stream thật
                     // rất phổ biến với container overhead) — ffmpeg -ss sát cuối cho
                     // EOF 0 frame, đó là "ended" chứ không phải lỗi (#84 audit).
-                    let near_end = duration > 0.0 && start_sec >= duration - 1.0;
+                    let near_end = start_sec > 0.05 && duration > 0.0 && start_sec >= duration - 1.0;
                     if frame_idx == 0 && !near_end {
                         s.error = Some(
                             "Không đọc được nội dung video (tệp lỗi hoặc codec không hỗ trợ). Thử “Tải lại”."
@@ -670,9 +691,11 @@ fn run_video_decode_loop(
                         );
                     } else {
                         s.ended = true;
-                        if duration > 0.0 {
-                            s.position = duration;
+                        if duration <= 0.0 {
+                            // ffprobe may be unavailable or the container may omit duration.
+                            s.duration = start_sec + frame_idx as f64 / fps;
                         }
+                        s.position = s.duration;
                     }
                 }
             }
@@ -884,6 +907,30 @@ pub fn fmt_video_time(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_and_seek_keep_duration_learned_at_eof() {
+        let mut player = VideoPlayer::new();
+        player.current_probe = Some(VideoProbe::default());
+        player.shared.lock().unwrap().duration = 4.25;
+        assert_eq!(player.playback_probe().unwrap().duration, 4.25);
+    }
+
+    #[test]
+    fn single_frame_shorter_than_output_period_still_decodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.y4m");
+        let mut clip = b"YUV4MPEG2 W16 H16 F90:1 Ip A1:1 C420jpeg\nFRAME\n".to_vec();
+        clip.extend([128; 16 * 16 * 3 / 2]);
+        std::fs::write(&path, clip).unwrap();
+        let child = match spawn_ffmpeg_video(&path, 16, 16, 30.0, 0.0) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            result => result.unwrap(),
+        };
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 16 * 16 * 4);
+    }
 
     #[test]
     fn scaled_even_dims_caps_landscape_portrait_and_4k_pixels() {

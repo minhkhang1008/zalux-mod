@@ -113,8 +113,22 @@ pub fn merge_duplicate_message(existing: &mut api::Message, incoming: api::Messa
     if winner.raw.is_empty() && !other.raw.is_empty() {
         winner.raw = other.raw;
     }
-    if winner.attachment.is_none() && other.attachment.is_some() {
-        winner.attachment = other.attachment;
+    match (&mut winner.attachment, other.attachment) {
+        (slot @ None, attachment) => *slot = attachment,
+        (Some(card), Some(extra)) if card.kind == "bank" && extra.kind == "bank" => {
+            // The live card can supply a template URL while the cached card
+            // carries the inline account details. Keep both in either order.
+            if card.href.is_empty() {
+                card.href = extra.href;
+            }
+            if card.url.is_empty() {
+                card.url = extra.url;
+            }
+            if card.detail.is_empty() {
+                card.detail = extra.detail;
+            }
+        }
+        _ => {}
     }
     if winner.quote.is_none() && other.quote.is_some() {
         winner.quote = other.quote;
@@ -158,11 +172,11 @@ pub fn dedupe_messages(list: &mut Vec<api::Message>) {
 
     for m in list.drain(..) {
         let exact_key = (m.ts, m.mine, m.kind.clone(), m.text.clone());
-        let hit = (!m.id.is_empty())
+        let hit = (!m.id.is_empty() && m.id != "0")
             .then(|| by_id.get(&m.id).copied())
             .flatten()
             .or_else(|| {
-                (!m.cli_id.is_empty())
+                (!m.cli_id.is_empty() && m.cli_id != "0")
                     .then(|| by_cli.get(&(m.mine, m.cli_id.clone())).copied())
                     .flatten()
             })
@@ -1771,6 +1785,15 @@ pub fn apply_loaded_messages(
 }
 
 pub fn distinct_local_sends(a: &api::Message, b: &api::Message) -> bool {
+    // All VietQR cards share a generic preview. A timestamp and that label
+    // alone cannot identify separate transfers, even for the same account.
+    if a.id != b.id && !a.id.is_empty() && !b.id.is_empty()
+        && (a.cli_id.is_empty() || a.cli_id != b.cli_id)
+        && a.attachment.as_ref().is_some_and(|att| att.kind == "bank")
+        && b.attachment.as_ref().is_some_and(|att| att.kind == "bank")
+    {
+        return true;
+    }
     (a.retry_text.is_some() || b.retry_text.is_some())
         && !a.cli_id.is_empty()
         && !b.cli_id.is_empty()
@@ -7049,9 +7072,9 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
         }
         let tid = s.active.clone()?;
         cx.notify();
-        Some((s.session_gen, tid, s.messages.clone()))
+        Some((s.session_gen, s.jump_seq, tid, s.messages.clone()))
     });
-    let Some((sess_gen, tid, local_msgs)) = prepared else {
+    let Some((sess_gen, jump_seq, tid, local_msgs)) = prepared else {
         return;
     };
     let q_lower = trimmed.to_lowercase();
@@ -7105,6 +7128,7 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
         let first = store.update(cx, |s, cx| {
             if !s.logged_in
                 || s.session_gen != sess_gen
+                || s.jump_seq != jump_seq
                 || s.chat_search_q.trim() != trimmed
                 || s.active.as_deref() != Some(tid.as_str())
             {
@@ -7143,31 +7167,68 @@ pub fn chat_search_step(store: Entity<AppStore>, delta: isize, cx: &mut App) {
     }
 }
 
-fn scroll_and_flash(store: Entity<AppStore>, idx: usize, ts: i64, cx: &mut App) {
-    let flash = store.update(cx, |s, cx| {
-        s.at_bottom = false;
-        let flash = s.messages.get(idx).map(|m| m.ts).unwrap_or(ts);
-        cx.emit(AppEvent::ScrollChatToIndex(idx));
-        if flash > 0 {
-            s.flash_ts = flash;
+// Search hits carry server and client IDs in separate namespaces. A reused
+// client ID or a nearby timestamp must never override an exact server ID.
+pub(crate) fn jump_position(
+    list: &[api::Message],
+    msg_id: &str,
+    cli_id: &str,
+    ts: i64,
+) -> Option<usize> {
+    let valid = |id: &str| !id.is_empty() && id != "0";
+    if valid(msg_id) {
+        if let Some(i) = list.iter().position(|m| m.id == msg_id) {
+            return Some(i);
         }
-        cx.notify();
-        flash
-    });
-    if flash > 0 {
-        cx.spawn(async move |cx: &mut AsyncApp| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2700))
-                .await;
-            store.update(cx, |s, cx| {
-                if s.flash_ts == flash {
-                    s.flash_ts = 0;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
+    if valid(cli_id) {
+        if let Some(i) = list.iter().position(|m| {
+            m.cli_id == cli_id
+                && (!valid(msg_id) || !valid(&m.id) || m.id == m.cli_id || m.pending)
+                && (ts <= 0 || m.ts == ts)
+        }) {
+            return Some(i);
+        }
+    }
+    if !valid(msg_id) && valid(cli_id) {
+        // A local send may acquire a new server timestamp after acknowledgement.
+        let mut hits = list.iter().enumerate().filter(|(_, m)| m.cli_id == cli_id);
+        if let (Some((i, _)), None) = (hits.next(), hits.next()) {
+            return Some(i);
+        }
+    }
+    // Some legacy quotes only contain one ID, in the opposite field.
+    list.iter().position(|m| {
+        ts > 0
+            && m.ts == ts
+            && ((!valid(msg_id) && !valid(cli_id))
+                || (valid(msg_id) && !valid(cli_id) && m.cli_id == msg_id)
+                || (valid(cli_id) && !valid(msg_id) && m.id == cli_id))
+    })
+}
+
+fn scroll_and_flash(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    let jump_seq = store.update(cx, |s, cx| {
+        s.at_bottom = !s.has_newer && idx + 1 == s.messages.len();
+        s.flash_message = s.messages
+            .get(idx)
+            .map(|m| (m.id.clone(), m.cli_id.clone(), m.ts));
+        cx.emit(AppEvent::ScrollChatToIndex(idx));
+        cx.notify();
+        s.jump_seq
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        cx.background_executor()
+            .timer(Duration::from_millis(2700))
+            .await;
+        store.update(cx, |s, cx| {
+            if s.jump_seq == jump_seq {
+                s.flash_message = None;
+                cx.notify();
+            }
+        });
+    })
+    .detach();
 }
 
 pub fn jump_to(store: Entity<AppStore>, msg_id: String, cli_id: String, ts: i64, cx: &mut App) {
@@ -7187,8 +7248,13 @@ pub fn jump_to_with_preview(
     if !store.read(cx).logged_in {
         return;
     }
-    if let Some(i) = find_msg_pos(&store.read(cx).messages, &msg_id, &cli_id, ts) {
-        scroll_and_flash(store, i, ts, cx);
+    let jump_seq = store.update(cx, |s, _| {
+        s.flash_message = None;
+        s.jump_seq = s.jump_seq.wrapping_add(1);
+        s.jump_seq
+    });
+    if let Some(i) = jump_position(&store.read(cx).messages, &msg_id, &cli_id, ts) {
+        scroll_and_flash(store, i, cx);
         return;
     }
     let Some(tid) = store.read(cx).active.clone() else {
@@ -7236,16 +7302,18 @@ pub fn jump_to_with_preview(
                 spawn_bg(async move { api::history_around(&tid_fast, ts, 35, 35).await }).await
             {
                 dedupe_messages(&mut win);
-                if find_msg_pos(&win, &msg_id, &cli_id, ts).is_some() {
+                if let Some(pos) = jump_position(&win, &msg_id, &cli_id, ts) {
                     let applied = store.update(cx, |s, cx| {
                         if !s.logged_in
                             || s.session_gen != sess_gen
+                            || s.jump_seq != jump_seq
                             || s.chat_seq != seq
                             || s.active.as_deref() != Some(tid.as_str())
                         {
                             return None;
                         }
                         s.messages = win;
+                        s.bump_messages_rev();
                         s.has_older = has_older;
                         s.has_newer = has_newer;
                         s.at_bottom = !has_newer;
@@ -7268,28 +7336,7 @@ pub fn jump_to_with_preview(
                         missing_senders,
                         cx,
                     );
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    let mid_chk = msg_id.clone();
-                    let cid_chk = cli_id.clone();
-                    cx.update(|cx| {
-                        let pos_opt = {
-                            let s = store.read(cx);
-                            if !s.logged_in
-                                || s.session_gen != sess_gen
-                                || s.chat_seq != seq
-                                || s.active.as_deref() != Some(tid.as_str())
-                            {
-                                None
-                            } else {
-                                find_msg_pos(&s.messages, &mid_chk, &cid_chk, ts)
-                            }
-                        };
-                        if let Some(pos) = pos_opt {
-                            scroll_and_flash(store, pos, ts, cx);
-                        }
-                    });
+                    cx.update(|cx| scroll_and_flash(store, pos, cx));
                     return;
                 }
             }
@@ -7300,6 +7347,13 @@ pub fn jump_to_with_preview(
         let cid_bg = cli_id.clone();
         let (merged, exhausted) = spawn_bg(async move {
             let mut merged = initial_merged;
+            if merged.is_empty() {
+                merged = api::history_local_fresh_async(&tid_bg).await.unwrap_or_default();
+                dedupe_messages(&mut merged);
+                if jump_position(&merged, &mid_bg, &cid_bg, ts).is_some() {
+                    return (merged, false);
+                }
+            }
             let mut exhausted = false;
             for _ in 0..10 {
                 let Some(oldest) = merged.first().map(|m| m.ts) else {
@@ -7315,23 +7369,14 @@ pub fn jump_to_with_preview(
                     exhausted = true;
                     break;
                 }
-                let mut added = 0usize;
-                for m in older {
-                    let dup = merged.iter().any(|x| {
-                        (!m.id.is_empty() && x.id == m.id)
-                            || (!m.cli_id.is_empty() && x.cli_id == m.cli_id)
-                            || (x.ts == m.ts && x.text == m.text && x.sender == m.sender)
-                    });
-                    if !dup {
-                        merged.push(m);
-                        added += 1;
-                    }
-                }
-                if added == 0 {
+                let previous_len = merged.len();
+                merged.extend(older);
+                dedupe_messages(&mut merged);
+                if merged.len() <= previous_len {
                     break;
                 }
                 merged.sort_by_key(|m| m.ts);
-                if find_msg_pos(&merged, &mid_bg, &cid_bg, ts).is_some() {
+                if jump_position(&merged, &mid_bg, &cid_bg, ts).is_some() {
                     break;
                 }
             }
@@ -7340,11 +7385,12 @@ pub fn jump_to_with_preview(
         .await
         .unwrap_or_else(|_| (Vec::new(), false));
 
-        let found_in_merged = find_msg_pos(&merged, &msg_id, &cli_id, ts).is_some();
+        let found_in_merged = jump_position(&merged, &msg_id, &cli_id, ts);
         let applied = store.update(cx, |s, cx| {
             if !s.logged_in
                 || s.session_gen != sess_gen
                 || s.chat_seq != seq
+                || s.jump_seq != jump_seq
                 || s.active.as_deref() != Some(tid.as_str())
             {
                 return None;
@@ -7352,15 +7398,17 @@ pub fn jump_to_with_preview(
             if exhausted {
                 s.has_older = false;
             }
-            if found_in_merged {
+            if let Some(pos) = found_in_merged {
                 s.messages = merged;
+                s.loading_chat = false;
+                s.bump_messages_rev();
                 let missing = if is_group {
                     collect_unresolved_group_sender_uids(s, &tid)
                 } else {
                     Vec::new()
                 };
                 cx.notify();
-                Some(Some(missing))
+                Some(Some((missing, pos)))
             } else {
                 if let Some(fb) = fallback {
                     s.msg_preview_modal = Some(fb);
@@ -7376,30 +7424,16 @@ pub fn jump_to_with_preview(
                 Some(None)
             }
         });
-        let Some(Some(missing_senders)) = applied else {
+        let Some(Some((missing_senders, pos))) = applied else {
+            // A jump from global search superseded the initial thread load.
+            // If the hit was deleted, still populate the newly opened thread.
+            if matches!(applied, Some(None)) && store.read_with(cx, |s, _| s.messages.is_empty()) {
+                cx.update(|cx| load_chat(store, tid, cx));
+            }
             return;
         };
         spawn_hydrate_group_senders(store.clone(), tid.clone(), sess_gen, missing_senders, cx);
-        cx.background_executor()
-            .timer(Duration::from_millis(60))
-            .await;
-        cx.update(|cx| {
-            let pos_opt = {
-                let s = store.read(cx);
-                if !s.logged_in
-                    || s.session_gen != sess_gen
-                    || s.chat_seq != seq
-                    || s.active.as_deref() != Some(tid.as_str())
-                {
-                    None
-                } else {
-                    find_msg_pos(&s.messages, &msg_id, &cli_id, ts)
-                }
-            };
-            if let Some(pos) = pos_opt {
-                scroll_and_flash(store, pos, ts, cx);
-            }
-        });
+        cx.update(|cx| scroll_and_flash(store, pos, cx));
     })
     .detach();
 }
@@ -9171,6 +9205,52 @@ mod pending_text_tests {
             kind: "webchat".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn bank_card_echo_matches_cached_card_but_repeated_sends_stay_distinct() {
+        let cached = api::message_from_row(&json!({
+            "msgId":"123", "cliMsgId":"91", "from":"me", "ts":1000,
+            "msg_type":"chat.webcontent", "content":json!({
+                "action":"zinstant.bankcard", "params":json!({"bankCard":{"accountNo":"001"}}).to_string()
+            }).to_string()
+        }));
+        let echo = |id: u64| api::message_from_event(&json!({
+            "msgId":id, "cliMsgId":id+1, "from":"me", "ts":1050,
+            "msg_type":"chat.webcontent", "content":json!({
+                "action":"zinstant.bankcard", "params":"{}"
+            }).to_string()
+        }));
+        let mut live = echo(123);
+        live.sender = "Me".into();
+        for mut rows in [vec![cached.clone(), live.clone()], vec![live, cached]] {
+            dedupe_messages(&mut rows);
+            assert_eq!(rows.len(), 1);
+            assert!(!rows[0].attachment.as_ref().unwrap().href.is_empty());
+            let mut second = echo(125);
+            second.ts = rows[0].ts;
+            second.text = rows[0].text.clone();
+            rows.push(second);
+            dedupe_messages(&mut rows);
+            assert_eq!(rows.len(), 2);
+        }
+    }
+
+    #[test]
+    fn jump_prefers_server_id_and_never_guesses_a_neighbor() {
+        let mut earlier = msg("other", 1000);
+        earlier.cli_id = "target".into();
+        let mut target = msg("target", 1100);
+        target.cli_id = "0".into();
+        let mut same_time = msg("same-time", 1100);
+        same_time.cli_id = "0".into();
+        let mut messages = vec![earlier, same_time, target];
+        dedupe_messages(&mut messages);
+        assert_eq!(jump_position(&messages, "target", "0", 1100), Some(2));
+        assert_eq!(jump_position(&messages[..2], "target", "0", 1100), None);
+        assert_eq!(jump_position(&messages, "", "target", 1050), Some(0));
+        assert_eq!(jump_position(&messages, "", "", 1050), None);
+        assert_eq!(jump_position(&messages, "", "", 1000), Some(0));
     }
 
     #[test]

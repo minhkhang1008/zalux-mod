@@ -61,6 +61,37 @@ enum ChatListEntry {
     BottomPad,
 }
 
+fn message_entry_index(entries: &[ChatListEntry], target: usize) -> Option<usize> {
+    entries.iter().position(|entry| {
+        matches!(entry, ChatListEntry::Row(Row::Msg { idx, run, .. })
+            if *idx == target || run.contains(&target))
+    })
+}
+
+#[test]
+fn jump_uses_rendered_entries_including_headers_and_grouped_messages() {
+    let entries = [
+        ChatListEntry::TopPad,
+        ChatListEntry::LoadOlder,
+        ChatListEntry::Row(Row::Day { ts: 100 }),
+        ChatListEntry::AiTurn(1),
+        ChatListEntry::Row(Row::Msg {
+            idx: 1,
+            run: vec![0, 1],
+            mine: false,
+            system: false,
+            show_avatar: true,
+            show_sender: true,
+            first_of_group: true,
+            last_of_group: true,
+        }),
+        ChatListEntry::BottomPad,
+    ];
+    assert_eq!(message_entry_index(&entries, 0), Some(4));
+    assert_eq!(message_entry_index(&entries, 1), Some(4));
+    assert_eq!(message_entry_index(&entries, 2), None);
+}
+
 #[inline]
 fn row_effective_ts(row: &Row, messages: &[api::Message]) -> i64 {
     match row {
@@ -90,6 +121,7 @@ pub struct ChatPaneView {
     store: Entity<AppStore>,
     chat_search_input: Entity<InputState>,
     list_state: ListState,
+    pending_jump: Option<(String, String, String, i64)>,
     search_list_open: bool,
     search_list_scroll: ScrollHandle,
     last_synced_search: (String, usize, usize),
@@ -275,51 +307,17 @@ impl ChatPaneView {
         // Phản ứng với sự kiện cuộn & cập nhật từ AppStore
         let sub_store_events = cx.subscribe_in(&store, window, |this, store, event: &AppEvent, window, cx| match event {
             AppEvent::ScrollChatBottom => {
+                this.pending_jump = None;
                 this.is_scrolled_up = false;
                 this.list_state.set_follow_mode(FollowMode::Tail);
                 this.list_state.scroll_to_end();
                 cx.notify();
             }
             AppEvent::ScrollChatToIndex(msg_idx) => {
-                let prev_greeting = this.prev_has_greeting;
-                let target_ix_opt = {
-                    let s = store.read(cx);
-                    let tid = s.active.as_deref().unwrap_or("");
-                    let is_group = s.active_thread().map(|th| th.group).unwrap_or(false);
-                    let rows = build_rows(&s.messages, is_group);
-                    let visible_ai = collect_sorted_visible_ai_turns(s, tid);
-                    rows.iter()
-                        .position(|r| match r {
-                            Row::Msg { idx, run, .. } => *idx == *msg_idx || run.contains(msg_idx),
-                            _ => false,
-                        })
-                        .map(|pos| {
-                            let ai_before = if visible_ai.is_empty() {
-                                0
-                            } else {
-                                let max_ts_up_to_pos = rows[..=pos]
-                                    .iter()
-                                    .map(|r| row_effective_ts(r, &s.messages))
-                                    .filter(|&ts| ts > 0)
-                                    .max()
-                                    .unwrap_or(0);
-                                if max_ts_up_to_pos > 0 {
-                                    visible_ai
-                                        .iter()
-                                        .filter(|&&(_, anchor_ts)| anchor_ts < max_ts_up_to_pos)
-                                        .count()
-                                } else {
-                                    0
-                                }
-                            };
-                            let top_extra = usize::from(if s.has_older { true } else { prev_greeting });
-                            1 + top_extra + pos + ai_before
-                        })
-                };
-                if let Some(target_ix) = target_ix_opt {
-                    this.list_state.pause_following_tail();
-                    this.list_state.scroll_to_reveal_item(target_ix);
-                }
+                let s = store.read(cx);
+                this.pending_jump = s.messages.get(*msg_idx).map(|m| {
+                    (s.active.clone().unwrap_or_default(), m.id.clone(), m.cli_id.clone(), m.ts)
+                });
                 cx.notify();
             }
             AppEvent::ZoomChanged => this.list_state.remeasure(),
@@ -347,6 +345,7 @@ impl ChatPaneView {
             store,
             chat_search_input,
             list_state,
+            pending_jump: None,
             search_list_open: false,
             search_list_scroll: ScrollHandle::new(),
             last_synced_search: (String::new(), 0, 0),
@@ -705,6 +704,7 @@ impl ChatPaneView {
             && old_len == total_entries + 1;
 
         if thread_switched
+            || (self.pending_jump.is_some() && entries_rebuilt)
             || (self.prev_entry_count <= 3
                 && (msg_count > 0 || ai_visible_count > 0)
                 && at_bottom_store)
@@ -753,14 +753,7 @@ impl ChatPaneView {
                     })
                 };
                 let anchor_ix = prev_msg_idx
-                    .and_then(|target_idx| {
-                        self.cached_entries.iter().position(|entry| match entry {
-                            ChatListEntry::Row(Row::Msg { idx, run, .. }) => {
-                                *idx == target_idx || run.contains(&target_idx)
-                            }
-                            _ => false,
-                        })
-                    })
+                    .and_then(|target_idx| message_entry_index(&self.cached_entries, target_idx))
                     .unwrap_or_else(|| (insert_at + added).min(total_entries.saturating_sub(1)));
                 self.list_state.scroll_to(ListOffset {
                     item_ix: anchor_ix,
@@ -803,6 +796,23 @@ impl ChatPaneView {
             self.list_state.set_follow_mode(FollowMode::Tail);
             self.list_state.scroll_to_end();
         }
+        // Resolve against the actual rows after reset/splice. Unmeasured rows
+        // have no reliable pixel height, so anchor directly by item index.
+        if let Some((thread, mid, cid, ts)) = self.pending_jump.take() {
+            let s = self.store.read(cx);
+            if thread == tid {
+                if let Some(target) = chat_actions::jump_position(&s.messages, &mid, &cid, ts) {
+                    if let Some(item_ix) = message_entry_index(&self.cached_entries, target) {
+                        self.list_state.pause_following_tail();
+                        self.list_state.scroll_to(ListOffset {
+                            item_ix,
+                            offset_in_item: px(0.0),
+                        });
+                        self.is_scrolled_up = !s.at_bottom;
+                    }
+                }
+            }
+        }
         self.prev_entry_count = total_entries;
         self.prev_has_older = has_older;
         self.prev_has_greeting = has_greeting_now;
@@ -817,7 +827,7 @@ impl ChatPaneView {
         let entries_rc = self.cached_entries.clone();
         let entries_drag = entries_rc.clone();
         let store_item = self.store.clone();
-        let bottom_pad_h = overlay_bottom_offset + 12.0;
+        let bottom_pad_h = overlay_bottom_offset + crate::ui::reaction::QUICK_OVERHANG + 4.0;
         let msg_list = list(self.list_state.clone(), move |ix, window, cx| {
             let Some(entry) = entries_rc.get(ix) else {
                 return div().into_any_element();
