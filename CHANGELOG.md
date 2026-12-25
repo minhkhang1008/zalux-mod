@@ -4,6 +4,28 @@ Tài liệu này ghi nhận đầy đủ ghi chú phát hành của **Zalux Mod*
 
 ---
 
+## [v1.5.0] - 2026-12-25
+
+Zalux Mod cập nhật lên nền Zalux 1.5.0, bổ sung công cụ chụp màn hình, nhận diện chữ và tuỳ chỉnh cuộc gọi.
+
+### Điểm mới
+
+- **Chụp màn hình và OCR** — Chọn vùng chụp, thêm chú thích, sao chép hoặc gửi vào hội thoại. Bạn có thể ẩn cửa sổ Zalux Mod khi chụp và trích xuất chữ ngay trên ảnh bằng OCR cục bộ.
+- **Phím tắt** — Vào Cài đặt → Phím tắt để đổi tổ hợp phím chụp màn hình, tìm kiếm và khoá ứng dụng.
+- **Âm thanh và cuộc gọi** — Kiểm tra micrô, loa và camera, bật lọc tiếng ồn, chọn bộ lọc hoặc hình nền cho cuộc gọi video.
+
+### Sửa lỗi và cải tiến
+
+- **VietQR** — Khắc phục tình trạng một lần gửi hiện hai thẻ trong hội thoại của người gửi. Vẫn phân biệt các lần gửi riêng biệt tới cùng một tài khoản.
+- **Cảm xúc** — Giữ nút thả nhanh ổn định khi bấm liên tiếp. Bạn có thể rê chuột chậm từ nút tim lên thanh biểu tượng và bấm **×** để gỡ toàn bộ cảm xúc của mình trên tin nhắn đó.
+- **Video** — Cải thiện tua và phát lại video ngắn, tránh dùng tệp tải dở hoặc trang báo lỗi làm video.
+- **Điều hướng** — Sửa vị trí khi nhảy đến tin nhắn trong hội thoại có tiêu đề ngày hoặc nhóm ảnh.
+- **Hội thoại** — Cải thiện đồng bộ tin chưa đọc khi cửa sổ mất tiêu điểm, thông báo khi được nhắc tên, chuyển tiếp album và hiển thị tên tệp.
+
+[Toàn bộ thay đổi từ v1.4.0](https://github.com/minhkhang1008/zalux-mod/compare/v1.4.0...v1.5.0)
+
+---
+
 ## [v1.4.0] - 2026-12-21
 
 Bản cập nhật lớn bổ sung trình tạo và cắt nhạc chuông trực quan, hỗ trợ đa kết nối API & đăng nhập tài khoản trực tiếp cho `@AI`, cùng tab **Cài đặt → Dữ liệu** giúp di chuyển thư mục lưu trữ và nhập lịch sử cục bộ từ Zalo PC.
