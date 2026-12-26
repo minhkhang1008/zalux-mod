@@ -98,6 +98,11 @@ def main() -> None:
 
     signer = load_ed25519_signer(os.environ.get("UPDATER_SIGNING_KEY", ""))
 
+    expected_key = os.environ.get("ZALUX_UPDATER_PUBKEY", "").strip()
+    if signer is not None and expected_key:
+        if signer.public_key().public_bytes_raw() != base64.b64decode(expected_key, validate=True):
+            raise SystemExit("Signing key does not match the updater public key")
+
     platforms: dict[str, dict] = {}
     checksum_lines: list[str] = []
 

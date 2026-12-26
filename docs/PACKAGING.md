@@ -69,8 +69,30 @@ sudo apt install -y libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x
    python3 scripts/gen-updater-keys.py
    ```
 2. Add `UPDATER_SIGNING_KEY` and `UPDATER_PUBLIC_KEY` under **GitHub → Settings → Secrets and variables → Actions**.
-3. **Testing while the repository is still Private:**
-   - Go to **Actions → Cross-Platform Release → Run workflow**.
-   - Toggle only the targets you want to test (by default `Linux (.deb + .AppImage)` and `Windows (x64 .zip)` are checked while `macOS` 10×-quota runners are unchecked to conserve private Actions minutes).
-   - Optionally fill `draft_release_tag` (e.g. `v1.0.1-rc1`) to test generating a Draft GitHub Release + `latest.json` + `SHA256SUMS.txt`.
-4. **Official Release:** Push a `v*` tag (e.g. `git tag v1.1.0 && git push origin v1.1.0`) to build all platforms and publish the signed release automatically.
+3. Use **Actions → Cross-Platform Release → Run workflow** on `main`. Select at least one target. Linux DEB/AppImage and Windows are selected by default.
+
+### Choose a release path
+
+| Trigger | Build | Result |
+| --- | --- | --- |
+| Manual, `mode=hotfix` on `main` | Selected platforms, release optimization with LTO disabled, binary regression tests | Artifacts or a signed draft |
+| Manual, `mode=full` | Selected platforms with ThinLTO | Artifacts on any ref, signed drafts only on `main` |
+| Push a new `v*` tag matching the Cargo version | All five jobs with ThinLTO | Published release |
+
+Leave `draft_release_tag` empty to test packages and populate the cache without creating a release. For example, to build only the Apple Silicon hotfix on your fork:
+
+```sh
+gh workflow run release.yml -R minhkhang1008/zalux-mod --ref main \
+  -f mode=hotfix -f build_linux_deb_appimage=false -f build_windows=false \
+  -f build_macos_arm64=true
+```
+
+To prepare a draft, update `[package].version` in the root `Cargo.toml`, lockfile and changelog on `main`. Add `-f draft_release_tag=vX.Y.Z` with the exact new Cargo version to the same command. Use an unused tag. The workflow targets the tested commit and includes `latest.json` and `SHA256SUMS.txt`. Review and publish the draft directly. If a tag event follows publication of that commit, the workflow skips the redundant build. Check existing drafts before dispatching because a read-only job may not see unpublished releases.
+
+Versions such as `v1.5.1-rc.1` are marked as prereleases. Only selected updater packages appear in the manifest. RPM alone supports artifact builds only. Drafts missing any of the four updater targets default to prerelease so publishing a preview keeps the stable feed intact. Include Linux AppImage, Windows and both macOS architectures for a stable update.
+
+### Reuse the build cache
+
+Successful manual builds on `main` save Rust dependencies for the selected platform and mode. Subsequent hotfixes reuse earlier hotfix builds. Run `full` on `main` with the tag field empty to seed the cache for future full releases. Tag builds read these caches without writing tag-specific copies. No additional builds run on ordinary pushes to `main`.
+
+The first build for each platform and mode may be slow. Changes to the toolchain or dependencies and GitHub cache eviction can require a rebuild. Compare the Rust cache restore logs and build durations on successive runs with the same inputs.

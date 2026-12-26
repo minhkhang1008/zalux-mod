@@ -1,4 +1,5 @@
 name: Cross-Platform Release
+run-name: ${{ inputs.mode || 'full' }} • ${{ inputs.draft_release_tag || github.ref_name }}
 
 on:
   push:
@@ -6,6 +7,11 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'Build mode (hotfix runs on main, no cross-crate LTO)'
+        type: choice
+        options: [full, hotfix]
+        default: full
       build_linux_deb_appimage:
         description: 'Build Linux (.deb + .AppImage) [1x quota]'
         type: boolean
@@ -27,26 +33,89 @@ on:
         type: boolean
         default: false
       draft_release_tag:
-        description: 'Optional tag (e.g. v1.0.1-rc1) to create a Draft Release from manual run'
+        description: 'New v<Cargo version> for a draft, or leave blank for artifacts and cache only'
         type: string
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.draft_release_tag }}
-  cancel-in-progress: true
+  # Serialize writes to one version without cancelling unrelated artifact builds.
+  group: release-${{ inputs.draft_release_tag || (github.event_name == 'push' && github.ref_name) || github.run_id }}
+  cancel-in-progress: false
 
 env:
+  # Keep the release output paths, stripping and optimization level for all packagers.
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+  CARGO_PROFILE_RELEASE_LTO: ${{ inputs.mode == 'hotfix' && 'off' || 'thin' }}
   ZALUX_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.ZALUX_GOOGLE_DESKTOP_CLIENT_ID }}
   ZALUX_GOOGLE_QUOTA_PROJECT: ${{ vars.ZALUX_GOOGLE_QUOTA_PROJECT }}
   ZALUX_UPDATER_PUBKEY: ${{ secrets.UPDATER_PUBLIC_KEY }}
 
 jobs:
+  prepare:
+    name: Validate release inputs
+    outputs:
+      skip: ${{ steps.validate.outputs.skip }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check selected targets, source and version
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY != '' }}
+          MODE: ${{ inputs.mode || 'full' }}
+          SELECTED: ${{ github.event_name == 'push' || inputs.build_linux_deb_appimage || inputs.build_linux_rpm || inputs.build_windows || inputs.build_macos_arm64 || inputs.build_macos_x64 }}
+          RPM_ONLY: ${{ inputs.build_linux_rpm && !inputs.build_linux_deb_appimage && !inputs.build_windows && !inputs.build_macos_arm64 && !inputs.build_macos_x64 }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.draft_release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$SELECTED" != true ]]; then
+            echo "::error::Select at least one build target"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main && ( "$MODE" == hotfix || -n "$TAG" ) ]]; then
+            echo "::error::Run hotfix builds and signed drafts from main"
+            exit 1
+          fi
+          if [[ -n "$TAG" ]]; then
+            if [[ "$RPM_ONLY" == true ]]; then
+              echo "::error::RPM has no updater payload. Leave the tag blank or add another target."
+              exit 1
+            fi
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+            if [[ "$TAG" != "v$version" || "$HAS_SIGNING_KEY" != true || -z "$ZALUX_UPDATER_PUBKEY" ]]; then
+              echo "::error::Expected v$version and both updater keys"
+              exit 1
+            fi
+            # Publishing a draft can create its tag. Do not rebuild an existing release.
+            releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | [.tag_name, .target_commitish, .draft] | @tsv')
+            while IFS=$'\t' read -r tag target draft; do
+              [[ "$tag" == "$TAG" ]] || continue
+              if [[ "$GITHUB_EVENT_NAME" == push && "$draft" == false && "$target" == "$GITHUB_SHA" ]]; then
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                echo "Already published $TAG at $GITHUB_SHA"
+                exit 0
+              fi
+              echo "::error::A draft or release already exists for $TAG"
+              exit 1
+            done <<< "$releases"
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              existing=$(git ls-remote --refs origin "refs/tags/$TAG")
+              if [[ -n "$existing" ]]; then
+                echo "::error::Choose an unused version for the draft"
+                exit 1
+              fi
+            fi
+          fi
+
   linux-deb-appimage:
     name: Linux (.deb + .AppImage)
-    if: github.event_name == 'push' || inputs.build_linux_deb_appimage
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true' && (github.event_name == 'push' || inputs.build_linux_deb_appimage)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -55,8 +124,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
-          key: linux-deb-appimage
+          shared-key: release-linux-deb-appimage-${{ inputs.mode || 'full' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
       - name: Install Linux Vulkan / Wayland / Audio build deps
         run: |
           sudo apt-get update
@@ -65,10 +135,6 @@ jobs:
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libfontconfig1-dev libasound2-dev libopus-dev libdbus-1-dev libssl-dev \
             cmake pkg-config fuse libfuse2 dpkg-dev
-      - name: Build release binary
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: cargo build --release --bin zalux-r
       - name: Download appimagetool
         run: |
           curl -fsSL -o /tmp/appimagetool \
@@ -79,8 +145,14 @@ jobs:
         run: |
           chmod +x scripts/package-linux.sh
           APPIMAGE_EXTRACT_AND_RUN=1 ./scripts/package-linux.sh deb appimage
+          test -s dist/*.deb
+          test -s dist/*.AppImage
+      - name: Run hotfix regression tests
+        if: inputs.mode == 'hotfix'
+        run: cargo test --locked --release --bin zalux-r -- --skip live
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          if-no-files-found: error
           name: zalux-linux-deb-appimage
           path: |
             dist/*.deb
@@ -88,7 +160,8 @@ jobs:
 
   linux-rpm:
     name: Linux (.rpm Fedora)
-    if: github.event_name == 'push' || inputs.build_linux_rpm
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true' && (github.event_name == 'push' || inputs.build_linux_rpm)
     runs-on: ubuntu-24.04
     container:
       image: fedora:42
@@ -105,22 +178,27 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
-          key: linux-fedora-rpm
+          shared-key: release-linux-fedora-rpm-${{ inputs.mode || 'full' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
       - name: Build .rpm
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
           chmod +x scripts/package-linux.sh
           ./scripts/package-linux.sh rpm
+          test -s dist/*.rpm
+      - name: Run hotfix regression tests
+        if: inputs.mode == 'hotfix'
+        run: cargo test --locked --release --bin zalux-r -- --skip live
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          if-no-files-found: error
           name: zalux-linux-rpm
           path: dist/*.rpm
 
   windows:
     name: Windows (x64 Setup.exe + .zip)
-    if: github.event_name == 'push' || inputs.build_windows
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true' && (github.event_name == 'push' || inputs.build_windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -129,8 +207,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
-          key: windows-x64
+          shared-key: release-windows-x64-${{ inputs.mode || 'full' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
       - name: Ensure Strawberry Perl, NASM, CMake & Inno Setup
         shell: pwsh
         run: |
@@ -166,23 +245,17 @@ jobs:
           } catch {}
       - name: Build release binary (with embedded zalux.ico)
         shell: pwsh
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           perl -v
           cmake --version
-          cargo build --release --bin zalux-r
+          cargo build --locked --release --bin zalux-r
       - name: Verify Windows release tests (zalux-r)
         shell: pwsh
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: cargo test --release --bin zalux-r -- --skip live
+        run: cargo test --locked --release --bin zalux-r -- --skip live
       - name: Verify Windows release tests (zalo-media)
         shell: pwsh
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: cargo test --release -p zalo-media --lib
+        run: cargo test --locked --release -p zalo-media --lib
       - name: Fetch pinned FFmpeg essentials for Windows (ffmpeg.exe + ffprobe.exe)
         shell: pwsh
         run: |
@@ -230,6 +303,7 @@ jobs:
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "packaging\windows\zalux.iss"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          if-no-files-found: error
           name: zalux-windows-x64
           path: |
             dist/Zalux-Mod-Setup-x64.exe
@@ -237,7 +311,8 @@ jobs:
 
   macos-arm64:
     name: macOS (Apple Silicon arm64)
-    if: github.event_name == 'push' || inputs.build_macos_arm64
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true' && (github.event_name == 'push' || inputs.build_macos_arm64)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -247,8 +322,9 @@ jobs:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
-          key: macos-arm64
+          shared-key: release-macos-arm64-${{ inputs.mode || 'full' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
       - name: Ensure cmake is available (skip unneeded Homebrew source builds)
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -259,9 +335,10 @@ jobs:
           fi
           cmake --version
       - name: Build release binary
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: cargo build --release --target aarch64-apple-darwin --bin zalux-r
+        run: cargo build --locked --release --target aarch64-apple-darwin --bin zalux-r
+      - name: Run hotfix regression tests
+        if: inputs.mode == 'hotfix'
+        run: cargo test --locked --release --target aarch64-apple-darwin --bin zalux-r -- --skip live
       - name: Assemble self-contained Zalux Mod.app, .app.tar.gz and .dmg
         run: |
           set -eo pipefail
@@ -361,6 +438,7 @@ jobs:
           rm -rf dist/dmg-root
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          if-no-files-found: error
           name: zalux-macos-arm64
           path: |
             dist/*.dmg
@@ -368,7 +446,8 @@ jobs:
 
   macos-x64:
     name: macOS (Intel x64)
-    if: github.event_name == 'push' || inputs.build_macos_x64
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true' && (github.event_name == 'push' || inputs.build_macos_x64)
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -378,8 +457,9 @@ jobs:
           targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
-          key: macos-x64
+          shared-key: release-macos-x64-${{ inputs.mode || 'full' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
       - name: Ensure cmake is available (skip unneeded Homebrew source builds)
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -390,9 +470,10 @@ jobs:
           fi
           cmake --version
       - name: Build release binary
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: cargo build --release --target x86_64-apple-darwin --bin zalux-r
+        run: cargo build --locked --release --target x86_64-apple-darwin --bin zalux-r
+      - name: Run hotfix regression tests
+        if: inputs.mode == 'hotfix'
+        run: cargo test --locked --release --target x86_64-apple-darwin --bin zalux-r -- --skip live
       - name: Assemble self-contained Zalux Mod.app, .app.tar.gz and .dmg
         run: |
           set -eo pipefail
@@ -490,19 +571,23 @@ jobs:
           rm -rf dist/dmg-root
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          if-no-files-found: error
           name: zalux-macos-x64
           path: |
             dist/*.dmg
             dist/*.app.tar.gz
 
   publish-release:
+    permissions:
+      contents: write
     name: Publish GitHub Release + latest.json
     if: >-
       always() &&
-      (startsWith(github.ref, 'refs/tags/v') || inputs.draft_release_tag != '') &&
+      (github.event_name == 'push' || inputs.draft_release_tag != '') &&
+      needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
-    needs: [linux-deb-appimage, linux-rpm, windows, macos-arm64, macos-x64]
+    needs: [prepare, linux-deb-appimage, linux-rpm, windows, macos-arm64, macos-x64]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -520,6 +605,11 @@ jobs:
           UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
           DRAFT_TAG: ${{ inputs.draft_release_tag }}
         run: |
+          set -euo pipefail
+          if [[ -z "$UPDATER_SIGNING_KEY" ]]; then
+            echo "::error::Missing updater signing key"
+            exit 1
+          fi
           if [ -n "$DRAFT_TAG" ]; then
             TAG="$DRAFT_TAG"
           else
@@ -535,12 +625,32 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --assets-dir release-assets \
             --notes-file release-notes.md
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          tag_name: ${{ inputs.draft_release_tag != '' && inputs.draft_release_tag || github.ref_name }}
-          name: Zalux Mod ${{ inputs.draft_release_tag != '' && inputs.draft_release_tag || github.ref_name }}
-          draft: ${{ inputs.draft_release_tag != '' }}
-          body_path: release-notes.md
-          generate_release_notes: false
-          files: release-assets/*
+      - name: Create a new draft or publish a pushed tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.draft_release_tag || github.ref_name }}
+          PARTIAL: ${{ github.event_name == 'workflow_dispatch' && (!inputs.build_linux_deb_appimage || !inputs.build_windows || !inputs.build_macos_arm64 || !inputs.build_macos_x64) }}
+        run: |
+          set -euo pipefail
+          # A draft can exist before its tag. Never merge files from different runs.
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<< "$existing"; then
+            echo "::error::A release or draft already exists for $TAG"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag_ref=$(git ls-remote --refs origin "refs/tags/$TAG")
+            if [[ -n "$tag_ref" ]]; then
+              echo "::error::Tag $TAG already exists"
+              exit 1
+            fi
+            flags=(--draft --target "$GITHUB_SHA")
+          else
+            flags=(--verify-tag)
+          fi
+          if [[ "$PARTIAL" == true || "${TAG%%+*}" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" "${flags[@]}" --title "Zalux Mod $TAG" \
+            --notes-file release-notes.md release-assets/*

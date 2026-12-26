@@ -15,7 +15,7 @@ mkdir -p "$DIST_DIR"
 FORMATS="${*:-rpm deb appimage}"
 
 echo "[zalux-pkg] Building release binary (v${VERSION}, ${ARCH})..."
-cargo build --release --bin zalux-r
+cargo build --locked --release --bin zalux-r
 BIN="$ROOT_DIR/target/release/zalux-r"
 
 build_deb() {
@@ -61,9 +61,12 @@ build_rpm() {
     local top="$DIST_DIR/.rpmbuild"
     rm -rf "$top"
     mkdir -p "$top"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+    # RPM reserves '-' for the release and sorts '~rc' before the final version.
+    local rpm_version
+    rpm_version=$(printf '%s' "$VERSION" | tr '-' '~')
     cat > "$top/SPECS/zalux-mod.spec" <<EOF
 Name:           zalux-mod
-Version:        ${VERSION}
+Version:        ${rpm_version}
 Release:        1%{?dist}
 Summary:        Lightweight native Rust desktop client for Zalo
 License:        GPL-3.0-only

@@ -23,3 +23,7 @@ Chi tiết từng mảng quy chuẩn nằm trong thư mục `.agents/rules/` và
    cargo test -p zalo-app
    cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
    ```
+
+## Phát hành Zalux Mod
+
+Khi người dùng yêu cầu “ship it”, “phát hành”, “ra bản mới” hoặc “hotfix” với ý định phát hành, đọc [quy trình phát hành](.agents/rules/shipping.md) và thực hiện đến khi xác minh được GitHub Release. Chọn chế độ theo phạm vi thay đổi nếu người dùng không chỉ định. Yêu cầu sửa lỗi, build thử, cài cục bộ hoặc chuẩn bị bản nháp không tự cấp quyền phát hành công khai.
