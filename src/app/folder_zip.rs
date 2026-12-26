@@ -210,13 +210,10 @@ fn is_image_file(path: &Path) -> bool {
 /// Tên thư mục an toàn trên Windows/Linux (bỏ đuôi `.zip` không phân biệt hoa/thường và ký tự cấm).
 pub fn safe_folder_display_name(raw: &str) -> String {
     let trimmed_in = raw.trim();
-    let stripped = if trimmed_in.len() >= 4
-        && trimmed_in[trimmed_in.len() - 4..].eq_ignore_ascii_case(".zip")
-    {
-        &trimmed_in[..trimmed_in.len() - 4]
-    } else {
-        trimmed_in
-    };
+    let stripped = trimmed_in
+        .rsplit_once('.')
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("zip"))
+        .map_or(trimmed_in, |(name, _)| name);
     sanitize_path_segment(stripped, "thu-muc")
 }
 
@@ -649,6 +646,13 @@ mod tests {
         assert_eq!(zip_file_name("a/b:c"), "a_b_c.zip");
         assert_eq!(zip_file_name("..."), "thu-muc.zip");
         assert_eq!(zip_file_name("Tài liệu"), "Tài liệu.zip");
+    }
+
+    #[test]
+    fn safe_folder_display_name_preserves_unicode_with_or_without_zip_suffix() {
+        assert_eq!(safe_folder_display_name("bài ôn 3"), "bài ôn 3");
+        assert_eq!(safe_folder_display_name(" bài ôn 3.ZiP "), "bài ôn 3");
+        assert_eq!(safe_folder_display_name("bài ôn 3.txt"), "bài ôn 3.txt");
     }
 
     #[test]

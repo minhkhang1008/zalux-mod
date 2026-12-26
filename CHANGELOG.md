@@ -4,6 +4,12 @@ Tài liệu này ghi nhận đầy đủ ghi chú phát hành của **Zalux Mod*
 
 ---
 
+## [v1.5.1] - 2026-12-26
+
+### Sửa lỗi
+
+- **Tải và mở thư mục trong tin nhắn** — Khắc phục lỗi khiến ứng dụng có thể thoát khi bạn bấm vào thư mục có tên tiếng Việt như “bài ôn 3”. Zalux Mod giữ nguyên dấu trong tên thư mục khi tải về và giải nén.
+
 ## [v1.5.0] - 2026-12-25
 
 Zalux Mod cập nhật lên nền Zalux 1.5.0, bổ sung công cụ chụp màn hình, nhận diện chữ và tuỳ chỉnh cuộc gọi.
