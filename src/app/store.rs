@@ -247,7 +247,9 @@ pub struct AppStore {
     pub open_ai_settings_subview: bool,
     pub hovered_msg_idx: Option<usize>,
     pub hovered_msg_gen: u64,
-    pub forward_for: Option<usize>,
+    /// Bản sao tin cần chuyển tiếp (như `reply_to`), không nhớ vị trí trong `messages`
+    /// vì vị trí lệch khi có tin bị xoá, nạp thêm trang hoặc cắt bớt cửa sổ (#231).
+    pub forward_for: Option<api::Message>,
     pub forward_media: Option<ForwardMediaTarget>,
     pub forward_search: String,
     pub reply_to: Option<api::Message>,
@@ -288,6 +290,11 @@ pub struct AppStore {
     pub chat_search_q: String,
     pub chat_search_hits: Vec<api::SearchHit>,
     pub chat_search_idx: usize,
+    pub chat_search_kind: api::ChatSearchKind,
+    /// `None` = tất cả, `Some("me")` = chính mình, `Some(uid)` = thành viên cụ thể.
+    pub chat_search_sender: Option<String>,
+    pub chat_search_time: api::ChatSearchTimeRange,
+    pub chat_search_loading: bool,
     pub uploads: HashMap<String, (i64, i64)>,
     pub react_at: (f64, f64),
     pub quick_react_code: String,
@@ -296,6 +303,9 @@ pub struct AppStore {
     pub msg_detail: Option<MsgDetailState>,
     /// Các hội thoại đã đóng banner nhắc tin mã hoá đầu cuối trong phiên này (#105).
     pub e2ee_banner_dismissed: HashSet<String>,
+    /// Link mời nhóm chờ mở sau khi đăng nhập xong (#239): nạp từ CLI lúc
+    /// cold-start hoặc nhận qua single-instance khi chưa đăng nhập.
+    pub pending_invite_link: Option<String>,
     pub group_link_preview: Option<GroupLinkPreviewState>,
     pub flash_message: Option<(String, String, i64)>,
     pub shell_settings: ShellSettings,
@@ -303,9 +313,20 @@ pub struct AppStore {
     // --- Hồ sơ & Điều hướng Rail/Sidebar ---
     pub me: api::MeProfile,
     pub person_card: Option<api::GroupMember>,
+    /// Popover menu Avatar trên Rail desktop (Hồ sơ cá nhân · Tài khoản · Thêm tài khoản mới).
+    pub avatar_menu_open: bool,
+    /// Mốc thời gian popover avatar vừa đóng bằng click-outside (chống mở lại
+    /// ngay trong cùng một cú bấm lan xuống nút avatar).
+    pub avatar_menu_closed_at: Option<std::time::Instant>,
+    /// Danh sách hồ sơ đã nạp ở nền cho menu Avatar (cập nhật qua `spawn_bg`, không chặn UI).
+    pub profile_menu_items: Vec<crate::system::profiles::ProfileMenuItem>,
+    /// Mã hồ sơ đang chờ bấm xác nhận lần 2 để xoá trong menu Avatar.
+    pub profile_delete_confirm: Option<String>,
     pub rail_tab: usize,
     pub side_tab: usize,
     pub side_filter_open: bool,
+    /// Popover menu `⋯` ở thanh tab Tin nhắn (#250): "Đánh dấu tất cả đã đọc".
+    pub side_more_open: bool,
     pub compact_layout: bool,
     /// Giao diện một khung kiểu điện thoại khi cửa sổ hẹp (< 900px): danh sách <-> chat + viên nang nổi.
     pub mobile_layout: bool,
@@ -376,7 +397,7 @@ pub struct AppStore {
     pub select_drag_active: bool,
     pub select_drag_mode_add: bool,
     pub select_drag_base: Vec<usize>,
-    pub forward_batch: Option<Vec<usize>>,
+    pub forward_batch: Option<Vec<api::Message>>,
     pub msg_preview_modal: Option<MsgPreviewModalState>,
 
     // --- Trạng thái phát âm thanh Voice & Trình xem hồ sơ ---
@@ -604,6 +625,10 @@ impl AppStore {
             chat_search_q: String::new(),
             chat_search_hits: Vec::new(),
             chat_search_idx: 0,
+            chat_search_kind: api::ChatSearchKind::default(),
+            chat_search_sender: None,
+            chat_search_time: api::ChatSearchTimeRange::default(),
+            chat_search_loading: false,
             uploads: HashMap::new(),
             react_at: (0.0, 0.0),
             quick_react_code,
@@ -611,14 +636,20 @@ impl AppStore {
             react_detail: None,
             msg_detail: None,
             e2ee_banner_dismissed: HashSet::new(),
+            pending_invite_link: None,
             group_link_preview: None,
             flash_message: None,
             shell_settings: settings.clone(),
             me: api::MeProfile::default(),
             person_card: None,
+            avatar_menu_open: false,
+            avatar_menu_closed_at: None,
+            profile_menu_items: Vec::new(),
+            profile_delete_confirm: None,
             rail_tab: 0,
             side_tab: 0,
             side_filter_open: false,
+            side_more_open: false,
             compact_layout: false,
             mobile_layout: false,
             compact_sidebar_open: false,
@@ -1230,9 +1261,29 @@ impl AppStore {
         }
     }
 
+    /// Thu gọn RAM khi ẩn xuống khay hệ thống: xả `wallpaper.thread_cache`, giữ
+    /// đúng `group_info_cache` của hội thoại `active`, xóa các cache lạnh và
+    /// static cache của tầng bong bóng/menu. Không đụng trạng thái đang hiển thị.
+    pub fn trim_for_tray(&mut self) {
+        self.wallpaper.trim_for_tray();
+        let active = self.active.clone();
+        self.group_info_cache
+            .retain(|tid, _| active.as_deref() == Some(tid.as_str()));
+        self.poll_cache.clear();
+        self.sticker_pack_hits.clear();
+        self.gif_items.clear();
+        self.recalled_msgs.clear();
+        self.hidden_msgs_cache.clear();
+        self.global_msg_search_hits.clear();
+        self.chat_search_hits.clear();
+        crate::ui::bubbles::clear_session_caches();
+        crate::ui::menu::clear_react_profiles();
+    }
+
     /// Keep the session, conversation list, composer and calls alive without a chat window.
     pub fn hibernate_for_background(&mut self) {
         self.background_hibernated = true;
+        self.trim_for_tray();
         self.chat_seq = self.chat_seq.wrapping_add(1);
         self.loading_chat = false;
         self.load_older_busy = false;
@@ -1333,6 +1384,10 @@ impl AppStore {
         self.todo_loading = false;
         self.show_info = false;
         self.person_card = None;
+        self.avatar_menu_open = false;
+        self.avatar_menu_closed_at = None;
+        self.profile_delete_confirm = None;
+        self.group_link_preview = None;
 
         self.draft.clear();
         self.pending_attachments.clear();
@@ -1354,6 +1409,7 @@ impl AppStore {
 
         self.chat_menu = false;
         self.call_state = None;
+        crate::system::call_media::update(None, None);
         self.group_call = None;
         self.msg_menu = None;
         self.menu_more = false;
@@ -1361,6 +1417,8 @@ impl AppStore {
         self.thread_mute_sub = false;
         self.side_ctx = None;
         self.side_filter_open = false;
+        self.side_more_open = false;
+        self.pending_invite_link = None;
         self.collapsed_drawer_open = false;
         self.unread_peek_open = false;
         self.collapsed_peek_bubbles.clear();
@@ -1393,10 +1451,7 @@ impl AppStore {
         self.flash_message = None;
         self.lightbox = None;
 
-        self.chat_search_open = false;
-        self.chat_search_q.clear();
-        self.chat_search_hits.clear();
-        self.chat_search_idx = 0;
+        self.reset_chat_search();
         self.search.clear();
         self.search_open = false;
         self.global_msg_search_hits.clear();
@@ -1491,6 +1546,26 @@ impl AppStore {
 
     pub fn lang(&self) -> Lang {
         Lang::from_code(&self.shell_settings.lang)
+    }
+
+    /// `true` khi có ít nhất 1 bộ lọc tìm kiếm trong hội thoại đang bật (#210).
+    pub fn chat_search_has_filters(&self) -> bool {
+        self.chat_search_kind != api::ChatSearchKind::All
+            || self.chat_search_sender.is_some()
+            || self.chat_search_time != api::ChatSearchTimeRange::Any
+    }
+
+    /// Reset sạch tìm kiếm trong hội thoại: đóng thanh tìm kiếm, xoá từ khoá,
+    /// kết quả và cả 3 bộ lọc. Gọi khi đóng tìm kiếm, đổi hội thoại, đăng xuất.
+    pub fn reset_chat_search(&mut self) {
+        self.chat_search_open = false;
+        self.chat_search_q.clear();
+        self.chat_search_hits.clear();
+        self.chat_search_idx = 0;
+        self.chat_search_kind = api::ChatSearchKind::All;
+        self.chat_search_sender = None;
+        self.chat_search_time = api::ChatSearchTimeRange::Any;
+        self.chat_search_loading = false;
     }
 
     pub fn active_thread(&self) -> Option<&api::Thread> {
@@ -1836,6 +1911,42 @@ impl AppStore {
         self.react_for = None;
         self.react_more_open = false;
         self.side_filter_open = false;
+        self.side_more_open = false;
+        self.avatar_menu_open = false;
+        self.profile_delete_confirm = None;
+    }
+
+    /// Các tin đang chọn trong hộp thoại Chuyển tiếp.
+    pub fn forward_msgs(&self) -> &[api::Message] {
+        self.forward_batch
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .or(self.forward_for.as_ref().map(std::slice::from_ref))
+            .unwrap_or_default()
+    }
+
+    /// Bỏ tin vừa bị xoá hoặc thu hồi khỏi hộp thoại Chuyển tiếp; không còn tin nào thì đóng.
+    /// Trả `true` nếu có ít nhất 1 tin bị loại khỏi `forward_for` hoặc `forward_batch`.
+    pub fn drop_forward_msgs(&mut self, gone: impl Fn(&api::Message) -> bool) -> bool {
+        let mut dropped = false;
+        if self.forward_for.as_ref().is_some_and(&gone) {
+            self.forward_for = None;
+            dropped = true;
+        }
+        if let Some(mut batch) = self.forward_batch.take() {
+            let before = batch.len();
+            batch.retain(|m| !gone(m));
+            if batch.len() < before {
+                dropped = true;
+            }
+            if batch.len() > 1 {
+                self.forward_batch = Some(batch);
+            } else if batch.len() == 1 {
+                // Còn một tin thì gửi như tin đơn lẻ để hộp thoại tự đóng sau khi gửi.
+                self.forward_for = batch.pop();
+            }
+        }
+        dropped
     }
 
     /// Kiểm tra xem có bất kỳ modal/overlay chặn toàn màn hình nào đang mở hay không
@@ -1852,8 +1963,7 @@ impl AppStore {
             || self.group_popup_open
             || self.lightbox.is_some()
             || self.wallpaper.editor.is_some()
-            || self.forward_for.is_some()
-            || self.forward_batch.is_some()
+            || !self.forward_msgs().is_empty()
             || self.forward_media.is_some()
             || self.poll_modal_open
             || self.reminder_modal_open
@@ -1938,6 +2048,10 @@ impl AppStore {
     }
 
     pub fn emit_incoming_call_window(&mut self, cx: &mut Context<Self>) {
+        crate::system::call_media::update(
+            self.call_state.as_ref().map(|call| call.state.as_str()),
+            self.group_call.as_ref().map(|call| call.state.as_str()),
+        );
         if self.app_lock.locked() {
             cx.emit(AppEvent::SyncIncomingCallWindow(None));
             return;
@@ -2388,6 +2502,38 @@ mod draft_tests {
     }
 
     #[test]
+    fn forward_batch_empty_not_blocking_and_drop_reports_removed() {
+        let msg = |id: &str, cli_id: &str, text: &str| api::Message {
+            id: id.into(),
+            cli_id: cli_id.into(),
+            text: text.into(),
+            ..Default::default()
+        };
+        let mut s = AppStore::new();
+        s.app_lock.mode = crate::app::app_lock::Mode::Ready;
+        // Batch rỗng không được coi là modal chặn (HIGH-08).
+        s.forward_batch = Some(vec![]);
+        assert!(s.forward_msgs().is_empty());
+        assert!(!s.has_blocking_modal());
+        assert!(!s.drop_forward_msgs(|m| m.id == "nope"));
+
+        // 2 tin -> xoá 1: còn lại chuyển thành tin đơn `forward_for`, báo đã loại.
+        s.forward_batch = Some(vec![msg("a", "ca", "một"), msg("b", "cb", "hai")]);
+        assert!(s.has_blocking_modal());
+        assert!(s.drop_forward_msgs(|m| m.id == "a"));
+        assert!(s.forward_batch.is_none());
+        assert_eq!(s.forward_for.as_ref().map(|m| m.id.as_str()), Some("b"));
+        assert!(s.has_blocking_modal());
+
+        // Không khớp tin nào -> false và giữ nguyên; khớp tin cuối -> đóng sạch.
+        assert!(!s.drop_forward_msgs(|m| m.id == "zzz"));
+        assert!(s.forward_for.is_some());
+        assert!(s.drop_forward_msgs(|m| m.id == "b"));
+        assert!(s.forward_for.is_none());
+        assert!(!s.has_blocking_modal());
+    }
+
+    #[test]
     fn detects_unread_mentions_by_uid_all_and_text_without_email_false_positives() {
         let mut msg_uid = api::Message {
             text: "vào xem gấp".into(),
@@ -2454,6 +2600,36 @@ mod alias_tests {
         s.patch_user_alias("u1", "");
         assert_eq!(s.alias_of("u1", ""), None);
         assert!(!s.set_user_aliases(HashMap::from([("g2".into(), "Bạn thân".into())])));
+    }
+
+    #[test]
+    fn trim_for_tray_keeps_active_group_and_clears_cold_caches() {
+        let mut s = AppStore::new();
+        s.active = Some("t-active".into());
+        s.group_info_cache
+            .insert("t-active".into(), api::GroupInfo::default());
+        s.group_info_cache
+            .insert("t-other".into(), api::GroupInfo::default());
+        s.poll_cache.insert(42, api::PollInfo::default());
+        s.sticker_pack_hits.insert(7, Vec::new());
+        s.gif_items.push(api::GifItem::default());
+        s.recalled_msgs.push(api::HiddenMsgItem::default());
+        s.hidden_msgs_cache.push(api::HiddenMsgItem::default());
+        s.global_msg_search_hits
+            .push(("t-active".into(), api::Message::default()));
+        s.chat_search_hits.push(api::SearchHit::default());
+
+        s.trim_for_tray();
+
+        assert!(s.group_info_cache.contains_key("t-active"));
+        assert!(!s.group_info_cache.contains_key("t-other"));
+        assert!(s.poll_cache.is_empty());
+        assert!(s.sticker_pack_hits.is_empty());
+        assert!(s.gif_items.is_empty());
+        assert!(s.recalled_msgs.is_empty());
+        assert!(s.hidden_msgs_cache.is_empty());
+        assert!(s.global_msg_search_hits.is_empty());
+        assert!(s.chat_search_hits.is_empty());
     }
 }
 

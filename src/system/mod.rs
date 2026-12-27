@@ -3,12 +3,14 @@
 //! lưu trữ hình học cửa sổ cho giao diện GPUI thuần Rust.
 
 pub mod appicon;
+pub mod call_media;
 pub mod auth;
 pub mod dock_badge;
 pub mod hotkey_probe;
 pub mod notification;
 pub(crate) mod ai_ocr;
 pub mod ocr;
+pub mod profiles;
 pub mod screenshot;
 pub mod single_instance;
 pub mod data_location;
@@ -33,6 +35,12 @@ static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 pub fn mark_quitting() {
     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Giải phóng live-marker + báo Tray Host sống sót cập nhật tổng unread/menu
+    // ngay lập tức (kể cả khi thoát qua `std::process::exit(0)`): đều nhanh,
+    // non-blocking.
+    zalo_app::profile::release_live_marker();
+    tray::notify_shared_state_changed();
+    tray::wake_for_quit();
 }
 
 pub fn is_quitting() -> bool {
@@ -128,6 +136,45 @@ pub fn ensure_bundled_emoji_assets_in(dir: &std::path::Path) {
     }
 }
 
+/// Coalescer tuần tự không giữ OS thread thường trực (MED-02 + giữ idle thread thấp):
+/// lưu giá trị unread mới nhất vào atomic và chỉ mượn 1 tác vụ `spawn_bg` ->
+/// `spawn_blocking` trong lúc đang có thay đổi.
+fn enqueue_unread_status_write(clamped: i64) {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    static PENDING_UNREAD: AtomicI64 = AtomicI64::new(-1);
+    static WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    PENDING_UNREAD.store(clamped, Ordering::Release);
+    if WORKER_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    crate::app::spawn_bg(async {
+        let _ = tokio::task::spawn_blocking(|| loop {
+            loop {
+                let next = PENDING_UNREAD.swap(-1, Ordering::AcqRel);
+                if next < 0 {
+                    break;
+                }
+                profiles::sync_local_unread_status(next);
+            }
+            WORKER_ACTIVE.store(false, Ordering::Release);
+            if PENDING_UNREAD.load(Ordering::Acquire) < 0 {
+                break;
+            }
+            if WORKER_ACTIVE
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                break;
+            }
+        })
+        .await;
+    });
+}
+
 /// Bộ quản lý tích hợp desktop shell thuần Rust.
 pub struct SystemManager;
 
@@ -143,10 +190,14 @@ impl SystemManager {
         notification::init_desktop_notifications();
     }
 
-    /// Tổng unread: cập nhật tray icon badge + DBus Unity LauncherEntry dock badge.
+    /// Tổng unread: cập nhật tray icon badge + trạng thái runtime dùng chung + DBus Unity LauncherEntry dock badge.
     pub fn set_unread(total: i64) {
         tray::set_unread(total);
+        let clamped = total.max(0);
+        // Coalescing tuần tự không giữ OS thread thường trực (MED-02).
+        enqueue_unread_status_write(clamped);
         dock_badge::ensure_publisher();
+        dock_badge::notify_unread_changed();
     }
 
     pub fn tray_available() -> bool {
@@ -199,6 +250,22 @@ pub struct StartupWindowPlan {
 
 pub fn should_start_hidden(start_minimized: bool, has_session: bool, tray_available: bool) -> bool {
     start_minimized && has_session && tray_available
+}
+
+/// Quyết định ẩn cửa sổ lúc khởi động (#238): công tắc "Khởi động thu nhỏ
+/// xuống khay" chỉ có hiệu lực khi tiến trình được tự khởi động cùng hệ
+/// thống (`--autostart`); mở thủ công luôn hiện cửa sổ đầy đủ. Cờ tường minh
+/// `--minimized` luôn ẩn (kể cả khi mở tay).
+pub fn should_start_hidden_for_launch(
+    start_minimized: bool,
+    has_session: bool,
+    tray_available: bool,
+    launched_via_autostart: bool,
+    explicit_minimized_flag: bool,
+) -> bool {
+    has_session
+        && tray_available
+        && (explicit_minimized_flag || (start_minimized && launched_via_autostart))
 }
 
 pub fn startup_window_plan() -> StartupWindowPlan {
@@ -350,6 +417,22 @@ mod tests {
                 flags == 7
             );
         }
+    }
+
+    #[test]
+    fn hidden_for_launch_only_via_autostart_or_explicit_flag() {
+        // Mở thủ công với công tắc thu nhỏ bật -> hiện cửa sổ đầy đủ.
+        assert!(!should_start_hidden_for_launch(true, true, true, false, false));
+        // Tự khởi động cùng hệ thống + công tắc bật + có session + có tray -> ẩn.
+        assert!(should_start_hidden_for_launch(true, true, true, true, false));
+        // Tự khởi động nhưng công tắc tắt -> hiện cửa sổ.
+        assert!(!should_start_hidden_for_launch(false, true, true, true, false));
+        // Cờ tường minh --minimized -> ẩn kể cả khi mở tay.
+        assert!(should_start_hidden_for_launch(false, true, true, false, true));
+        assert!(should_start_hidden_for_launch(true, true, true, false, true));
+        // Thiếu session hoặc tray -> không bao giờ ẩn.
+        assert!(!should_start_hidden_for_launch(true, false, true, true, true));
+        assert!(!should_start_hidden_for_launch(true, true, false, true, true));
     }
 
     #[test]

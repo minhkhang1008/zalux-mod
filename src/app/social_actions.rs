@@ -828,8 +828,27 @@ pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
                 if !me.uid.is_empty() && s.my_uid.is_empty() {
                     s.my_uid = me.uid.clone();
                 }
+                let sync_uid = if me.uid.is_empty() {
+                    s.my_uid.clone()
+                } else {
+                    me.uid.clone()
+                };
+                let sync_name = me.name.clone();
+                let sync_unread = s.unread_total();
+                let in_call = s.call_state.is_some() || s.group_call.is_some();
                 s.me = me;
                 cx.notify();
+                spawn_bg(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::system::profiles::sync_local_identity_and_status(
+                            &sync_uid,
+                            &sync_name,
+                            sync_unread,
+                            in_call,
+                        );
+                    })
+                    .await;
+                });
             });
         }
     })
@@ -1189,7 +1208,7 @@ pub fn accept_friend_now(store: Entity<AppStore>, uid: String, name: String, cx:
                             ..Default::default()
                         });
                         s.friends
-                            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                            .sort_by_key(|a| a.name.to_lowercase());
                     }
                     let msg = if s.lang().is_en() {
                         format!("Accepted friend request from {name}")
@@ -1312,6 +1331,9 @@ pub fn send_friend_req_now(
 ) {
     let (logged_in, sess_gen) = {
         let s = store.read(cx);
+        if crate::app::chat_actions::is_self_uid(&s.my_uid, &uid) {
+            return;
+        }
         (s.logged_in, s.session_gen)
     };
     if !logged_in {
@@ -1755,8 +1777,8 @@ pub fn update_group_settings_now(
 /// Mở URL từ bong bóng chat: link mời nhóm `zalo.me/g/...` hiện xem trước trong app (#122),
 /// mọi link khác mở bằng trình duyệt như trước.
 pub fn open_link(store: &Entity<AppStore>, url: &str, cx: &mut App) {
-    if api::group_invite_link_code(url).is_some() {
-        open_group_link_preview(store.clone(), url.to_string(), cx);
+    if let Some(canonical) = api::canonical_group_invite_link(url) {
+        open_group_link_preview(store.clone(), canonical, cx);
     } else {
         crate::app::open_external(url);
     }
@@ -2860,6 +2882,10 @@ pub fn update_group_info_now(
     }
     let edit_gen = {
         if let Ok(mut m) = group_edit_gen_map().lock() {
+            // Chốt dọn để bộ đếm theo gói không tăng đơn điệu vô hạn trong phiên dài.
+            if m.len() > 256 {
+                m.clear();
+            }
             let e = m.entry(gid.clone()).or_insert(0);
             *e = e.wrapping_add(1).max(1);
             *e

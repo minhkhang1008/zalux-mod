@@ -26,7 +26,7 @@ pub struct Wallpapers {
     thread_seq: u64,
     common: Slot,
     thread: Slot,
-    /// Bộ nhớ đệm nhẹ (tối đa 8 hội thoại gần nhất) để hình nền riêng hiện tức thì ở khung hình 0.
+    /// Bộ nhớ đệm nhẹ (tối đa 2 hội thoại gần nhất) để hình nền riêng hiện tức thì ở khung hình 0.
     thread_cache: Vec<(String, Option<Picture>)>,
     edit_seq: u64,
     quick_seq: u64,
@@ -108,9 +108,16 @@ impl Wallpapers {
             self.thread_cache.remove(pos);
         }
         self.thread_cache.push((tid.to_owned(), pic));
-        if self.thread_cache.len() > 8 {
+        if self.thread_cache.len() > 2 {
             self.thread_cache.remove(0);
         }
+    }
+
+    /// Xả sạch bộ nhớ đệm hình nền theo hội thoại khi ẩn xuống khay: mọi `Picture`
+    /// bị drop sẽ tự đẩy `queue_drop_image` qua `Photo::drop`; giữ nguyên `common`
+    /// và `thread` đang mở để hiện tức thì khi mở lại cửa sổ.
+    pub fn trim_for_tray(&mut self) {
+        self.thread_cache.clear();
     }
 
     pub fn common_preset(&self) -> Option<Preset> {
@@ -722,4 +729,21 @@ pub fn change(store: &Entity<AppStore>, change: Change, cx: &mut App) {
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_cache_caps_at_two_and_trim_for_tray_clears_it() {
+        let mut w = Wallpapers::default();
+        w.cache_thread("t1", None);
+        w.cache_thread("t2", None);
+        w.cache_thread("t3", None);
+        assert_eq!(w.thread_cache.len(), 2);
+        assert_eq!(w.thread_cache.first().map(|(id, _)| id.as_str()), Some("t2"));
+        w.trim_for_tray();
+        assert!(w.thread_cache.is_empty());
+    }
 }

@@ -46,7 +46,7 @@ pub fn rgba_to_rgb(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
         return None;
     }
     let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for px in rgba[..pixel_count * 4].chunks_exact(4) {
+    for px in rgba[..pixel_count * 4].as_chunks::<4>().0 {
         rgb.push(px[0]);
         rgb.push(px[1]);
         rgb.push(px[2]);
@@ -123,14 +123,93 @@ pub fn clear_live_frames_prefix(prefix: &str) {
 /// Slot khung hình xem trước webcam trong Cài đặt (MJPEG trực tiếp, không qua H.264).
 pub const SETTINGS_CAM_PREVIEW_SLOT: &str = "settings-cam-preview";
 
-/// Phiên xem trước camera trong Cài đặt: drop sẽ dừng capture (tắt đèn LED)
-/// và xoá khung hình khỏi slot preview.
-pub struct SettingsCameraPreview(zalo_media::video::WebcamPreviewCapture);
+/// Cờ dừng của phiên xem trước camera trong Cài đặt đang mở (nếu có).
+/// Gắn khi [`SettingsCameraPreview`] mở, xoá khi drop/dừng bởi handoff.
+pub static SETTINGS_PREVIEW_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// Tay điều khiển phiên preview đang mở để [`request_stop_settings_camera_preview`]
+/// dừng capture + nhả lease ngay cả khi struct vẫn còn nằm trong UI (chưa drop).
+struct SettingsPreviewControl {
+    stop: Arc<AtomicBool>,
+    capture: Arc<Mutex<Option<zalo_media::video::WebcamPreviewCapture>>>,
+    lease: Arc<Mutex<Option<crate::media_lock::MediaDeviceLease>>>,
+}
+
+fn settings_preview_control_slot() -> &'static Mutex<Option<SettingsPreviewControl>> {
+    static SLOT: OnceLock<Mutex<Option<SettingsPreviewControl>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_settings_preview_statics(stop: &Arc<AtomicBool>) {
+    if let Ok(mut g) = SETTINGS_PREVIEW_STOP.lock() {
+        if g.as_ref().is_some_and(|f| Arc::ptr_eq(f, stop)) {
+            *g = None;
+        }
+    }
+    if let Ok(mut g) = settings_preview_control_slot().lock() {
+        if g.as_ref().is_some_and(|c| Arc::ptr_eq(&c.stop, stop)) {
+            *g = None;
+        }
+    }
+}
+
+/// Yêu cầu dừng ngay xem trước camera trong Cài đặt (khi profile khác cần handoff
+/// `"release-camera"`): đặt cờ stop, dừng capture (tắt đèn LED) và nhả `cam_lease`.
+/// Trả `true` nếu đang có phiên preview đang mở.
+pub fn request_stop_settings_camera_preview() -> bool {
+    let control = match settings_preview_control_slot().lock() {
+        Ok(mut g) => g.take(),
+        Err(_) => None,
+    };
+    let Some(control) = control else {
+        // Không có control (phiên cũ trước cơ chế này): vẫn đặt cờ nếu còn sót.
+        if let Ok(mut g) = SETTINGS_PREVIEW_STOP.lock() {
+            if let Some(flag) = g.take() {
+                flag.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        return false;
+    };
+    control.stop.store(true, Ordering::Relaxed);
+    if let Ok(mut g) = SETTINGS_PREVIEW_STOP.lock() {
+        if g.as_ref().is_some_and(|f| Arc::ptr_eq(f, &control.stop)) {
+            *g = None;
+        }
+    }
+    if let Ok(mut cap) = control.capture.lock() {
+        if let Some(mut c) = cap.take() {
+            c.stop();
+        }
+    }
+    if let Ok(mut lease) = control.lease.lock() {
+        let _ = lease.take();
+    }
+    clear_live_frame(SETTINGS_CAM_PREVIEW_SLOT);
+    true
+}
+
+/// Phiên xem trước camera trong Cài đặt: drop sẽ dừng capture (tắt đèn LED),
+/// xoá khung hình khỏi slot preview rồi mới nhả khoá camera liên tiến trình.
+pub struct SettingsCameraPreview {
+    capture: Arc<Mutex<Option<zalo_media::video::WebcamPreviewCapture>>>,
+    lease: Arc<Mutex<Option<crate::media_lock::MediaDeviceLease>>>,
+    stop: Arc<AtomicBool>,
+}
 
 impl Drop for SettingsCameraPreview {
     fn drop(&mut self) {
-        self.0.stop();
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut cap) = self.capture.lock() {
+            if let Some(mut c) = cap.take() {
+                c.stop();
+            }
+        }
         clear_live_frame(SETTINGS_CAM_PREVIEW_SLOT);
+        if let Ok(mut lease) = self.lease.lock() {
+            let _ = lease.take();
+        }
+        clear_settings_preview_statics(&self.stop);
     }
 }
 
@@ -190,8 +269,23 @@ pub fn start_settings_camera_preview_with_bg(
     bg_mode_key: &str,
     bg_image_path: &str,
 ) -> Result<SettingsCameraPreview, String> {
+    let lease = crate::media_lock::acquire_for_current_profile(
+        crate::media_lock::MediaDeviceKind::Camera,
+        device,
+        false,
+    )
+    .map_err(|busy| {
+        let holder = busy.holder_name();
+        if holder.is_empty() {
+            "Camera đang được dùng bởi một cửa sổ Zalux khác.".to_string()
+        } else {
+            format!("Camera đang được dùng bởi tài khoản {holder}.")
+        }
+    })?;
     let filter = zalo_media::video::WebcamFilter::from_key(filter_key);
     let bg_cfg = webcam_bg_config_for(data_dir, bg_mode_key, bg_image_path);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_cb = stop_flag.clone();
     let capture = zalo_media::video::WebcamPreviewCapture::start_with_bg(
         device,
         640,
@@ -200,20 +294,41 @@ pub fn start_settings_camera_preview_with_bg(
         filter,
         mirror,
         bg_cfg,
-        |w, h, frame| match frame {
-            zalo_media::video::WebcamPreviewFrame::Jpeg(jpg) => {
-                let (jw, jh) = jpeg_dimensions(&jpg);
-                let eff_w = if jw > 0 { jw } else { w };
-                let eff_h = if jh > 0 { jh } else { h };
-                store_live_frame(SETTINGS_CAM_PREVIEW_SLOT, eff_w, eff_h, jpg);
+        move |w, h, frame| {
+            if stop_cb.load(Ordering::Relaxed) {
+                return;
             }
-            zalo_media::video::WebcamPreviewFrame::Rgb24(rgb) => {
-                store_live_rgb_frame(SETTINGS_CAM_PREVIEW_SLOT, w, h, rgb);
+            match frame {
+                zalo_media::video::WebcamPreviewFrame::Jpeg(jpg) => {
+                    let (jw, jh) = jpeg_dimensions(&jpg);
+                    let eff_w = if jw > 0 { jw } else { w };
+                    let eff_h = if jh > 0 { jh } else { h };
+                    store_live_frame(SETTINGS_CAM_PREVIEW_SLOT, eff_w, eff_h, jpg);
+                }
+                zalo_media::video::WebcamPreviewFrame::Rgb24(rgb) => {
+                    store_live_rgb_frame(SETTINGS_CAM_PREVIEW_SLOT, w, h, rgb);
+                }
             }
         },
     )
     .map_err(|e| e.to_string())?;
-    Ok(SettingsCameraPreview(capture))
+    let capture = Arc::new(Mutex::new(Some(capture)));
+    let lease = Arc::new(Mutex::new(lease));
+    if let Ok(mut g) = SETTINGS_PREVIEW_STOP.lock() {
+        *g = Some(stop_flag.clone());
+    }
+    if let Ok(mut g) = settings_preview_control_slot().lock() {
+        *g = Some(SettingsPreviewControl {
+            stop: stop_flag.clone(),
+            capture: capture.clone(),
+            lease: lease.clone(),
+        });
+    }
+    Ok(SettingsCameraPreview {
+        capture,
+        lease,
+        stop: stop_flag,
+    })
 }
 
 /// Nén buffer RGBA (`width * height * 4`) sang JPEG 3 kênh RGB thuần Rust (`image` crate).
@@ -226,7 +341,7 @@ pub fn rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: &str) -> Opti
     }
     let q = quality.parse::<u8>().unwrap_or(80).clamp(1, 100);
     let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for px in rgba[..pixel_count * 4].chunks_exact(4) {
+    for px in rgba[..pixel_count * 4].as_chunks::<4>().0 {
         rgb.push(px[0]);
         rgb.push(px[1]);
         rgb.push(px[2]);
@@ -251,7 +366,7 @@ fn jpeg_dimensions(jpeg: &[u8]) -> (u32, u32) {
             break;
         }
         let seg_len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
-        if matches!(marker, 0xC0 | 0xC1 | 0xC2) && i + 8 < jpeg.len() {
+        if matches!(marker, 0xC0..=0xC2) && i + 8 < jpeg.len() {
             let h = u16::from_be_bytes([jpeg[i + 5], jpeg[i + 6]]) as u32;
             let w = u16::from_be_bytes([jpeg[i + 7], jpeg[i + 8]]) as u32;
             return (w, h);
@@ -302,6 +417,18 @@ pub fn is_ir_camera_label(label: &str) -> bool {
 /// - `None`: không mở hoặc không xác định được (ví dụ metadata node).
 #[cfg(target_os = "linux")]
 fn probe_v4l2_is_ir(dev_path: &str) -> Option<bool> {
+    // Không mở dò `/dev/videoN` bằng ffmpeg khi một cửa sổ Zalux khác đang dùng camera đó
+    // (tránh gây lỗi hoặc gián đoạn luồng V4L2 độc quyền).
+    if let Ok(root) = crate::root_data_dir() {
+        if crate::media_lock::is_device_held_by_other_profile(
+            &root,
+            crate::media_lock::MediaDeviceKind::Camera,
+            dev_path,
+            crate::profile::active_profile_id(),
+        ) {
+            return None;
+        }
+    }
     let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-f", "v4l2", "-list_formats", "all", "-i", dev_path])
         .stdin(Stdio::null())
@@ -589,7 +716,7 @@ impl AuAssembler {
         // Exp-Golomb `first_mb_in_slice == 0` (bắt đầu một frame mới).
         let is_first_slice = is_vcl && body.get(1).is_some_and(|b| (b & 0x80) != 0);
         let starts_new_au = self.has_vcl
-            && (ntype == 9 || matches!(ntype, 6 | 7 | 8) || is_first_slice);
+            && (ntype == 9 || matches!(ntype, 6..=8) || is_first_slice);
 
         let emitted = if starts_new_au {
             self.has_vcl = false;
@@ -631,22 +758,67 @@ pub fn start_capture_with_preview(
     transport: Arc<MediaTransport>,
     stop: Arc<AtomicBool>,
     fps: u32,
+    on_failed: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) {
     std::thread::spawn(move || {
         let device = crate::call_engine::preferred_camera_device(&core.data_dir);
+        let cam_lease = match crate::media_lock::acquire_for_current_profile(
+            crate::media_lock::MediaDeviceKind::Camera,
+            &device,
+            true,
+        ) {
+            Ok(lease) => lease,
+            Err(busy) => {
+                eprintln!(
+                    "[call] camera {device} đang bận ở hồ sơ '{}'",
+                    busy.holder_name()
+                );
+                core.emit(
+                    "media-device-busy",
+                    json!({
+                        "kind": "camera",
+                        "device": device,
+                        "holder_profile_id": busy.holder_profile_id(),
+                        "holder_name": busy.holder_name(),
+                        "call_id": call_id,
+                        "is_group": false,
+                    }),
+                );
+                if let Some(cb) = on_failed {
+                    cb();
+                }
+                return;
+            }
+        };
         let (filter_key, mirror) = crate::call_engine::saved_camera_filter_pref(&core.data_dir);
         let (bg_key, bg_img) = crate::call_engine::saved_camera_background_pref(&core.data_dir);
         let filter = zalo_media::video::WebcamFilter::from_key(&filter_key);
         let bg_cfg = webcam_bg_config_for(&core.data_dir, &bg_key, &bg_img);
         eprintln!("[call] mở camera màu độ trễ thấp: {device} (640x480 @{fps}fps, filter={filter_key}, mirror={mirror}, bg={bg_key})");
-        let capture = match VideoCapture::start_realtime_with_effects(&device, 640, 480, fps, filter, mirror, bg_cfg) {
-            Ok(c) => c,
+        let capture = match VideoCapture::start_realtime_with_effects_report(&device, 640, 480, fps, filter, mirror, bg_cfg) {
+            Ok((c, Some(reason))) => {
+                core.emit(
+                    "call-bg-fallback",
+                    json!({
+                        "reason": reason,
+                        "mode": bg_key,
+                    }),
+                );
+                c
+            }
+            Ok((c, None)) => c,
             Err(e) => {
                 eprintln!("[call] không mở được camera {device}: {e}");
+                drop(cam_lease);
+                if let Some(cb) = on_failed {
+                    cb();
+                }
                 return;
             }
         };
         run_1v1_capture_loop(core, call_id, transport, stop, fps, capture, "camera");
+        // Nhả khoá camera ngay sau khi `capture.stop()` đã đóng hẳn thiết bị V4L2/DirectShow.
+        drop(cam_lease);
     });
 }
 
@@ -793,18 +965,61 @@ pub fn start_capture_to_with_preview(
     stop: Arc<AtomicBool>,
     cam_stop: Arc<AtomicBool>,
     fps: u32,
+    on_failed: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) {
     std::thread::spawn(move || {
         let device = crate::call_engine::preferred_camera_device(&core.data_dir);
+        let cam_lease = match crate::media_lock::acquire_for_current_profile(
+            crate::media_lock::MediaDeviceKind::Camera,
+            &device,
+            true,
+        ) {
+            Ok(lease) => lease,
+            Err(busy) => {
+                eprintln!(
+                    "[group] camera {device} đang bận ở hồ sơ '{}'",
+                    busy.holder_name()
+                );
+                core.emit(
+                    "media-device-busy",
+                    json!({
+                        "kind": "camera",
+                        "device": device,
+                        "holder_profile_id": busy.holder_profile_id(),
+                        "holder_name": busy.holder_name(),
+                        "call_id": call_id,
+                        "is_group": true,
+                    }),
+                );
+                if let Some(cb) = on_failed {
+                    cb();
+                }
+                return;
+            }
+        };
         let (filter_key, mirror) = crate::call_engine::saved_camera_filter_pref(&core.data_dir);
         let (bg_key, bg_img) = crate::call_engine::saved_camera_background_pref(&core.data_dir);
         let filter = zalo_media::video::WebcamFilter::from_key(&filter_key);
         let bg_cfg = webcam_bg_config_for(&core.data_dir, &bg_key, &bg_img);
         eprintln!("[group] mở camera màu độ trễ thấp: {device} (640x480 @{fps}fps, filter={filter_key}, mirror={mirror}, bg={bg_key})");
-        let capture = match VideoCapture::start_realtime_with_effects(&device, 640, 480, fps, filter, mirror, bg_cfg) {
-            Ok(c) => c,
+        let capture = match VideoCapture::start_realtime_with_effects_report(&device, 640, 480, fps, filter, mirror, bg_cfg) {
+            Ok((c, Some(reason))) => {
+                core.emit(
+                    "call-bg-fallback",
+                    json!({
+                        "reason": reason,
+                        "mode": bg_key,
+                    }),
+                );
+                c
+            }
+            Ok((c, None)) => c,
             Err(e) => {
                 eprintln!("[group] không mở được camera {device}: {e}");
+                drop(cam_lease);
+                if let Some(cb) = on_failed {
+                    cb();
+                }
                 return;
             }
         };
@@ -910,6 +1125,8 @@ pub fn start_capture_to_with_preview(
         }
         drop(prev_tx);
         capture.stop();
+        // Nhả khoá camera ngay sau khi `capture.stop()` đã đóng hẳn thiết bị V4L2/DirectShow.
+        drop(cam_lease);
     });
 }
 

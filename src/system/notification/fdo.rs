@@ -105,37 +105,41 @@ fn registry() -> &'static Mutex<Registry> {
     REG.get_or_init(|| Mutex::new(Registry::default()))
 }
 
-/// Kết nối session bus dùng chung; lần đầu gọi sẽ đăng ký stream signal và dựng thread nghe.
+static CONN: Mutex<Option<zbus::Connection>> = Mutex::new(None);
+
+/// Kết nối session bus dùng chung; lần đầu gọi sẽ đăng ký stream signal và dựng
+/// task nghe trên `tokio_rt()` dùng chung (không còn OS thread riêng).
 /// Khi stream đóng (mất bus / daemon restart) slot được dọn về `None` để lần sau tự nối lại.
+/// Hàm này được gọi từ các thread phụ ngắn (notification `show()`), không gọi từ
+/// trong tokio worker, nên `tokio_rt().block_on` ở đây an toàn và không tạo thêm
+/// runtime ẩn nào của zbus.
 fn connection() -> Option<zbus::Connection> {
-    static CONN: Mutex<Option<zbus::Connection>> = Mutex::new(None);
     let mut guard = CONN.lock().ok()?;
     if let Some(conn) = guard.as_ref() {
         return Some(conn.clone());
     }
-    let conn = zbus::block_on(zbus::Connection::session())
+    let rt = crate::app::tokio_rt();
+    let conn = rt
+        .block_on(zbus::Connection::session())
         .map_err(|e| debug!("[shell] không mở được session DBus: {e}"))
         .ok()?;
-    let stream = zbus::block_on(async {
-        let rule = zbus::match_rule::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .interface(IFACE)
-            .path(PATH)
-            .build()?;
-        zbus::MessageStream::for_match_rule(rule, &conn, None).await
-    })
-    .map_err(|e| debug!("[shell] không đăng ký được signal notification: {e}"))
-    .ok()?;
-    std::thread::Builder::new()
-        .name("zalux-notify-dbus".into())
-        .spawn(move || {
-            zbus::block_on(listen(stream));
-            if let Ok(mut slot) = CONN.lock() {
-                *slot = None;
-            }
+    let stream = rt
+        .block_on(async {
+            let rule = zbus::match_rule::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface(IFACE)
+                .path(PATH)
+                .build()?;
+            zbus::MessageStream::for_match_rule(rule, &conn, None).await
         })
-        .map_err(|e| debug!("[shell] không tạo được thread nghe notification: {e}"))
+        .map_err(|e| debug!("[shell] không đăng ký được signal notification: {e}"))
         .ok()?;
+    crate::app::spawn_bg(async move {
+        listen(stream).await;
+        if let Ok(mut slot) = CONN.lock() {
+            *slot = None;
+        }
+    });
     *guard = Some(conn.clone());
     Some(conn)
 }
@@ -237,24 +241,25 @@ pub(super) fn send(notice: &Notice<'_>) -> Option<u32> {
     if notice.resident {
         hints.insert("resident", Variant::Bool(true));
     }
-    let reply = zbus::block_on(conn.call_method(
-        Some(BUS),
-        PATH,
-        Some(IFACE),
-        "Notify",
-        &(
-            "Zalux Mod",
-            notice.replaces_id,
-            "",
-            notice.summary,
-            notice.body,
-            actions,
-            hints,
-            notice.timeout_ms,
-        ),
-    ))
-    .map_err(|e| debug!("[shell] notification DBus lỗi ({e}) — bỏ qua"))
-    .ok()?;
+    let reply = crate::app::tokio_rt()
+        .block_on(conn.call_method(
+            Some(BUS),
+            PATH,
+            Some(IFACE),
+            "Notify",
+            &(
+                "Zalux Mod",
+                notice.replaces_id,
+                "",
+                notice.summary,
+                notice.body,
+                actions,
+                hints,
+                notice.timeout_ms,
+            ),
+        ))
+        .map_err(|e| debug!("[shell] notification DBus lỗi ({e}) — bỏ qua"))
+        .ok()?;
     reply.body().deserialize().ok()
 }
 
@@ -264,7 +269,13 @@ pub(super) fn close(id: u32) {
     if let Ok(mut reg) = registry().lock() {
         reg.on_closed(id);
     }
-    let _ = zbus::block_on(conn.call_method(Some(BUS), PATH, Some(IFACE), "CloseNotification", &(id,)));
+    let _ = crate::app::tokio_rt().block_on(conn.call_method(
+        Some(BUS),
+        PATH,
+        Some(IFACE),
+        "CloseNotification",
+        &(id,),
+    ));
 }
 
 #[cfg(test)]

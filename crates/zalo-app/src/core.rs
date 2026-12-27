@@ -588,6 +588,18 @@ impl AppCore {
         }
     }
 
+    /// Tìm/lọc tin nhắn trong 1 hội thoại theo bộ lọc thông minh (#210).
+    pub fn search_messages_filtered(
+        &self,
+        thread_id: &str,
+        query: &str,
+        filter: &crate::db::MessageSearchFilter,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        self.db
+            .search_messages_filtered(thread_id, query, filter, limit)
+    }
+
     /// Ghi nhận mốc vừa mở/kéo hàng đợi tin nhắn offline (vd. từ `open_queues` lúc kết nối WS)
     /// để `request_old_messages` không gửi trùng ngay lập tức khi `threads()` chạy song song.
     pub(crate) fn note_old_msg_requested(&self, cmd: u16) {
@@ -743,7 +755,7 @@ pub fn install_data_dir(path: PathBuf) -> Result<(), String> {
         .map_err(|_| "Data directory already selected".to_string())
 }
 
-pub fn default_data_dir() -> Result<PathBuf, String> {
+pub fn root_data_dir() -> Result<PathBuf, String> {
     ACTIVE_ROOT
         .get()
         .cloned()
@@ -785,6 +797,15 @@ pub fn bootstrap_dir() -> Result<PathBuf, String> {
     let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     data_dir_from(xdg, home)
+}
+
+/// Thư mục dữ liệu của hồ sơ đang hoạt động (`default` → `<root>`, hồ sơ phụ → `<root>/profiles/<id>`).
+pub fn default_data_dir() -> Result<PathBuf, String> {
+    let root = root_data_dir()?;
+    Ok(crate::profile::profile_data_dir(
+        &root,
+        crate::profile::active_profile_id(),
+    ))
 }
 
 #[cfg(test)]

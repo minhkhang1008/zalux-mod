@@ -45,7 +45,7 @@ pub fn schedule(dest: Option<PathBuf>) -> Result<()> {
     let b = base()?;
     let mut loc = load(&b)?;
     if let Some(target) = &dest {
-        let root = window_state::shell_data_dir();
+        let root = zalo_app::root_data_dir().map_err(anyhow::Error::msg)?;
         preflight(&root, target)?;
     }
     loc.pending = dest;
@@ -55,7 +55,7 @@ pub fn schedule(dest: Option<PathBuf>) -> Result<()> {
 pub fn info() -> Result<(u64, Option<PathBuf>, Option<PathBuf>)> {
     let loc = load(&base()?)?;
     Ok((
-        size(&window_state::shell_data_dir())?,
+        size(&zalo_app::root_data_dir().map_err(anyhow::Error::msg)?)?,
         loc.pending,
         loc.previous,
     ))
@@ -88,17 +88,27 @@ fn preflight(src: &Path, target: &Path) -> Result<()> {
         !parent.canonicalize()?.starts_with(&root),
         "Choose a folder outside the current data directory"
     );
-    let downloads = window_state::load_shell_settings(src).download_dir;
-    let downloads = if downloads.trim().is_empty() {
-        window_state::default_downloads_dir()
-    } else {
-        PathBuf::from(downloads)
-    };
-    ensure!(
-        !downloads.starts_with(src)
-            && !downloads.canonicalize().is_ok_and(|p| p.starts_with(&root)),
-        "Choose a separate Downloads folder first"
-    );
+    for entry in zalo_app::profile::load_registry(src).profiles {
+        let dir = zalo_app::profile::profile_data_dir(src, &entry.id);
+        // Loading all settings would also apply this profile's microphone settings.
+        let settings = window_state::shell_settings_path(&dir);
+        let json = if settings.try_exists()? {
+            serde_json::from_reader::<_, serde_json::Value>(File::open(settings)?)?
+        } else {
+            serde_json::Value::Null
+        };
+        let downloads = json["download_dir"].as_str().unwrap_or_default();
+        let downloads = if downloads.trim().is_empty() {
+            window_state::default_downloads_dir()
+        } else {
+            PathBuf::from(downloads)
+        };
+        ensure!(
+            !downloads.starts_with(src)
+                && !downloads.canonicalize().is_ok_and(|p| p.starts_with(&root)),
+            "Choose a separate Downloads folder first"
+        );
+    }
     let _probe = tempfile::NamedTempFile::new_in(parent)?;
     ensure!(
         available_space(parent)? >= size(src)?.saturating_add(64 * 1024 * 1024),
@@ -114,12 +124,36 @@ fn walk(root: &Path, dir: &Path, visit: &mut impl FnMut(&Path, bool) -> Result<(
         if dir == root
             && matches!(
                 e.file_name().to_str(),
-                Some(STATE | MARKER | "zalux-r.sock" | ".profile.lock")
+                Some(
+                    STATE
+                        | MARKER
+                        | "zalux-r.sock"
+                        | ".profile.lock"
+                        | "runtime"
+                        | "profiles.lock"
+                        | "zalux-r-tray-host.lock"
+                )
             )
         {
             continue;
         }
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if dir == root
+            && (name == "zalux-r.sock.lock"
+                || (name.starts_with("zalux-r-") && name.ends_with(".sock.lock")))
+        {
+            continue;
+        }
         let ty = e.file_type()?;
+        #[cfg(unix)]
+        if dir == root
+            && std::os::unix::fs::FileTypeExt::is_socket(&ty)
+            && e.file_name().to_string_lossy().starts_with("zalux-r-")
+            && p.extension().is_some_and(|ext| ext == "sock")
+        {
+            continue;
+        }
         ensure!(
             ty.is_file() || ty.is_dir(),
             "Unsupported link or special file: {}",
@@ -142,6 +176,16 @@ fn size(root: &Path) -> Result<u64> {
         Ok(())
     })?;
     Ok(bytes)
+}
+
+fn profile_path(rel: &Path) -> (&str, &Path) {
+    if let Ok(path) = rel.strip_prefix("profiles") {
+        let mut parts = path.iter();
+        if let Some(id) = parts.next().and_then(|p| p.to_str()) {
+            return (id, parts.as_path());
+        }
+    }
+    (zalo_app::profile::DEFAULT_PROFILE_ID, rel)
 }
 
 fn db_uid(relative: &Path) -> Option<&str> {
@@ -219,9 +263,10 @@ fn migrate(src: &Path, target: &Path, identity: &str) -> Result<()> {
         fs::set_permissions(stage, fs::Permissions::from_mode(0o700))?;
     }
     walk(src, src, &mut |p, dir| {
-        let rel = p.strip_prefix(src)?;
+        let (profile, rel) = profile_path(p.strip_prefix(src)?);
         if !dir && database(rel) {
-            zalo_app::db::relocation_check(p, db_uid(rel), None).map_err(anyhow::Error::msg)?;
+            zalo_app::db::relocation_check(p, profile, db_uid(rel), None)
+                .map_err(anyhow::Error::msg)?;
         }
         Ok(())
     })?;
@@ -233,6 +278,7 @@ fn migrate(src: &Path, target: &Path, identity: &str) -> Result<()> {
             return Ok(());
         }
         copy_and_verify(p, &out)?;
+        let (_, rel) = profile_path(rel);
         if rel == Path::new("shell-settings.json")
             || (db_uid(rel).is_some() && rel.ends_with("saved_files.json"))
         {
@@ -246,10 +292,15 @@ fn migrate(src: &Path, target: &Path, identity: &str) -> Result<()> {
         Ok(())
     })?;
     walk(stage, stage, &mut |p, dir| {
-        let rel = p.strip_prefix(stage)?;
+        let (profile, rel) = profile_path(p.strip_prefix(stage)?);
         if !dir && database(rel) {
-            zalo_app::db::relocation_check(p, db_uid(rel), Some((src, &canonical, target)))
-                .map_err(anyhow::Error::msg)?;
+            zalo_app::db::relocation_check(
+                p,
+                profile,
+                db_uid(rel),
+                Some((src, &canonical, target)),
+            )
+            .map_err(anyhow::Error::msg)?;
             File::options().write(true).open(p)?.sync_all()?;
         }
         Ok(())
@@ -288,11 +339,20 @@ pub fn initialize(allow_move: bool) -> Result<File> {
         .open(b.join(".profile.lock"))?;
     lock.try_lock_shared()
         .context("Profile migration in progress")?;
-    let moving = allow_move && load(&b)?.pending.is_some();
+    let mut moving = allow_move && load(&b)?.pending.is_some();
     if moving {
         lock.unlock()?;
-        lock.try_lock()
-            .context("Close other Zalux instances and retry")?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // A live profile still owns this root. Keep pending intact for
+                // the next cold launch and allow activation/IPC in the meantime.
+                lock.try_lock_shared()
+                    .context("Profile migration in progress")?;
+                moving = false;
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
     }
     let mut loc = load(&b)?;
     let mut root = loc.active.clone().unwrap_or_else(|| b.clone());
@@ -334,15 +394,18 @@ pub fn initialize(allow_move: bool) -> Result<File> {
 
 #[cfg(target_os = "macos")]
 fn macos_app_bundle(exe: &Path) -> Option<PathBuf> {
-    exe.ancestors().find(|p| {
-        p.extension().is_some_and(|ext| ext == "app") && p.join("Contents/MacOS").is_dir()
-    }).map(Path::to_path_buf)
+    exe.ancestors()
+        .find(|p| {
+            p.extension().is_some_and(|ext| ext == "app") && p.join("Contents/MacOS").is_dir()
+        })
+        .map(Path::to_path_buf)
 }
 
 /// Spawn a detached helper that waits for the current PID to exit (releasing
 /// single-instance and `.profile.lock` handles) before launching the new process.
 pub fn spawn_relaunch_after_exit() -> Result<()> {
     use std::process::{Command, Stdio};
+    let profile = zalo_app::profile::active_profile_id();
     let pid = std::process::id().to_string();
     let exe = std::env::current_exe()?;
 
@@ -352,11 +415,12 @@ pub fn spawn_relaunch_after_exit() -> Result<()> {
             Command::new("/bin/sh")
                 .args([
                     "-c",
-                    r#"pid=$1; app=$2; i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; open -n "$app""#,
+                    r#"pid=$1; app=$2; i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; open -n "$app" --args --profile "$3""#,
                     "--",
                     &pid,
                 ])
                 .arg(app_bundle)
+                .arg(profile)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -365,11 +429,12 @@ pub fn spawn_relaunch_after_exit() -> Result<()> {
             Command::new("/bin/sh")
                 .args([
                     "-c",
-                    r#"pid=$1; exe=$2; i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; exec "$exe""#,
+                    r#"pid=$1; exe=$2; i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; exec "$exe" --profile "$3""#,
                     "--",
                     &pid,
                 ])
                 .arg(exe)
+                .arg(profile)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -387,11 +452,12 @@ pub fn spawn_relaunch_after_exit() -> Result<()> {
         Command::new("/bin/sh")
             .args([
                 "-c",
-                r#"pid=$1; exe=$2; i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; exec "$exe""#,
+                r#"pid=$1; exe=$2; i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; exec "$exe" --profile "$3""#,
                 "--",
                 &pid,
             ])
             .arg(launch_path)
+                .arg(profile)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -406,13 +472,14 @@ pub fn spawn_relaunch_after_exit() -> Result<()> {
             .creation_flags(0x0800_0000)
             .env("ZALUX_RESTART_PID", &pid)
             .env("ZALUX_RESTART_EXE", &exe)
+            .env("ZALUX_RESTART_PROFILE", profile)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                "Wait-Process -Id ([int]$env:ZALUX_RESTART_PID) -ErrorAction SilentlyContinue; Start-Process -FilePath $env:ZALUX_RESTART_EXE",
+                "Wait-Process -Id ([int]$env:ZALUX_RESTART_PID) -ErrorAction SilentlyContinue; Start-Process -FilePath $env:ZALUX_RESTART_EXE -ArgumentList @('--profile', $env:ZALUX_RESTART_PROFILE)",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -450,6 +517,32 @@ fn available_space(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn secondary_profile_paths_are_rebased() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("old");
+        let target = tmp.path().join("new");
+        let account = Path::new("profiles/work/accounts/11");
+        let db = account.join("zalo-lite.db");
+        let (id, rel) = profile_path(&db);
+        assert_eq!(id, "work");
+        assert_eq!(db_uid(rel), Some("11"));
+        fs::create_dir_all(src.join(account)).unwrap();
+        let saved = account.join("saved_files.json");
+        atomic_json(
+            &src.join(&saved),
+            &serde_json::json!({"file": src.join(account)}),
+        )
+        .unwrap();
+        migrate(&src, &target, "example").unwrap();
+        let json: serde_json::Value =
+            serde_json::from_reader(File::open(target.join(saved)).unwrap()).unwrap();
+        assert_eq!(
+            json["file"],
+            target.join(account).to_string_lossy().as_ref()
+        );
+    }
+
     #[test]
     fn move_keeps_source_and_external_paths() {
         let temp = tempfile::tempdir().unwrap();

@@ -289,7 +289,7 @@ pub fn open_rich_link(
         });
         return;
     }
-    crate::app::open_external(u);
+    crate::app::social_actions::open_link(store, u, cx);
 }
 
 // ---------------------------------------------------------------------------
@@ -2203,6 +2203,7 @@ pub fn render_link_preview_card(
         t(lang, "Mở liên kết", "Open link")
     };
     let open_url = url.to_string();
+    let st_link = store.clone();
     let seed = seed_hash(url);
 
     // UI chuẩn chat.zalo.me (khớp ảnh mẫu người dùng gửi):
@@ -2221,7 +2222,7 @@ pub fn render_link_preview_card(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            crate::app::open_external(&open_url);
+            crate::app::social_actions::open_link(&st_link, &open_url, cx);
         })
         .flex()
         .flex_col()

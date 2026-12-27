@@ -496,17 +496,33 @@ impl VideoCapture {
         mirror: bool,
         bg: Option<crate::bg_effect::WebcamBackgroundConfig>,
     ) -> Result<Self, VideoError> {
+        Self::start_realtime_with_effects_report(device, width, height, fps, filter, mirror, bg)
+            .map(|(capture, _)| capture)
+    }
+
+    pub fn start_realtime_with_effects_report(
+        device: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        filter: WebcamFilter,
+        mirror: bool,
+        bg: Option<crate::bg_effect::WebcamBackgroundConfig>,
+    ) -> Result<(Self, Option<String>), VideoError> {
+        let mut bg_fallback_reason: Option<String> = None;
         if let Some(bg_cfg) = bg.filter(|c| c.mode.needs_segmentation()) {
             match crate::bg_effect::BackgroundProcessor::from_config(&bg_cfg, width, height) {
                 Ok(bg_proc) => {
                     return Self::start_realtime_with_bg_processor(
                         device, width, height, fps, filter, mirror, bg_proc,
-                    );
+                    )
+                    .map(|capture| (capture, None));
                 }
                 Err(e) => {
                     eprintln!(
                         "[zalo-media] không nạp được tách nền webcam ({e}), fallback camera thường"
                     );
+                    bg_fallback_reason = Some(e);
                 }
             }
         }
@@ -707,7 +723,7 @@ impl VideoCapture {
                 let _ = tx.send(nal);
             }
         });
-        Ok(Self { nals: rx, stop, child, child_aux })
+        Ok((Self { nals: rx, stop, child, child_aux }, bg_fallback_reason))
     }
 
     /// Đường ống 2 bước khi bật tách nền AI trong cuộc gọi:

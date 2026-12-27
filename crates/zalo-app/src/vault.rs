@@ -23,12 +23,48 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-#[cfg(not(test))]
-const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
-#[cfg(not(test))]
-const MASTER_KEY_USER: &str = "master_key_v1";
+const KEYRING_SERVICE_BASE: &str = "me.zalo.lite.unofficial";
+const MASTER_KEY_USER_BASE: &str = "master_key_v1";
 const HKDF_SALT: &[u8] = b"zalux-r-vault-v1";
 const ARGON2_PREFIX: &str = "argon2id$";
+
+/// Namespace dịch vụ OS Keyring tách riêng theo từng hồ sơ:
+/// - `"default"` giữ nguyên `"me.zalo.lite.unofficial"` (tương thích ngược 100%).
+/// - Hồ sơ phụ dùng `"me.zalo.lite.unofficial.profile.<id>"`.
+pub fn keyring_service_for_profile(profile_id: &str) -> String {
+    let clean = profile_id.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case(crate::profile::DEFAULT_PROFILE_ID) {
+        KEYRING_SERVICE_BASE.to_string()
+    } else {
+        format!("{KEYRING_SERVICE_BASE}.profile.{clean}")
+    }
+}
+
+/// Tên khoá `master_key` trong OS Keyring tách riêng theo từng hồ sơ.
+pub fn master_key_user_for_profile(profile_id: &str) -> String {
+    let clean = profile_id.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case(crate::profile::DEFAULT_PROFILE_ID) {
+        MASTER_KEY_USER_BASE.to_string()
+    } else {
+        format!("{MASTER_KEY_USER_BASE}.{clean}")
+    }
+}
+
+/// Xoá `master_key` trong OS Keyring của một hồ sơ phụ khi người dùng xoá hồ sơ đó.
+pub fn delete_profile_master_key(profile_id: &str) {
+    let clean = profile_id.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case(crate::profile::DEFAULT_PROFILE_ID) {
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        let service = keyring_service_for_profile(clean);
+        let user = master_key_user_for_profile(clean);
+        if let Ok(entry) = keyring::Entry::new(&service, &user) {
+            let _ = entry.delete_credential();
+        }
+    }
+}
 
 #[cfg(not(test))]
 static WARNED_VAULT: AtomicBool = AtomicBool::new(false);
@@ -127,7 +163,7 @@ pub fn decode_hex(hex: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     let bytes = s.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
@@ -190,8 +226,10 @@ pub fn try_load_or_create_master_key() -> Result<[u8; 32], String> {
                 return Ok(k);
             }
         }
-        let entry =
-            keyring::Entry::new(KEYRING_SERVICE, MASTER_KEY_USER).map_err(|e| e.to_string())?;
+        let profile_id = crate::profile::active_profile_id();
+        let service = keyring_service_for_profile(profile_id);
+        let user = master_key_user_for_profile(profile_id);
+        let entry = keyring::Entry::new(&service, &user).map_err(|e| e.to_string())?;
         let key = load_or_create_master_key_with(
             || match entry.get_password() {
                 Ok(hex) => Ok(Some(hex)),
@@ -243,6 +281,23 @@ pub fn derive_db_key_hex(master: &[u8; 32], uid: &str) -> String {
     let info = format!("db-v1:{}", uid.trim());
     let sub = derive_subkey(master, info.as_bytes());
     encode_hex(&sub)
+}
+
+/// Relocation runs before choosing the active profile. Never create a key or
+/// populate the active session cache while checking another profile's database.
+pub(crate) fn relocation_key(profile: &str, uid: &str) -> Option<String> {
+    if cfg!(test) || DISABLE_OS_KEYRING.load(Ordering::Acquire)
+        || std::env::var_os("ZALUX_TEST_NO_KEYRING").is_some()
+    {
+        return None;
+    }
+    let clean = crate::profile::validate_profile_id(profile).ok()?;
+    let entry = keyring::Entry::new(
+        &keyring_service_for_profile(&clean),
+        &master_key_user_for_profile(&clean),
+    ).ok()?;
+    let master: [u8; 32] = decode_hex(&entry.get_password().ok()?)?.try_into().ok()?;
+    Some(derive_db_key_hex(&master, uid))
 }
 
 /// Lấy khoá SQLCipher 64-hex hiện hành cho tài khoản `uid` từ OS Keyring (nếu khả dụng).
@@ -512,7 +567,7 @@ pub fn set_dir_mode_0700(path: &Path) {
 /// Siết quyền thư mục dữ liệu gốc, thư mục con, tệp log và xoá tệp cookie dạng rõ từ bản cũ nếu còn trên đĩa.
 pub fn harden_data_dir(data_dir: &Path) {
     set_dir_mode_0700(data_dir);
-    for sub in ["accounts", "thumbs", "rich-cache", "downloads", "paste"] {
+    for sub in ["accounts", "thumbs", "rich-cache", "downloads", "paste", "profiles", "runtime"] {
         set_dir_mode_0700(&data_dir.join(sub));
     }
     for fname in [
@@ -688,6 +743,32 @@ mod tests {
         assert!(
             decrypt_ai_api_key_with(&master, "sk-plaintext").is_err(),
             "unencrypted prefix must be rejected"
+        );
+    }
+
+    #[test]
+    fn keyring_namespace_is_isolated_per_profile_and_preserves_default() {
+        assert_eq!(keyring_service_for_profile("default"), "me.zalo.lite.unofficial");
+        assert_eq!(master_key_user_for_profile("default"), "master_key_v1");
+        // Không phân biệt hoa thường với hồ sơ mặc định (Wave B1 LOW-04).
+        assert_eq!(keyring_service_for_profile("DEFAULT"), "me.zalo.lite.unofficial");
+        assert_eq!(keyring_service_for_profile("Default"), "me.zalo.lite.unofficial");
+        assert_eq!(master_key_user_for_profile("DEFAULT"), "master_key_v1");
+        assert_eq!(master_key_user_for_profile("DeFaUlT"), "master_key_v1");
+
+        assert_eq!(
+            keyring_service_for_profile("profile-2"),
+            "me.zalo.lite.unofficial.profile.profile-2"
+        );
+        assert_eq!(master_key_user_for_profile("profile-2"), "master_key_v1.profile-2");
+
+        assert_ne!(
+            keyring_service_for_profile("profile-2"),
+            keyring_service_for_profile("profile-3")
+        );
+        assert_ne!(
+            master_key_user_for_profile("profile-2"),
+            master_key_user_for_profile("profile-3")
         );
     }
 }

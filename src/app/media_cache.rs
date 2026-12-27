@@ -9,7 +9,7 @@
 //! Có khử trùng inflight (waiter fan-out) và backoff lỗi hợp lý, không chặn luồng UI GPUI.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
@@ -19,17 +19,17 @@ use smallvec::SmallVec;
 
 use crate::api;
 
-const MAX_AVATAR_ENTRIES: usize = 1024;
-const MAX_AVATAR_BYTES: usize = 64 * 1024 * 1024; // 64 MB (~1024 avatar/thumb ≤160px nóng 0ms, tránh thrash/flicker khi mở nhiều nhóm lớn)
-const MAX_MEDIA_ENTRIES: usize = 128;
-const MAX_MEDIA_BYTES: usize = 48 * 1024 * 1024; // 48 MB (ảnh chat + lưới GIF thumb không tự đuổi)
-const MAX_LIGHTBOX_ENTRIES: usize = 3;
-const MAX_LIGHTBOX_BYTES: usize = 48 * 1024 * 1024; // 48 MB (đúng 3 ảnh: hiện tại ± 1)
-const MAX_EMOJI_ENTRIES: usize = 2400;
-const MAX_EMOJI_BYTES: usize = 24 * 1024 * 1024; // 24 MB (đủ trọn ~1.800 ô emoji Zalo + Noto 48px = ~16.5 MB, tránh LRU thrashing)
+const MAX_AVATAR_ENTRIES: usize = 512;
+const MAX_AVATAR_BYTES: usize = 24 * 1024 * 1024; // 24 MB (Wave A: hạ trần đỉnh RAM/VRAM, LRU nóng vẫn mở tức thì)
+const MAX_MEDIA_ENTRIES: usize = 64;
+const MAX_MEDIA_BYTES: usize = 24 * 1024 * 1024; // 24 MB (ảnh chat + lưới GIF thumb)
+const MAX_LIGHTBOX_ENTRIES: usize = 2;
+const MAX_LIGHTBOX_BYTES: usize = 32 * 1024 * 1024; // 32 MB (ảnh hiện tại + ảnh kề)
+const MAX_EMOJI_ENTRIES: usize = 1600;
+const MAX_EMOJI_BYTES: usize = 12 * 1024 * 1024; // 12 MB (byte-cap là chốt chính; entries giữ trần phụ)
 const MAX_CONCURRENT_EMOJI_DECODES: usize = 6;
-const MAX_STICKER_ENTRIES: usize = 40;
-const MAX_STICKER_BYTES: usize = 24 * 1024 * 1024; // 24 MB sticker động/tĩnh
+const MAX_STICKER_ENTRIES: usize = 24;
+const MAX_STICKER_BYTES: usize = 12 * 1024 * 1024; // 12 MB sticker động/tĩnh
 const FAIL_BACKOFF_SECS: u64 = 10;
 
 /// Dữ liệu khung hình giải mã sẵn cho sticker (tĩnh = 1 khung, động sprite/GIF = N khung)
@@ -259,6 +259,15 @@ pub fn queue_drop_image(img: Arc<RenderImage>) {
     }
 }
 
+/// `true` khi còn ảnh/khung hình đang chờ `flush_dropped_images` xả khỏi GPU
+/// Texture Atlas (để app-level drain biết khi cửa sổ không còn render).
+pub fn has_pending_drops() -> bool {
+    PENDING_DROPS
+        .get()
+        .and_then(|q| q.lock().ok().map(|g| !g.is_empty()))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 pub(crate) fn pending_drop_count() -> usize {
     PENDING_DROPS
@@ -324,6 +333,64 @@ pub fn flush_dropped_images_in_window(window: &mut gpui::Window, cx: &mut gpui::
     flush_dropped_images_inner(Some(window), cx)
 }
 
+/// Cấu hình mimalloc đúng 1 lần, gọi ngay đầu `main()` trước khi khởi tạo
+/// runtime/thread: `mi_option_purge_delay = 50` ms và `mi_option_allow_thp = 0`.
+/// Số enum đã kiểm chứng theo header mimalloc v3 của `libmimalloc-sys` 0.1.49
+/// trong `Cargo.lock` (`mi_option_show_errors = 0` … `mi_option_purge_delay = 15`,
+/// `mi_option_allow_thp = 43`, `_mi_option_last = 47` — khớp hằng số đã xuất bản
+/// trong `libmimalloc-sys/extended.rs`); feature biên dịch `no_thp` là chốt THP
+/// chính, `mi_option_set` ở đây chỉ là chốt dự phòng runtime + purge_delay.
+pub fn configure_allocator_options() {
+    static CONFIGURED: AtomicBool = AtomicBool::new(false);
+    if CONFIGURED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+    const MI_OPTION_ALLOW_THP: std::ffi::c_int = 43;
+    unsafe {
+        extern "C" {
+            fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+        }
+        mi_option_set(MI_OPTION_PURGE_DELAY, 50);
+        mi_option_set(MI_OPTION_ALLOW_THP, 0);
+    }
+}
+
+/// Buộc thu gom heap của luồng hiện tại (luồng UI chính khi đóng Lightbox / ẩn Tray).
+pub fn collect_current_thread_force() {
+    unsafe {
+        extern "C" {
+            fn mi_collect(force: bool);
+        }
+        mi_collect(true);
+    }
+}
+
+/// Trả trang RAM rảnh trên mọi pool của mimalloc về OS: 4 task song song trên
+/// `tokio_rt()` (barrier 4 worker để mỗi luồng thật sự chạy `mi_collect(true)`)
+/// + 1 `spawn_blocking` quét blocking pool và `malloc_trim(0)` (Linux/GNU).
+pub async fn purge_allocator_all_pools_async() {
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let mut handles = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let barrier = Arc::clone(&barrier);
+        handles.push(crate::app::tokio_rt().spawn(async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                barrier.wait(),
+            )
+            .await;
+            collect_current_thread_force();
+        }));
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+    let _ = crate::app::tokio_rt()
+        .spawn_blocking(purge_allocator_memory)
+        .await;
+}
+
 fn collect_ui_thread_soft() {
     unsafe {
         extern "C" {
@@ -341,7 +408,7 @@ fn schedule_background_purge() {
         return;
     }
     super::spawn_bg(async move {
-        let _ = tokio::task::spawn_blocking(purge_allocator_memory).await;
+        purge_allocator_all_pools_async().await;
         BG_PURGE_INFLIGHT.store(false, Ordering::Release);
     });
 }
@@ -382,31 +449,31 @@ pub fn clear_lightbox_hd() {
 }
 
 /// Xả sạch ảnh HD Lightbox và hạ mềm phần cache media/filmstrip tích tụ sau khi đóng Lightbox:
-/// - Vô hiệu hoá mọi tác vụ tải HD in-flight (`LIGHTBOX_GEN`) để không chèn ngược 12–48 MB sau khi đã đóng.
-/// - Giữ lại ~24 MB ảnh chat nóng + ~28 MB avatar/thumb gần nhất để quay về cửa sổ chat 0ms không chớp.
+/// - Vô hiệu hoá mọi tác vụ tải HD in-flight (`LIGHTBOX_GEN`) để không chèn ngược ảnh sau khi đã đóng.
+/// - Giữ lại tối đa media `32 / 14 MB`, avatars `256 / 14 MB` gần nhất để quay về cửa sổ chat không chớp.
 pub fn release_after_lightbox() {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
-        g.media.evict_over_limit(48, 24 * 1024 * 1024, &mut dropped);
-        g.avatars.evict_over_limit(480, 28 * 1024 * 1024, &mut dropped);
+        g.media.evict_over_limit(32, 14 * 1024 * 1024, &mut dropped);
+        g.avatars.evict_over_limit(256, 14 * 1024 * 1024, &mut dropped);
     }
     enqueue_drops(dropped);
 }
 
-/// Thu gọn RAM có chọn lọc khi app ẩn xuống khay hệ thống lâu (> 45s):
-/// - Xả sạch ảnh HD Lightbox, cắt gọn sticker xuống 6 MB và ảnh chat xuống 12 MB
-/// - GIỮ NGUYÊN avatar (10 MB) + emoji + ~8–12 ảnh đang xem gần nhất để mở lại từ tray 0ms không chớp!
+/// Thu gọn RAM có chọn lọc khi app ẩn xuống khay hệ thống:
+/// - Xả sạch `lightbox_hd`/`hover_gif`, hạ media `10 / 4 MB`, avatars `120 / 6 MB`,
+///   stickers `6 / 2 MB`, emojis `160 / 2 MB`; phần nóng nhất đủ để mở lại không chớp.
 pub fn trim_for_tray() {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
-        g.media.evict_over_limit(18, 12 * 1024 * 1024, &mut dropped);
-        g.evict_stickers(12, 6 * 1024 * 1024, &mut dropped);
-        g.avatars.evict_over_limit(180, 10 * 1024 * 1024, &mut dropped);
-        g.emojis.evict_over_limit(320, 4 * 1024 * 1024, &mut dropped);
+        g.media.evict_over_limit(10, 4 * 1024 * 1024, &mut dropped);
+        g.evict_stickers(6, 2 * 1024 * 1024, &mut dropped);
+        g.avatars.evict_over_limit(120, 6 * 1024 * 1024, &mut dropped);
+        g.emojis.evict_over_limit(160, 2 * 1024 * 1024, &mut dropped);
         if let Some((_, sf)) = g.hover_gif.take() {
             dropped.extend(sf.frames.iter().cloned());
         }
@@ -1832,8 +1899,35 @@ mod tests {
         assert!(gen_after > gen_before);
         let g = cache().lock().unwrap();
         assert_eq!(g.lightbox_hd.entries.len(), 0);
-        assert!(g.media.cur_bytes <= 24 * 1024 * 1024 || g.media.entries.len() <= 1);
-        assert!(g.avatars.cur_bytes <= 28 * 1024 * 1024 || g.avatars.entries.len() <= 1);
+        assert!(g.media.entries.len() <= 32);
+        assert!(g.media.cur_bytes <= 14 * 1024 * 1024 || g.media.entries.len() <= 1);
+        assert!(g.avatars.entries.len() <= 256);
+        assert!(g.avatars.cur_bytes <= 14 * 1024 * 1024 || g.avatars.entries.len() <= 1);
+    }
+
+    #[test]
+    fn trim_for_tray_caps_pools_and_clears_lightbox_and_hover() {
+        trim_for_tray();
+        let g = cache().lock().unwrap();
+        assert_eq!(g.lightbox_hd.entries.len(), 0);
+        assert!(g.hover_gif.is_none());
+        assert!(g.media.entries.len() <= 10);
+        assert!(g.media.cur_bytes <= 4 * 1024 * 1024 || g.media.entries.len() <= 1);
+        assert!(g.avatars.entries.len() <= 120);
+        assert!(g.avatars.cur_bytes <= 6 * 1024 * 1024 || g.avatars.entries.len() <= 1);
+        assert!(g.stickers.len() <= 6);
+        assert!(g.stickers_bytes <= 2 * 1024 * 1024 || g.stickers.len() <= 1);
+        assert!(g.emojis.entries.len() <= 160);
+        assert!(g.emojis.cur_bytes <= 2 * 1024 * 1024 || g.emojis.entries.len() <= 1);
+    }
+
+    #[test]
+    fn has_pending_drops_reflects_queue() {
+        let before = pending_drop_count();
+        let img = render_image_from_rgba(2, 2, vec![0u8; 16]).expect("tiny image");
+        queue_drop_image(img);
+        assert!(has_pending_drops());
+        assert!(pending_drop_count() >= before + 1);
     }
 
     #[test]

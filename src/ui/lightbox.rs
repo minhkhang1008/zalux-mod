@@ -134,7 +134,6 @@ pub struct LightboxView {
     video_url: String,
     video_tick_running: bool,
     video_fullscreen: bool,
-    close_reclaim_seq: u64,
     cached_matched_msg_idx: Option<(String, Option<usize>)>,
     /// Ô nhập trả lời nhanh ngay trong lightbox (dùng chung luồng quote/gửi với khung chat).
     /// Composer thật dùng chung với khung chat chính (quote bar + ô nhập + nút gửi giống 100%).
@@ -154,6 +153,8 @@ pub struct LightboxView {
     /// Chuỗi debounce lưu hình học cửa sổ lightbox (mẫu như cửa sổ chính ở `ui/mod.rs`).
     geom_seq: u64,
     pending_geom: Option<(f32, f32, f32, f32, bool)>,
+    opened_at: std::time::Instant,
+    expect_maximized: bool,
     /// Các tin đã quote/trả lời ảnh hiện tại (tải từ DB khi chuyển slide).
     related: Vec<api::Message>,
     related_for: String,
@@ -191,6 +192,15 @@ pub struct LightboxView {
 impl Focusable for LightboxView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+impl Drop for LightboxView {
+    fn drop(&mut self) {
+        self.stop_video();
+        if let Some(img) = self.ocr_current_arc.take() {
+            media_cache::queue_drop_image(img);
+        }
     }
 }
 
@@ -300,6 +310,15 @@ impl LightboxView {
         // cửa sổ chính vào setting lightbox mỗi khi cửa sổ chính thay đổi kích thước.
         let bounds_sub = if separate_window {
             cx.observe_window_bounds(window, |this, window, cx| {
+            if window.is_maximized() {
+                this.expect_maximized = false;
+            }
+            if this.expect_maximized
+                && !window.is_maximized()
+                && this.opened_at.elapsed() < Duration::from_millis(1200)
+            {
+                return;
+            }
             if !this.store.read(cx).lightbox_in_window {
                 return;
             }
@@ -325,7 +344,18 @@ impl LightboxView {
                 let to_save = weak
                     .update(cx, |this, _cx| {
                         if this.geom_seq == seq {
-                            this.pending_geom.take()
+                            let geom = this.pending_geom.take();
+                            match geom {
+                                Some(g)
+                                    if this.expect_maximized
+                                        && !g.4
+                                        && this.opened_at.elapsed()
+                                            < Duration::from_millis(1200) =>
+                                {
+                                    None
+                                }
+                                other => other,
+                            }
                         } else {
                             None
                         }
@@ -333,10 +363,7 @@ impl LightboxView {
                     .ok()
                     .flatten();
                 if let Some((x, y, w, h, mx)) = to_save {
-                    let _ = crate::app::spawn_bg(async move {
-                        crate::api::save_lightbox_window_bounds(x, y, w, h, mx);
-                    })
-                    .await;
+                    crate::api::save_lightbox_window_bounds_async(x, y, w, h, mx);
                 }
             })
             .detach();
@@ -360,7 +387,6 @@ impl LightboxView {
             video_url: String::new(),
             video_tick_running: false,
             video_fullscreen: false,
-            close_reclaim_seq: 0,
             cached_matched_msg_idx: None,
             composer: None,
             picker: None,
@@ -371,6 +397,11 @@ impl LightboxView {
             reply_seen_key: String::new(),
             geom_seq: 0,
             pending_geom: None,
+            opened_at: std::time::Instant::now(),
+            expect_maximized: separate_window
+                && crate::api::lightbox_window_bounds()
+                    .map(|(_, _, _, _, m)| m)
+                    .unwrap_or(false),
             related: Vec::new(),
             related_for: String::new(),
             related_loading: false,
@@ -395,39 +426,6 @@ impl LightboxView {
             edge_bottom_h: 0.0,
             _subs: vec![sub, bounds_sub, ocr_sub],
         }
-    }
-
-    /// Xả RAM/VRAM 2 nhịp trễ sau khi đóng Lightbox:
-    /// - Nhịp 1 (~140ms): sau khi GPUI vẽ xong khung không còn Lightbox (`finish_frame` đã xoá texture
-    ///   khỏi `WgpuAtlas`), luồng `wgpu-atlas-reclaim` đã poll GPU và `ffmpeg` đã thoát + thả `scratch`.
-    /// - Nhịp 2 (+400ms): quét nốt phần driver/allocator hoàn trả muộn để đưa RSS về mức nền.
-    fn schedule_post_close_reclaim(&mut self, cx: &mut Context<Self>) {
-        self.close_reclaim_seq = self.close_reclaim_seq.wrapping_add(1);
-        let my_seq = self.close_reclaim_seq;
-        cx.spawn(async move |this, cx| {
-            for delay_ms in [140u64, 400u64] {
-                cx.background_executor()
-                    .timer(Duration::from_millis(delay_ms))
-                    .await;
-                let keep_going = this
-                    .update(cx, |view, cx| {
-                        if view.close_reclaim_seq != my_seq
-                            || view.was_open
-                            || view.store.read(cx).lightbox.is_some()
-                        {
-                            return false;
-                        }
-                        let _ = media_cache::flush_dropped_images(cx);
-                        media_cache::purge_allocator_memory();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     fn stop_video(&mut self) {
@@ -707,7 +705,6 @@ impl LightboxView {
         if clear_store_lightbox || was {
             media_cache::release_after_lightbox();
             let _ = media_cache::flush_dropped_images(cx);
-            self.schedule_post_close_reclaim(cx);
         }
     }
 

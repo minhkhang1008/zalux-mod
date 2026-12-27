@@ -276,6 +276,13 @@ pub fn resolve_cloud_id(store: &AppStore) -> Option<String> {
         .or_else(api::send2me_id)
 }
 
+/// Trả về `true` nếu `target_uid` trùng tài khoản đang đăng nhập (`my_uid`).
+pub fn is_self_uid(my_uid: &str, target_uid: &str) -> bool {
+    let me = my_uid.trim();
+    let tgt = target_uid.trim();
+    !me.is_empty() && me == tgt
+}
+
 pub fn is_weak_preview(s: &str) -> bool {
     matches!(s.trim(), "" | "[Tin nhắn]" | "Tin nhắn mới" | "[Cuộc gọi]")
 }
@@ -466,8 +473,27 @@ pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
             if !me.uid.is_empty() && s.my_uid.is_empty() {
                 s.my_uid = me.uid.clone();
             }
+            let sync_uid = if me.uid.is_empty() {
+                s.my_uid.clone()
+            } else {
+                me.uid.clone()
+            };
+            let sync_name = me.name.clone();
+            let sync_unread = s.unread_total();
+            let in_call = s.call_state.is_some() || s.group_call.is_some();
             s.me = me;
             cx.notify();
+            spawn_bg(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    system::profiles::sync_local_identity_and_status(
+                        &sync_uid,
+                        &sync_name,
+                        sync_unread,
+                        in_call,
+                    );
+                })
+                .await;
+            });
         });
     })
     .detach();
@@ -656,6 +682,24 @@ pub fn open_direct_chat_with_hint(
     cx: &mut App,
 ) {
     if tid.is_empty() {
+        return;
+    }
+    let (is_self, cloud_id, lang) = {
+        let s = store.read(cx);
+        (is_self_uid(&s.my_uid, &tid), resolve_cloud_id(s), s.lang())
+    };
+    if is_self {
+        if let Some(cid) = cloud_id {
+            store.update(cx, |s, cx| {
+                s.rail_tab = 0;
+                s.person_card = None;
+                cx.notify();
+            });
+            select_thread(store, cid, cx);
+            return;
+        }
+        let msg = i18n::t(lang, "Đây là tài khoản của bạn", "This is your account").to_string();
+        store.update(cx, |s, cx| s.show_toast(msg, true, cx));
         return;
     }
     let (needs_profile_fetch, sess_gen) = store.update(cx, |s, cx| {
@@ -1426,10 +1470,7 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         s.pinned_hidden = false;
         s.typing_until = 0;
         s.unread_below = 0;
-        s.chat_search_open = false;
-        s.chat_search_q.clear();
-        s.chat_search_hits.clear();
-        s.chat_search_idx = 0;
+        s.reset_chat_search();
         s.poll_modal_open = false;
         s.reminder_modal_open = false;
         s.todo_modal_open = false;
@@ -1555,6 +1596,12 @@ fn refresh_thread_receipts_bg(
     static LAST_POLL: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
     let now = std::time::Instant::now();
     if let Ok(mut map) = LAST_POLL.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if map.len() > 256 {
+            map.retain(|_, prev| now.duration_since(*prev) < std::time::Duration::from_secs(600));
+            if map.len() > 256 {
+                map.clear();
+            }
+        }
         if map
             .get(&tid)
             .is_some_and(|prev| now.duration_since(*prev) < std::time::Duration::from_secs(20))
@@ -1633,11 +1680,11 @@ fn remove_deleted_from_store(
     let before = s.messages.len();
     s.messages
         .retain(|m| !(gone_ids.contains(&m.id) || gone_cli_ids.contains(&m.cli_id)));
+    s.drop_forward_msgs(|m| gone_ids.contains(&m.id) || gone_cli_ids.contains(&m.cli_id));
     if s.messages.len() != before {
         // Vô hiệu các chỉ số `usize` phụ thuộc vị trí trong `s.messages` (như nhánh WS `delete`).
         s.selected_msgs.clear();
         clear_select_drag_state(s);
-        s.forward_for = None;
         s.hovered_msg_idx = None;
         s.msg_menu = None;
         s.react_for = None;
@@ -2020,10 +2067,7 @@ async fn load_chat_async_inner(
             }
         };
         s.unread_below = 0;
-        s.chat_search_open = false;
-        s.chat_search_q.clear();
-        s.chat_search_hits.clear();
-        s.chat_search_idx = 0;
+        s.reset_chat_search();
 
         let mut had_local = false;
         let was_empty = s.messages.is_empty();
@@ -5426,15 +5470,24 @@ pub fn forward_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         }
         indices.sort_unstable();
         indices.dedup();
-        s.forward_for = None;
-        s.forward_batch = Some(indices);
+        let mut msgs: Vec<api::Message> = indices.into_iter().filter_map(|i| msg_at(s, i)).collect();
+        if msgs.is_empty() {
+            return;
+        }
+        if msgs.len() == 1 {
+            s.forward_for = msgs.pop();
+            s.forward_batch = None;
+        } else {
+            s.forward_for = None;
+            s.forward_batch = Some(msgs);
+        }
         cx.notify();
     });
 }
 
 pub fn forward_batch_now(
     store: Entity<AppStore>,
-    indices: Vec<usize>,
+    msgs: Vec<api::Message>,
     targets: Vec<String>,
     note: String,
     cx: &mut App,
@@ -5447,19 +5500,10 @@ pub fn forward_batch_now(
         let Some(tid) = s.active.clone() else {
             return;
         };
-        if indices.is_empty() || targets.is_empty() {
+        if msgs.is_empty() || targets.is_empty() {
             return;
         }
-        let mut items = Vec::new();
-        for idx in indices {
-            let Some(m) = s.messages.get(idx) else {
-                continue;
-            };
-            items.push(build_forward_payload(m));
-        }
-        if items.is_empty() {
-            return;
-        }
+        let items: Vec<_> = msgs.iter().map(build_forward_payload).collect();
         (s.session_gen, tid, items)
     };
 
@@ -5933,7 +5977,7 @@ pub fn open_forward_for_media_item(
         s.forward_search.clear();
         if let Some(idx) = mem_idx {
             s.forward_media = None;
-            s.forward_for = Some(idx);
+            s.forward_for = msg_at(s, idx);
         } else {
             s.forward_for = None;
             s.forward_media = Some(crate::app::ForwardMediaTarget {
@@ -6116,8 +6160,8 @@ pub fn save_media_item_to_cloud_now(
     };
 
     // Đường chuẩn 1: tin nhắn gốc đang nằm trong `s.messages` → dùng thẳng `forward_many_now` giống chuột phải ở chat!
-    if let Some(idx) = mem_idx {
-        forward_many_now(store, idx, vec![cloud_id], String::new(), cx);
+    if let Some(m) = mem_idx.and_then(|i| msg_at(store.read(cx), i)) {
+        forward_many_now(store, m, vec![cloud_id], String::new(), cx);
         return;
     }
 
@@ -6309,7 +6353,7 @@ pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String,
 
 pub fn forward_many_now(
     store: Entity<AppStore>,
-    idx: usize,
+    m: api::Message,
     targets: Vec<String>,
     note: String,
     cx: &mut App,
@@ -6319,7 +6363,6 @@ pub fn forward_many_now(
         if !s.logged_in {
             return;
         }
-        let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
         };
@@ -6403,6 +6446,9 @@ pub fn forward_many_now(
                         return None;
                     }
                     s.forward_for = None;
+                    s.forward_batch = None;
+                    s.select_mode = false;
+                    s.selected_msgs.clear();
                     s.forward_search.clear();
                     let lang = s.lang();
                     let msg = if used_cloud_fallback {
@@ -7057,6 +7103,128 @@ pub fn clear_all_trashed_msgs_now(store: Entity<AppStore>, cx: &mut App) {
 // Tìm kiếm tin nhắn trong hội thoại & nhảy tới tin gốc
 // ---------------------------------------------------------------------------
 
+/// Loại nội dung hiệu lực của 1 tin cục bộ: ưu tiên `kind` thô trừ khi đó là
+/// loại chữ chung chung (`webchat`/rỗng), khi đó dùng loại đính kèm đã chuẩn hoá.
+fn local_effective_msg_type(m: &api::Message) -> String {
+    if !m.kind.trim().is_empty() && m.kind != "webchat" {
+        return m.kind.clone();
+    }
+    if let Some(att) = &m.attachment {
+        if !att.kind.trim().is_empty() {
+            return att.kind.clone();
+        }
+    }
+    m.kind.clone()
+}
+
+/// Kiểm tra thuần 1 tin trong RAM có khớp đủ từ khoá + bộ lọc tìm kiếm trong
+/// hội thoại (#210) hay không, để gộp vào kết quả tra DB mà không sót tin
+/// chưa kịp xuống SQLite. `sender`: `None` = mọi người, `"me"` = chính mình,
+/// còn lại là `uid` của thành viên (khớp `sender_uid` hoặc tên/uid trong `sender`).
+pub(crate) fn local_msg_matches_filter(
+    m: &api::Message,
+    q: &str,
+    kind: api::ChatSearchKind,
+    sender: Option<&str>,
+    from_ts: Option<i64>,
+) -> bool {
+    let qt = q.trim();
+    if !qt.is_empty()
+        && !zalo_app::db::fold_vi_diacritics(&m.text)
+            .contains(&zalo_app::db::fold_vi_diacritics(qt))
+    {
+        return false;
+    }
+    if kind != api::ChatSearchKind::All {
+        let att_kind = m
+            .attachment
+            .as_ref()
+            .map(|a| a.kind.as_str())
+            .unwrap_or_default();
+        if api::chat_search_kind_of(&m.kind, &m.text) != kind
+            && api::chat_search_kind_of(att_kind, &m.text) != kind
+            && api::chat_search_kind_of(&local_effective_msg_type(m), &m.text) != kind
+        {
+            return false;
+        }
+    }
+    if let Some(s) = sender {
+        let s = s.trim();
+        if s == "me" {
+            if !m.mine {
+                return false;
+            }
+        } else if m.mine || (m.sender_uid != s && m.sender != s) {
+            return false;
+        }
+    }
+    if let Some(from) = from_ts {
+        if m.ts < from {
+            return false;
+        }
+    }
+    true
+}
+
+/// `true` khi text chỉ là nhãn placeholder mặc định của Zalo (`[Ảnh]`, ...) —
+/// bản cục bộ của `is_placeholder_only_text` phía `zalo-app::db` (#210).
+fn local_is_placeholder_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    const PLACEHOLDERS: &[&str] = &[
+        "[ảnh]",
+        "[video]",
+        "[file]",
+        "[tệp]",
+        "[tin nhắn thoại]",
+        "[voice]",
+        "[sticker]",
+        "[hình ảnh]",
+        "[liên kết]",
+        "[photo]",
+        "[image]",
+        "[link]",
+        "[audio]",
+        "[voice message]",
+        "[document]",
+        "[tài liệu]",
+    ];
+    PLACEHOLDERS.contains(&t.to_lowercase().as_str())
+}
+
+/// Ngữ cảnh tin chữ liền trước 1 tin trong `local_msgs` (gần nhất trước `idx`,
+/// bỏ qua placeholder), format `"{sender}: {snippet}"` cắt 88 ký tự (#210).
+fn local_search_context_prev(msgs: &[api::Message], idx: usize) -> String {
+    for cand in msgs[..idx.min(msgs.len())].iter().rev() {
+        if matches!(cand.kind.as_str(), "chat.delete" | "chat.undo" | "recall") {
+            continue;
+        }
+        if local_is_placeholder_text(&cand.text) {
+            continue;
+        }
+        let snippet: String = cand
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(88)
+            .collect();
+        if snippet.is_empty() {
+            continue;
+        }
+        let who = cand.sender.trim();
+        return if who.is_empty() {
+            snippet
+        } else {
+            format!("{who}: {snippet}")
+        };
+    }
+    String::new()
+}
+
 pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
     let trimmed = q.trim().to_string();
     let prepared = store.update(cx, |s, cx| {
@@ -7064,20 +7232,33 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
             return None;
         }
         s.chat_search_q = q;
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && !s.chat_search_has_filters() {
             s.chat_search_hits.clear();
             s.chat_search_idx = 0;
+            s.chat_search_loading = false;
             cx.notify();
             return None;
         }
         let tid = s.active.clone()?;
+        s.chat_search_loading = true;
+        let kind = s.chat_search_kind;
+        let sender = s.chat_search_sender.clone();
+        let time = s.chat_search_time;
+        let from_ts = time.to_from_ts(now_ms());
         cx.notify();
-        Some((s.session_gen, s.jump_seq, tid, s.messages.clone()))
+        Some((
+            s.session_gen, s.jump_seq,
+            tid,
+            s.messages.clone(),
+            kind,
+            sender,
+            time,
+            from_ts,
+        ))
     });
-    let Some((sess_gen, jump_seq, tid, local_msgs)) = prepared else {
+    let Some((sess_gen, jump_seq, tid, local_msgs, kind, sender, time_range, from_ts)) = prepared else {
         return;
     };
-    let q_lower = trimmed.to_lowercase();
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         // Debounce 140ms tránh bắn truy vấn SQLite trên từng phím gõ khi tìm trong hội thoại.
@@ -7089,6 +7270,9 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
             s.logged_in
                 && s.session_gen == sess_gen
                 && s.chat_search_q.trim() == trimmed
+                && s.chat_search_kind == kind
+                && s.chat_search_sender == sender
+                && s.chat_search_time == time_range
                 && s.active.as_deref() == Some(tid.as_str())
         });
         if !still_same {
@@ -7096,10 +7280,18 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
         }
         let tid_bg = tid.clone();
         let trimmed_bg = trimmed.clone();
+        let sender_bg = sender.clone();
+        // Chỉ đổi bộ lọc (không gõ từ khoá): chỉ cập nhật danh sách kết quả,
+        // không tự nhảy tới tin đầu — người dùng tự bấm chọn tin muốn xem.
+        let jump_to_first = !trimmed.is_empty();
         let hits = spawn_bg(async move {
-            let mut hits = api::search_messages(Some(&tid_bg), &trimmed_bg, 60).await;
-            for m in local_msgs.iter().rev() {
-                if !m.text.to_lowercase().contains(&q_lower) {
+            let t0 = std::time::Instant::now();
+            let mut hits =
+                api::search_messages_filtered(&tid_bg, &trimmed_bg, kind, sender_bg.as_deref(), from_ts, None, 100)
+                    .await;
+            let db_count = hits.len();
+            for (rev_idx, m) in local_msgs.iter().rev().enumerate() {
+                if !local_msg_matches_filter(m, &trimmed_bg, kind, sender_bg.as_deref(), from_ts) {
                     continue;
                 }
                 let dup = hits.iter().any(|h| {
@@ -7108,6 +7300,44 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
                         || (h.ts == m.ts && h.text == m.text)
                 });
                 if !dup {
+                    // Điền preview media từ đính kèm đã parse sẵn + ngữ cảnh
+                    // tin chữ liền trước trong RAM (#210) giống nhánh DB.
+                    let (media_thumb, media_url, media_title, media_size, media_duration_ms) =
+                        match &m.attachment {
+                            Some(a) => {
+                                let title = if local_is_placeholder_text(&a.title) {
+                                    String::new()
+                                } else {
+                                    a.title.clone()
+                                };
+                                match a.kind.as_str() {
+                                    "voice" => (
+                                        String::new(),
+                                        if a.href.is_empty() { a.url.clone() } else { a.href.clone() },
+                                        String::new(),
+                                        0,
+                                        a.size.max(0) as u64,
+                                    ),
+                                    "file" => (
+                                        a.thumb.clone(),
+                                        if a.href.is_empty() { a.url.clone() } else { a.href.clone() },
+                                        title,
+                                        a.size.max(0) as u64,
+                                        0,
+                                    ),
+                                    "link" => (a.thumb.clone(), a.url.clone(), title, 0, 0),
+                                    _ => (
+                                        if a.thumb.is_empty() { a.url.clone() } else { a.thumb.clone() },
+                                        if a.href.is_empty() { a.url.clone() } else { a.href.clone() },
+                                        title,
+                                        0,
+                                        0,
+                                    ),
+                                }
+                            }
+                            None => (String::new(), String::new(), String::new(), 0, 0),
+                        };
+                    let orig_idx = local_msgs.len().saturating_sub(1 + rev_idx);
                     hits.push(api::SearchHit {
                         thread_id: tid_bg.clone(),
                         msg_id: m.id.clone(),
@@ -7116,10 +7346,28 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
                         text: m.text.clone(),
                         ts: m.ts,
                         mine: m.mine,
+                        msg_type: local_effective_msg_type(m),
+                        media_thumb,
+                        media_url,
+                        media_title,
+                        media_size,
+                        media_duration_ms,
+                        context_prev: local_search_context_prev(&local_msgs, orig_idx),
                     });
                 }
             }
             hits.sort_by(|a, b| b.ts.cmp(&a.ts));
+            hits.truncate(200);
+            tracing::debug!(
+                "[search] chat search q_len={} kind={:?} has_sender={} time={:?} db={} total={} elapsed_ms={}",
+                trimmed_bg.chars().count(),
+                kind,
+                sender_bg.is_some(),
+                time_range,
+                db_count,
+                hits.len(),
+                t0.elapsed().as_millis()
+            );
             hits
         })
         .await
@@ -7130,11 +7378,19 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
                 || s.session_gen != sess_gen
                 || s.jump_seq != jump_seq
                 || s.chat_search_q.trim() != trimmed
+                || s.chat_search_kind != kind
+                || s.chat_search_sender != sender
+                || s.chat_search_time != time_range
                 || s.active.as_deref() != Some(tid.as_str())
             {
                 return None;
             }
-            let first = hits.first().cloned();
+            let first = if jump_to_first {
+                hits.first().cloned()
+            } else {
+                None
+            };
+            s.chat_search_loading = false;
             s.chat_search_hits = hits;
             s.chat_search_idx = 0;
             cx.notify();
@@ -7145,6 +7401,45 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Áp bộ lọc tìm kiếm trong hội thoại mới rồi chạy lại tìm kiếm ngay với từ
+/// khoá hiện tại (kể cả khi từ khoá rỗng) (#210).
+pub fn apply_chat_search_filter(
+    store: Entity<AppStore>,
+    kind: api::ChatSearchKind,
+    sender: Option<String>,
+    time: api::ChatSearchTimeRange,
+    cx: &mut App,
+) {
+    let q = store.update(cx, |s, cx| {
+        s.chat_search_kind = kind;
+        s.chat_search_sender = sender;
+        s.chat_search_time = time;
+        s.chat_search_open = true;
+        cx.notify();
+        s.chat_search_q.clone()
+    });
+    if !store.read(cx).logged_in {
+        return;
+    }
+    run_chat_search(store, q, cx);
+}
+
+/// Xoá cả 3 bộ lọc tìm kiếm trong hội thoại về mặc định rồi chạy lại tìm kiếm
+/// với từ khoá hiện tại trong 1 thao tác (#210).
+pub fn clear_chat_search_filters(store: Entity<AppStore>, cx: &mut App) {
+    let q = store.update(cx, |s, cx| {
+        s.chat_search_kind = api::ChatSearchKind::All;
+        s.chat_search_sender = None;
+        s.chat_search_time = api::ChatSearchTimeRange::Any;
+        cx.notify();
+        s.chat_search_q.clone()
+    });
+    if !store.read(cx).logged_in {
+        return;
+    }
+    run_chat_search(store, q, cx);
 }
 
 /// Chỉ số kết quả tìm kiếm kế tiếp với wrap-around; `None` khi chưa có kết quả.
@@ -9400,6 +9695,46 @@ mod multi_select_range_tests {
         shift_selection_indices(&mut indices, 50);
         assert_eq!(indices, vec![50, 53, 171]);
     }
+
+    #[test]
+    fn forward_dialog_keeps_picked_messages_when_list_changes() {
+        let msg = |id: &str| api::Message {
+            id: id.into(),
+            ..Default::default()
+        };
+        let delete = |s: &mut AppStore, ids: &[&str]| {
+            let gone: HashSet<String> = ids.iter().map(|id| id.to_string()).collect();
+            remove_deleted_from_store(s, &gone, &HashSet::new());
+        };
+        let picked = |s: &AppStore| -> Vec<String> {
+            s.forward_msgs().iter().map(|m| m.id.clone()).collect()
+        };
+
+        let mut s = AppStore::new();
+        s.messages = vec![msg("text"), msg("a"), msg("b"), msg("c")];
+        s.forward_batch = Some(s.messages[1..].to_vec());
+
+        // Tin phía trên cụm ảnh bị xoá: vẫn gửi đúng các ảnh đã chọn.
+        delete(&mut s, &["text"]);
+        assert_eq!(picked(&s), ["a", "b", "c"]);
+
+        // Ảnh trong cụm bị xoá thì bỏ ra, không lấy tin khác thế chỗ; hết ảnh thì đóng hộp thoại.
+        s.messages.push(msg("d"));
+        delete(&mut s, &["b"]);
+        assert_eq!(picked(&s), ["a", "c"]);
+        delete(&mut s, &["c"]);
+        assert_eq!(picked(&s), ["a"]);
+        delete(&mut s, &["a"]);
+        assert!(s.forward_batch.is_none() && s.forward_for.is_none());
+
+        // Chuyển tiếp một tin đơn lẻ.
+        s.messages.insert(0, msg("e"));
+        s.forward_for = s.messages.last().cloned();
+        delete(&mut s, &["e"]);
+        assert_eq!(picked(&s), ["d"]);
+        delete(&mut s, &["d"]);
+        assert!(s.forward_for.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -9793,6 +10128,36 @@ mod mention_tests {
         assert_eq!(t2.name, "Tấn Đạt Premium Ai");
         assert_eq!(t2.avatar, "https://example.com/dat.jpg");
     }
+
+    #[test]
+    fn is_self_uid_matches_trimmed_same_and_rejects_empty_or_other() {
+        use super::is_self_uid;
+        assert!(is_self_uid("123", "123"));
+        assert!(is_self_uid(" 123 ", "123"));
+        assert!(is_self_uid("123", " 123"));
+        assert!(!is_self_uid("123", "456"));
+        assert!(!is_self_uid("", ""));
+        assert!(!is_self_uid("", "123"));
+        assert!(!is_self_uid("123", ""));
+    }
+
+    #[test]
+    fn self_guard_decision_does_not_create_placeholder_thread() {
+        use super::{ensure_direct_thread_placeholder, is_self_uid};
+        use crate::app::AppStore;
+
+        let mut store = AppStore::new();
+        store.my_uid = "999".to_string();
+        let tid = "999";
+        // Quyết định guard (như trong open_direct_chat_with_hint): self -> không gọi placeholder.
+        let is_self = is_self_uid(&store.my_uid, tid);
+        assert!(is_self);
+        if !is_self {
+            ensure_direct_thread_placeholder(&mut store, tid, None, None);
+        }
+        assert!(store.threads.iter().all(|t| t.id != tid));
+        assert!(super::resolve_cloud_id(&store).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -9951,7 +10316,8 @@ mod wire_chunk_tests {
 
 #[cfg(test)]
 mod search_index_tests {
-    use super::next_search_index;
+    use super::{local_msg_matches_filter, local_search_context_prev, next_search_index};
+    use crate::api::{ChatSearchKind, Message};
 
     #[test]
     fn next_search_index_wraps_around() {
@@ -9961,6 +10327,148 @@ mod search_index_tests {
         assert_eq!(next_search_index(0, 3, -1), Some(2));
         assert_eq!(next_search_index(0, 1, 1), Some(0));
         assert_eq!(next_search_index(1, 4, -1), Some(0));
+    }
+
+    fn msg(text: &str, kind: &str, mine: bool, sender_uid: &str, ts: i64) -> Message {
+        Message {
+            text: text.into(),
+            kind: kind.into(),
+            mine,
+            sender_uid: sender_uid.into(),
+            sender: if mine { String::new() } else { "An".into() },
+            ts,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_msg_matches_filter_combines_query_kind_sender_and_time() {
+        let file = msg("bao cao.pdf", "share.file", false, "222", 5000);
+        let photo = msg("bao cao anh", "chat.photo.msg", false, "222", 5000);
+        let mine_file = msg("bao cao.pdf", "share.file", true, "", 5000);
+        let old_file = msg("bao cao.pdf", "share.file", false, "222", 1000);
+
+        // Đủ cả query + kind + sender + mốc thời gian mới khớp.
+        assert!(local_msg_matches_filter(
+            &file,
+            "bao cao",
+            ChatSearchKind::File,
+            Some("222"),
+            Some(2000)
+        ));
+        assert!(!local_msg_matches_filter(
+            &photo,
+            "bao cao",
+            ChatSearchKind::File,
+            Some("222"),
+            Some(2000)
+        ));
+        assert!(!local_msg_matches_filter(
+            &mine_file,
+            "bao cao",
+            ChatSearchKind::File,
+            Some("222"),
+            Some(2000)
+        ));
+        assert!(!local_msg_matches_filter(
+            &old_file,
+            "bao cao",
+            ChatSearchKind::File,
+            Some("222"),
+            Some(2000)
+        ));
+        assert!(!local_msg_matches_filter(
+            &file,
+            "khong co",
+            ChatSearchKind::File,
+            Some("222"),
+            Some(2000)
+        ));
+        // "me" so khớp tin của mình; lọc thuần không query vẫn khớp theo kind.
+        assert!(local_msg_matches_filter(
+            &mine_file,
+            "",
+            ChatSearchKind::File,
+            Some("me"),
+            None
+        ));
+        assert!(local_msg_matches_filter(
+            &photo,
+            "",
+            ChatSearchKind::Photo,
+            None,
+            None
+        ));
+        // Link suy từ URL trong nội dung chữ.
+        let link = msg("xem https://a.b/c", "webchat", false, "222", 5000);
+        assert!(local_msg_matches_filter(
+            &link,
+            "",
+            ChatSearchKind::Link,
+            Some("222"),
+            None
+        ));
+    }
+
+    #[test]
+    fn local_msg_matches_filter_folds_vietnamese_diacritics_like_sqlite() {
+        let hoa_don = msg("Hóa đơn tháng 12", "webchat", false, "222", 5000);
+        assert!(local_msg_matches_filter(
+            &hoa_don,
+            "hoa don",
+            ChatSearchKind::All,
+            None,
+            None
+        ));
+        let plain = msg("hoa don thang 12", "webchat", false, "222", 5000);
+        assert!(local_msg_matches_filter(
+            &plain,
+            "Hóa Đơn",
+            ChatSearchKind::All,
+            None,
+            None
+        ));
+        assert!(!local_msg_matches_filter(
+            &hoa_don,
+            "hoa hong",
+            ChatSearchKind::All,
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn local_search_context_prev_skips_undone_and_recalled() {
+        let msgs = vec![
+            msg("tin đầu thật", "webchat", false, "111", 1000),
+            msg("nội dung đã thu hồi 1", "recall", false, "111", 2000),
+            msg("nội dung đã thu hồi 2", "chat.undo", false, "111", 3000),
+            msg("tin gốc", "webchat", false, "111", 4000),
+        ];
+        assert_eq!(local_search_context_prev(&msgs, 3), "An: tin đầu thật");
+        // Trước tin `recall` (idx=1) vẫn là tin đầu; khi chỉ có tin bị bỏ qua phía trước -> rỗng.
+        assert_eq!(local_search_context_prev(&msgs, 1), "An: tin đầu thật");
+        let only_recalled = vec![
+            msg("đã thu hồi", "chat.undo", false, "111", 1000),
+            msg("tin gốc", "webchat", false, "111", 2000),
+        ];
+        assert_eq!(local_search_context_prev(&only_recalled, 1), "");
+    }
+
+    #[test]
+    fn uppercase_url_classifies_as_link_in_local_filter() {
+        let link = msg("vào HTTPS://ZALO.ME/G/ABC", "webchat", false, "222", 5000);
+        assert_eq!(
+            crate::api::chat_search_kind_of(&link.kind, &link.text),
+            ChatSearchKind::Link
+        );
+        assert!(local_msg_matches_filter(
+            &link,
+            "",
+            ChatSearchKind::Link,
+            None,
+            None
+        ));
     }
 }
 

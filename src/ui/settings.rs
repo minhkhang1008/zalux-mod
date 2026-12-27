@@ -1331,11 +1331,7 @@ impl SettingsModalView {
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&ai_search, window, |_, _, _: &InputEvent, _, cx| cx.notify()));
         subs.push(cx.observe(&store, |this, store, cx| {
-            let stop_audio_tests = {
-                let s = store.read(cx);
-                !s.settings_open || s.call_state.is_some() || s.group_call.is_some()
-            };
-            if stop_audio_tests {
+            if audio_call::device_tests_blocked(store.read(cx)) {
                 this.audio_call.stop_all_tests();
             }
             if !store.read(cx).settings_open {
@@ -6666,8 +6662,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Khi đã đăng nhập, bấm biểu tượng trên khay để mở cửa sổ chat",
-                    "When signed in, click the tray icon to open the chat window",
+                    "Chỉ ẩn xuống khay khi tự khởi động cùng hệ thống; mở thủ công sẽ hiện cửa sổ",
+                    "Only hide to tray on system autostart; manual launch opens the window",
                 ),
                 cfg.start_minimized,
                 !SystemManager::tray_available() && !cfg.start_minimized,
@@ -7026,8 +7022,8 @@ impl SettingsModalView {
                     ),
                     t(
                         lang,
-                        "Khi đã đăng nhập, bấm biểu tượng trên khay để mở cửa sổ chat",
-                        "When signed in, click the tray icon to open the chat window",
+                        "Chỉ ẩn xuống khay khi tự khởi động cùng hệ thống; mở thủ công sẽ hiện cửa sổ",
+                        "Only hide to tray on system autostart; manual launch opens the window",
                     ),
                     cfg.start_minimized,
                     !SystemManager::tray_available() && !cfg.start_minimized,
@@ -9950,6 +9946,7 @@ fn resolve_effective_sound_file(
 
 impl Drop for SettingsModalView {
     fn drop(&mut self) {
+        self.audio_call.release_bg_thumbs();
         self.audio_call.stop_all_tests();
     }
 }

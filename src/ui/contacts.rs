@@ -25,7 +25,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
-use crate::app::{AppStore, call_actions, social_actions, spawn_bg};
+use crate::app::{AppStore, call_actions, chat_actions, social_actions, spawn_bg};
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
     action_btn, count_badge, fmt_rel_time, icon_btn, modal_backdrop, modal_header, render_avatar,
@@ -1413,6 +1413,16 @@ impl ContactsPaneView {
             if !u.phone.is_empty() {
                 meta_parts.push(u.phone.clone());
             }
+            let (is_self, cloud_id) = {
+                let s = self.store.read(cx);
+                (
+                    chat_actions::is_self_uid(&s.my_uid, &u.uid),
+                    chat_actions::resolve_cloud_id(s),
+                )
+            };
+            if is_self {
+                meta_parts.push(t(lang, "Tài khoản của bạn", "Your account").to_string());
+            }
             let meta_line = meta_parts.join(" · ");
 
             let st_msg = self.store.clone();
@@ -1458,7 +1468,53 @@ impl ContactsPaneView {
                         ),
                 );
 
-            if u.is_friend {
+            if is_self {
+                let st_self = self.store.clone();
+                let cloud_for_self = cloud_id.clone();
+                let uid_self = u.uid.clone();
+                let name_self = if u.name.trim().is_empty() {
+                    u.zalo_name.clone()
+                } else {
+                    u.name.clone()
+                };
+                let avatar_self = u.avatar.clone();
+                let self_label = if cloud_id.is_some() {
+                    t(lang, "Mở Cloud của tôi", "Open My Cloud")
+                } else {
+                    t(lang, "Xem hồ sơ", "View profile")
+                };
+                user_box = user_box.child(
+                    div().flex().justify_end().child(action_btn(
+                        "phone-found-self",
+                        self_label,
+                        true,
+                        false,
+                        pal,
+                        move |_, cx| {
+                            if let Some(cid) = cloud_for_self.clone() {
+                                st_self.update(cx, |s, cx| {
+                                    s.rail_tab = 0;
+                                    s.person_card = None;
+                                    cx.notify();
+                                });
+                                chat_actions::select_thread(st_self.clone(), cid, cx);
+                            } else {
+                                social_actions::open_person_card(
+                                    st_self.clone(),
+                                    api::GroupMember {
+                                        uid: uid_self.clone(),
+                                        global: String::new(),
+                                        name: name_self.clone(),
+                                        avatar: avatar_self.clone(),
+                                        admin: false,
+                                    },
+                                    cx,
+                                );
+                            }
+                        },
+                    )),
+                );
+            } else if u.is_friend {
                 user_box = user_box.child(
                     div().flex().justify_end().child(action_btn(
                         "phone-found-chat-now",

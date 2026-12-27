@@ -80,6 +80,23 @@ fn poll_voter_fetched() -> &'static Mutex<HashSet<String>> {
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+// Trần cứng cho các static cache chưa có giới hạn (Wave A): vượt trần thì đuổi
+// mục tùy ý (set không có thứ tự dùng) để bộ nhớ không tăng đơn điệu vô hạn.
+const FILE_DISK_CHECKED_CAP: usize = 1024;
+const RECALLED_EXPANDED_CAP: usize = 512;
+const POLL_FETCHED_CAP: usize = 512;
+const POLL_VOTER_FETCHED_CAP: usize = 512;
+const CHAR_W_CAP: usize = 2048;
+
+fn cap_set_len<T: std::hash::Hash + Eq + Clone>(set: &mut HashSet<T>, cap: usize) {
+    while set.len() > cap {
+        let Some(oldest) = set.iter().next().cloned() else {
+            break;
+        };
+        set.remove(&oldest);
+    }
+}
+
 pub fn clear_bubble_static_caches() {
     crate::app::bank_qr::reset_session_flags();
     if let Ok(mut cache) = bank_qr_previews().lock() {
@@ -104,6 +121,11 @@ pub fn clear_bubble_static_caches() {
         g.clear();
     }
     markdown::clear_caches();
+}
+
+/// Alias ngữ nghĩa phiên làm việc cho `clear_bubble_static_caches` (gọi khi thu gọn tray/logout).
+pub fn clear_session_caches() {
+    clear_bubble_static_caches();
 }
 
 fn hash_u64(s: &str) -> u64 {
@@ -3019,10 +3041,12 @@ fn render_hover_toolbar(
                     s.close_popovers();
                     let is_group = s.active_thread().is_some_and(|t| t.group);
                     let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
-                    let album = run.len() > 1;
+                    let mut msgs: Vec<_> =
+                        run.into_iter().filter_map(|i| s.messages.get(i).cloned()).collect();
+                    let album = msgs.len() > 1;
                     s.forward_media = None;
-                    s.forward_for = (!album).then_some(idx);
-                    s.forward_batch = album.then_some(run);
+                    s.forward_for = if album { None } else { msgs.pop() };
+                    s.forward_batch = album.then_some(msgs);
                     s.forward_search.clear();
                     cx.notify();
                 });
@@ -3773,6 +3797,7 @@ fn render_recalled_bubble(
                     if let Ok(mut set) = recalled_expanded().write() {
                         if !set.remove(&k) {
                             set.insert(k.clone());
+                            cap_set_len(&mut set, RECALLED_EXPANDED_CAP);
                         }
                     }
                     st.update(cx, |_, cx| cx.notify());
@@ -4563,6 +4588,7 @@ fn ensure_local_file_lookup(store: &Entity<AppStore>, title: &str, url: &str, cx
         if !set.insert(key.clone()) {
             return;
         }
+        cap_set_len(&mut set, FILE_DISK_CHECKED_CAP);
     }
     let title_bg = title.to_string();
     let url_bg = url.to_string();
@@ -5221,6 +5247,8 @@ fn render_voice_bubble(
                                         return;
                                     }
                                     let started = std::time::Instant::now();
+                                    let mut last_tick = started;
+                                    let mut paused = false;
                                     st_bg.update(cx, |s, cx| {
                                         s.playing_voice_started_at = Some(started);
                                         cx.notify();
@@ -5241,10 +5269,31 @@ fn render_voice_bubble(
                                             }
                                             break;
                                         }
+                                        let hold = system::call_media::held();
+                                        if paused != hold {
+                                            #[cfg(unix)]
+                                            {
+                                                let changed = spawn_bg(async move {
+                                                    system::sound::hold_voice(playback_gen, hold)
+                                                }).await;
+                                                if matches!(changed, Ok(Some(()))) {
+                                                    paused = hold;
+                                                }
+                                            }
+                                            #[cfg(windows)]
+                                            { paused = hold; }
+                                        }
+                                        let elapsed = last_tick.elapsed();
+                                        last_tick = std::time::Instant::now();
                                         let running = system::sound::preview_generation()
                                             == playback_gen
                                             && system::sound::preview_is_playing();
                                         st_bg.update(cx, |s, cx| {
+                                            if paused {
+                                                if let Some(start) = s.playing_voice_started_at.as_mut() {
+                                                    *start += elapsed;
+                                                }
+                                            }
                                             if !running {
                                                 s.playing_voice_url = None;
                                                 s.playing_voice_started_at = None;
@@ -6323,7 +6372,11 @@ fn render_poll_bubble(
     if pid > 0 {
         let should_fetch = poll_fetched_once()
             .write()
-            .map(|mut s| s.insert(pid))
+            .map(|mut s| {
+                let inserted = s.insert(pid);
+                cap_set_len(&mut s, POLL_FETCHED_CAP);
+                inserted
+            })
             .unwrap_or(false);
         if should_fetch {
             social_actions::poll_refresh_cache(store.clone(), pid, cx);
@@ -6354,6 +6407,7 @@ fn render_poll_bubble(
                     if crate::ui::common::person_needs_profile_fetch(vuid, &vn, &vav) {
                         if let Ok(mut guard) = poll_voter_fetched().lock() {
                             if guard.insert(vuid.clone()) {
+                                cap_set_len(&mut guard, POLL_VOTER_FETCHED_CAP);
                                 missing_voters.push(vuid.clone());
                             }
                         }
@@ -8079,12 +8133,17 @@ fn measure_text_px(text: &str, font_px: f32, bold: bool, cx: &App) -> f32 {
     let size = px(font_px);
     CHAR_W.with(|m| {
         let mut m = m.borrow_mut();
-        text.chars()
+        let total: f32 = text
+            .chars()
             .map(|ch| {
                 *m.entry((ch, family.clone(), bold, font_px.to_bits()))
                     .or_insert_with(|| logical(ts.layout_width(font_id, size, ch)))
             })
-            .sum()
+            .sum();
+        if m.len() > CHAR_W_CAP {
+            m.clear();
+        }
+        total
     })
 }
 

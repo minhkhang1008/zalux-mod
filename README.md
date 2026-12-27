@@ -14,7 +14,15 @@ Zalux được xây dựng từ gốc bằng **Rust** và **GPUI** (engine dựn
 
 ## Điểm mới trên bản Mod (`zalux-mod`)
 
-Bản mod này xây dựng trên nền **`v1.5.0`** của `todo-laterx/zalux-r` và bổ sung các mở rộng sau:
+Bản Mod tích hợp Zalux **`v1.6.0`** với tối đa ba hồ sơ đăng nhập độc lập, tìm kiếm theo loại tin, người gửi và thời gian, mở liên kết mời nhóm, đánh dấu tất cả đã đọc và khởi động thu nhỏ. Bản này cũng cập nhật cách quản lý camera, micrô, chuông chờ, bộ nhớ đệm và cửa sổ xem ảnh.
+
+**Tự tạm dừng media khi có cuộc gọi đến.** Khi cuộc gọi cá nhân hoặc nhóm đổ chuông, Zalux Mod tạm dừng video trong ứng dụng và yêu cầu trình phát hệ thống tạm dừng. Khi bạn từ chối, bỏ lỡ hoặc kết thúc cuộc gọi, ứng dụng chỉ yêu cầu phát tiếp nếu vẫn nhận diện được đúng nội dung đã tạm dừng. YouTube cần được trình duyệt đưa vào bảng điều khiển media của hệ điều hành.
+
+- Trên macOS, cài `media-control` bằng `brew install media-control` và kiểm tra bằng `media-control test`. Ứng dụng tìm công cụ trong `/opt/homebrew/bin` và `/usr/local/bin`.
+- Trên Linux, cài `playerctl` để điều khiển các trình phát hỗ trợ MPRIS.
+- Trên Windows, ứng dụng dùng phiên media hiện hành của Windows.
+
+### Các tùy chỉnh khác của bản Mod
 
 - **Trợ lý `@AI` trực tiếp trong khung chat:** Gọi `@AI` ngay trong hội thoại kèm bong bóng trả lời riêng (`ai_bubble`), hệ thống công cụ hỗ trợ theo ngữ cảnh (`ai_agent` / `ai_tools`) và tuỳ chỉnh trong Cài đặt.
 - **Trích xuất văn bản từ ảnh (OCR) & Lightbox cải tiến:** Nhận diện chữ trực tiếp trên ảnh (`system/ocr`); nhấn `Esc` đóng Lightbox tự động giữ và chuyển nội dung đang gõ về khung soạn tin nhắn.

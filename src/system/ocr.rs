@@ -1192,6 +1192,113 @@ fn load_static_onnx(
 }
 
 #[cfg(not(target_os = "macos"))]
+const OCR_REC_CACHE_CAP: usize = 3;
+#[cfg(not(target_os = "macos"))]
+const OCR_IDLE_UNLOAD_SECS: u64 = 45;
+
+#[cfg(not(target_os = "macos"))]
+static OCR_USE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(not(target_os = "macos"))]
+static OCR_LAST_USE_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(not(target_os = "macos"))]
+static OCR_REAPER_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(target_os = "macos"))]
+fn ocr_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Đánh dấu vừa dùng OCR và dựng tối đa 1 reaper task ngủ tới mốc
+/// `last_use + OCR_IDLE_UNLOAD_SECS`; quá hạn mà không có lần dùng mới thì
+/// xả `clear_runtime_cache()` + purge allocator ở nền rồi thoát hoàn toàn
+/// (không thread/task thường trực khi rảnh).
+#[cfg(not(target_os = "macos"))]
+fn note_ocr_used() {
+    use std::sync::atomic::Ordering;
+    OCR_USE_GEN.fetch_add(1, Ordering::AcqRel);
+    OCR_LAST_USE_SECS.store(ocr_now_secs(), Ordering::Release);
+    if OCR_REAPER_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    crate::app::spawn_bg(ocr_reaper_run());
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn ocr_reaper_run() {
+    use std::sync::atomic::Ordering;
+    'round: loop {
+        loop {
+            let gen = OCR_USE_GEN.load(Ordering::Acquire);
+            let last = OCR_LAST_USE_SECS.load(Ordering::Acquire);
+            let now = ocr_now_secs();
+            let deadline = last.saturating_add(OCR_IDLE_UNLOAD_SECS);
+            if now < deadline {
+                tokio::time::sleep(std::time::Duration::from_secs(deadline - now)).await;
+                if OCR_USE_GEN.load(Ordering::Acquire) != gen {
+                    continue;
+                }
+            }
+            break;
+        }
+        let _ = tokio::task::spawn_blocking(|| {
+            clear_runtime_cache();
+            crate::app::media_cache::purge_allocator_memory();
+        })
+        .await;
+        OCR_REAPER_RUNNING.store(false, Ordering::Release);
+        // Đánh thức lỡ ngay sau khi hạ cờ: vẫn còn hạn dùng thì dựng lại reaper.
+        let fresh = ocr_now_secs()
+            < OCR_LAST_USE_SECS
+                .load(Ordering::Acquire)
+                .saturating_add(OCR_IDLE_UNLOAD_SECS);
+        if fresh
+            && OCR_REAPER_RUNNING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            continue 'round;
+        }
+        break;
+    }
+}
+
+/// Đẩy khóa rec thành mục dùng gần nhất; trả khóa bị đuổi khi vượt trần.
+#[cfg(not(target_os = "macos"))]
+fn rec_lru_push(
+    order: &mut Vec<(OcrLangPack, usize)>,
+    key: (OcrLangPack, usize),
+    cap: usize,
+) -> Option<(OcrLangPack, usize)> {
+    if let Some(pos) = order.iter().position(|k| *k == key) {
+        order.remove(pos);
+    }
+    order.push(key);
+    if order.len() > cap {
+        Some(order.remove(0))
+    } else {
+        None
+    }
+}
+
+/// Khi dùng detector `size`, detector kích thước còn lại phải bị giải phóng
+/// (chỉ giữ 1 detector gần nhất): trả `(clear_640, clear_960)`.
+#[cfg(not(target_os = "macos"))]
+fn det_evict_other(size: usize) -> (bool, bool) {
+    if size <= 640 {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 #[derive(Default)]
 struct OcrRuntimeCache {
     det_640: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
@@ -1201,6 +1308,8 @@ struct OcrRuntimeCache {
         (OcrLangPack, usize),
         std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
     >,
+    /// Thứ tự dùng gần nhất của `rec_models` (cuối = mới nhất), trần `OCR_REC_CACHE_CAP`.
+    rec_lru_order: Vec<(OcrLangPack, usize)>,
     /// Character dict đã parse theo gói.
     chars_by_pack: std::collections::HashMap<OcrLangPack, Vec<String>>,
 }
@@ -1214,9 +1323,18 @@ fn runtime_cache() -> &'static std::sync::Mutex<OcrRuntimeCache> {
 
 #[cfg(not(target_os = "macos"))]
 fn det_model(size: usize) -> Result<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>, String> {
+    note_ocr_used();
     let mut g = runtime_cache()
         .lock()
         .map_err(|e| format!("Khoá cache OCR bị lỗi: {e}"))?;
+    // Chỉ giữ 1 detector gần nhất: nạp/dùng 960 thì thả 640 và ngược lại.
+    let (clear_640, clear_960) = det_evict_other(size);
+    if clear_640 {
+        g.det_640 = None;
+    }
+    if clear_960 {
+        g.det_960 = None;
+    }
     let slot = if size <= 640 {
         &mut g.det_640
     } else {
@@ -1236,16 +1354,25 @@ fn rec_model(
     pack: OcrLangPack,
     bucket_w: usize,
 ) -> Result<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>, String> {
+    note_ocr_used();
     let mut g = runtime_cache()
         .lock()
         .map_err(|e| format!("Khoá cache OCR bị lỗi: {e}"))?;
-    if let Some(m) = g.rec_models.get(&(pack, bucket_w)) {
-        return Ok(std::sync::Arc::clone(m));
+    let key = (pack, bucket_w);
+    if let Some(m) = g.rec_models.get(&key) {
+        let m = std::sync::Arc::clone(m);
+        if let Some(evicted) = rec_lru_push(&mut g.rec_lru_order, key, OCR_REC_CACHE_CAP) {
+            g.rec_models.remove(&evicted);
+        }
+        return Ok(m);
     }
     let path = model_dir().join(rec_model_file(pack).name);
     let model = load_static_onnx(&path, &[1, 3, 48, bucket_w])?;
     g.rec_models
-        .insert((pack, bucket_w), std::sync::Arc::clone(&model));
+        .insert(key, std::sync::Arc::clone(&model));
+    if let Some(evicted) = rec_lru_push(&mut g.rec_lru_order, key, OCR_REC_CACHE_CAP) {
+        g.rec_models.remove(&evicted);
+    }
     Ok(model)
 }
 
@@ -1773,5 +1900,39 @@ mod tests {
             );
         }
         invalidate_install_cache();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn rec_lru_caps_at_three_and_evicts_oldest() {
+        let mut order: Vec<(OcrLangPack, usize)> = Vec::new();
+        let keys = [
+            (OcrLangPack::ViLatin, 100usize),
+            (OcrLangPack::CjkJa, 100),
+            (OcrLangPack::Korean, 100),
+            (OcrLangPack::Cyrillic, 100),
+            (OcrLangPack::Thai, 100),
+        ];
+        let mut evicted = Vec::new();
+        for key in keys {
+            if let Some(old) = rec_lru_push(&mut order, key, OCR_REC_CACHE_CAP) {
+                evicted.push(old);
+            }
+        }
+        assert_eq!(OCR_REC_CACHE_CAP, 3);
+        assert_eq!(order.len(), OCR_REC_CACHE_CAP);
+        assert_eq!(evicted, vec![keys[0], keys[1]]);
+        // Chạm lại mục còn cũ nhất: thành mới nhất, không vượt trần, không đuổi thêm.
+        assert_eq!(rec_lru_push(&mut order, keys[2], OCR_REC_CACHE_CAP), None);
+        assert_eq!(order.len(), OCR_REC_CACHE_CAP);
+        assert_eq!(order.last(), Some(&keys[2]));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn det_evicts_other_detector_when_switching_size() {
+        assert_eq!(det_evict_other(640), (false, true));
+        assert_eq!(det_evict_other(320), (false, true));
+        assert_eq!(det_evict_other(960), (true, false));
     }
 }

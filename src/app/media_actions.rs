@@ -19,6 +19,11 @@ fn pack_inflight(cat: i64) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().expect("pack inflight map");
+    // Dọn mục rảnh (chỉ còn map giữ Arc) để khóa không tăng đơn điệu trong phiên dài.
+    guard.retain(|_, v| Arc::strong_count(v) > 1);
+    if guard.len() > 256 {
+        guard.clear();
+    }
     guard
         .entry(cat)
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))

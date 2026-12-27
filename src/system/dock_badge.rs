@@ -26,13 +26,14 @@
 //! (`zalux-mod`) → shell gắn đúng icon.
 //!
 //! Độ bền:
-//! - publisher poll `tray::unread_total()` (nguồn única, cùng static với bake
-//!   tray/icon cửa sổ) mỗi `POLL` ms; chỉ emit khi count **đổi** so với lần
-//!   emit trước (không spam bus, không stale).
-//! - thread resync nghe `NameOwnerChanged` của `com.canonical.Unity` (tên mà
-//!   Dash-to-Dock/Ubuntu Dock tự own): dock bật lại/restart → re-emit state
-//!   hiện tại ngay, badge không mất cho tới lần thay đổi unread kế tiếp.
-//! - DBus fail (không session bus, bus rớt) → thread im lặng rút lui: fallback
+//! - publisher event-driven trên `tokio_rt()` (0 OS thread thừa, 0 wakeup khi
+//!   rảnh): `SystemManager::set_unread` gọi `notify_unread_changed()`, publisher
+//!   đọc `tray::unread_total()` và chỉ emit khi count **đổi** so với lần emit
+//!   trước (không spam bus, không stale).
+//! - task resync (cùng runtime) nghe `NameOwnerChanged` của `com.canonical.Unity`
+//!   (tên mà Dash-to-Dock/Ubuntu Dock tự own): dock bật lại/restart → re-emit
+//!   state hiện tại ngay, badge không mất cho tới lần thay đổi unread kế tiếp.
+//! - DBus fail (không session bus, bus rớt) → publisher im lặng rút lui: fallback
 //!   tray bake + icon cửa sổ + title vẫn chạy (xem tray.rs).
 //!
 //! Không cài method `Query` (protocol gốc khuyến nghị nhưng Dash-to-Dock lẫn
@@ -50,8 +51,22 @@ pub const DESKTOP_ID: &str = "zalux-mod.desktop";
 /// của nó = dock (re)start → re-emit.
 pub const UNITY_NAME: &str = "com.canonical.Unity";
 pub const IFACE: &str = "com.canonical.Unity.LauncherEntry";
-/// Nhịp đọc static unread — cùng tần số với tick bake của tray.rs (400 ms).
+/// Nhịp đọc static unread cũ (400 ms) — publisher nay event-driven qua
+/// `BADGE_NOTIFY`; hằng số giữ lại để tương thích API hiện có.
 pub const POLL: Duration = Duration::from_millis(400);
+
+static BADGE_NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+
+fn badge_notify() -> &'static tokio::sync::Notify {
+    BADGE_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Báo unread vừa đổi; gọi từ `SystemManager::set_unread` ngay sau
+/// `ensure_publisher()`. Dùng `notify_one` để thay đổi xảy ra trước khi
+/// publisher kịp await cũng không bị mất (permit được giữ cho lượt chờ kế).
+pub fn notify_unread_changed() {
+    badge_notify().notify_one();
+}
 
 /// URI app cho app_uri — dash-to-dock bỏ scheme rồi key theo đuôi này.
 pub fn app_uri() -> String {
@@ -84,31 +99,26 @@ pub fn resync_needed(new_owner: &str) -> bool {
 }
 
 /// Bật publisher (lazy, một lần/process). Gọi thoải mái từ `set_unread`:
-/// gọi thứ hai là no-op. Thread chết khi DBus lỗi — fallback tray/title vẫn chạy.
+/// gọi thứ hai là no-op. Publisher là async task trên `tokio_rt()` dùng chung
+/// (0 OS thread); chết khi DBus lỗi — fallback tray/title vẫn chạy.
 pub fn ensure_publisher() {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let started = std::thread::Builder::new()
-        .name("dock-badge".into())
-        .spawn(publisher_loop);
-    if started.is_err() {
-        STARTED.store(false, Ordering::SeqCst);
-    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::app::spawn_bg(publisher_loop());
 }
 
-/// Publisher: một connection session dài hạn, mỗi `POLL` đọc static unread và
-/// emit khi đổi. `zbus::block_on` theo operation (pattern notify-rust);
-/// socket reader của connection chạy trên task riêng nên vẫn sống giữa các
-/// block_on. Blocking sleep nằm NGOÀI future — không nghẽn reader.
+/// Publisher Linux: một connection session dài hạn trên `tokio_rt()`, emit khi
+/// unread đổi và ngủ chờ `BADGE_NOTIFY` — 0 wakeup khi rảnh.
 #[cfg(target_os = "linux")]
-fn publisher_loop() {
+async fn publisher_loop() {
     use zbus::Connection;
 
     use crate::system::tray;
 
-    let Ok(conn) = zbus::block_on(Connection::session()) else {
+    let Ok(conn) = Connection::session().await else {
         tracing::debug!("[shell] không có session bus — dock badge tắt");
         return;
     };
@@ -118,19 +128,21 @@ fn publisher_loop() {
     loop {
         let count = tray::unread_total();
         if should_emit(last, count) {
-            if zbus::block_on(emit_update(&conn, count)).is_err() {
+            if emit_update(&conn, count).await.is_err() {
                 // Bus rớt/conn chết → degrade: tray + icon cửa sổ + title còn.
                 tracing::debug!("[shell] dock badge: bus mất — ngừng publisher");
                 return;
             }
             last = Some(count);
         }
-        std::thread::sleep(POLL);
+        badge_notify().notified().await;
     }
 }
 
+/// Publisher macOS: chờ `BADGE_NOTIFY` rồi cập nhật dock badge — 0 OS thread
+/// ngủ ngâm 400ms như trước.
 #[cfg(target_os = "macos")]
-fn publisher_loop() {
+async fn publisher_loop() {
     use crate::system::tray;
 
     let mut last: Option<i64> = None;
@@ -140,7 +152,7 @@ fn publisher_loop() {
             set_macos_dock_badge(count);
             last = Some(count);
         }
-        std::thread::sleep(POLL);
+        badge_notify().notified().await;
     }
 }
 
@@ -235,14 +247,10 @@ fn set_macos_dock_badge(count: i64) {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn publisher_loop() {}
-
 /// Watcher resync: nghe dock bật lại (`com.canonical.Unity` có owner mới) và
 /// re-emit state hiện tại — badge sống qua restart dock/re-login mà không cần
-/// đợi lần đổi unread kế tiếp. Connection riêng + block_on một future dài hạn
-/// (stream phải được poll liên tục — không dùng `Connection::spawn`: API
-/// doc(hidden) của zbus, không phụ thuộc).
+/// đợi lần đổi unread kế tiếp. Chạy như async task nhẹ trên `tokio_rt()` dùng
+/// chung (trước đây là OS thread riêng + `zbus::block_on`).
 #[cfg(target_os = "linux")]
 fn spawn_resync_watcher() {
     use futures_lite::stream::StreamExt;
@@ -250,49 +258,42 @@ fn spawn_resync_watcher() {
 
     use crate::system::tray;
 
-    let started = std::thread::Builder::new()
-        .name("dock-badge-resync".into())
-        .spawn(|| {
-            zbus::block_on(async {
-                let Ok(conn) = Connection::session().await else {
-                    return;
-                };
-                let Ok(proxy) = Proxy::new(
-                    &conn,
-                    "org.freedesktop.DBus",
-                    "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus",
-                )
-                .await
-                else {
-                    return;
-                };
-                let Ok(mut stream) = proxy
-                    .receive_signal_with_args("NameOwnerChanged", &[(0, UNITY_NAME)])
-                    .await
-                else {
-                    return;
-                };
-                while let Some(msg) = stream.next().await {
-                    // Signature NameOwnerChanged = (sss): name, old, new (rỗng = none).
-                    let gained = msg
-                        .body()
-                        .deserialize::<(String, String, String)>()
-                        .ok()
-                        .map(|(_, _old, new)| resync_needed(&new))
-                        .unwrap_or(false);
-                    if gained {
-                        let count = tray::unread_total();
-                        if emit_update(&conn, count).await.is_err() {
-                            return; // bus rớt — publisher tự degrade.
-                        }
-                    }
+    crate::app::spawn_bg(async move {
+        let Ok(conn) = Connection::session().await else {
+            return;
+        };
+        let Ok(proxy) = Proxy::new(
+            &conn,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .await
+        else {
+            return;
+        };
+        let Ok(mut stream) = proxy
+            .receive_signal_with_args("NameOwnerChanged", &[(0, UNITY_NAME)])
+            .await
+        else {
+            return;
+        };
+        while let Some(msg) = stream.next().await {
+            // Signature NameOwnerChanged = (sss): name, old, new (rỗng = none).
+            let gained = msg
+                .body()
+                .deserialize::<(String, String, String)>()
+                .ok()
+                .map(|(_, _old, new)| resync_needed(&new))
+                .unwrap_or(false);
+            if gained {
+                let count = tray::unread_total();
+                if emit_update(&conn, count).await.is_err() {
+                    return; // bus rớt — publisher tự degrade.
                 }
-            });
-        });
-    if started.is_err() {
-        // Không tài nguyên thread → chấp nhận: badge chỉ mất khi dock restart.
-    }
+            }
+        }
+    });
 }
 
 #[cfg(not(target_os = "linux"))]

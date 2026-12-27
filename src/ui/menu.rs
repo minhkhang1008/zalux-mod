@@ -109,6 +109,18 @@ fn render_react_glyph(
 
 static REACT_FILTER: OnceLock<Mutex<Option<(usize, String)>>> = OnceLock::new();
 static REACT_PROFILES: OnceLock<Mutex<HashMap<String, api::UserMini>>> = OnceLock::new();
+/// Trần hồ sơ người thả cảm xúc trong RAM (Wave A).
+const REACT_PROFILES_CAP: usize = 512;
+
+/// Xóa toàn bộ hồ sơ người thả đã cache (gọi khi thu gọn tray / đăng xuất).
+pub fn clear_react_profiles() {
+    if let Ok(mut map) = REACT_PROFILES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        map.clear();
+    }
+}
 static REACT_LAST_FETCH: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn get_react_filter(msg_idx: usize) -> String {
@@ -541,7 +553,7 @@ fn run_msg_action(
             store.update(cx, |s, cx| {
                 s.forward_batch = None;
                 s.forward_media = None;
-                s.forward_for = Some(idx);
+                s.forward_for = s.messages.get(idx).cloned();
                 cx.notify();
             });
         }
@@ -581,7 +593,7 @@ fn run_msg_action(
                         cx,
                     );
                 } else {
-                    crate::app::open_external(&mm.url);
+                    crate::app::social_actions::open_link(store, &mm.url, cx);
                 }
             }
         }
@@ -614,7 +626,9 @@ fn run_msg_action(
             let cloud = chat_actions::resolve_cloud_id(store.read(cx));
             match cloud {
                 Some(cid) => {
-                    chat_actions::forward_many_now(store.clone(), idx, vec![cid], String::new(), cx)
+                    if let Some(m) = store.read(cx).messages.get(idx).cloned() {
+                        chat_actions::forward_many_now(store.clone(), m, vec![cid], String::new(), cx)
+                    }
                 }
                 None => {
                     store.update(cx, |s, cx| {
@@ -2302,7 +2316,7 @@ pub fn render_side_context_menu(
                                 cx,
                             );
                         } else if !url_open.is_empty() {
-                            crate::app::open_external(&url_open);
+                            crate::app::social_actions::open_link(&st_open, &url_open, cx);
                         }
                     },
                 ));
@@ -2962,6 +2976,12 @@ pub fn render_reaction_detail(
                                 map.insert(k, v);
                                 changed = true;
                             }
+                        }
+                        while map.len() > REACT_PROFILES_CAP {
+                            let Some(oldest) = map.keys().next().cloned() else {
+                                break;
+                            };
+                            map.remove(&oldest);
                         }
                     }
                     if changed {

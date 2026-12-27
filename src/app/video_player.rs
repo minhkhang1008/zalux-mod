@@ -657,9 +657,9 @@ fn run_video_decode_loop(
         }
 
         // Chờ mượt khi đang tạm dừng mà không đánh mất nhịp đồng bộ.
-        if !playing_ref.load(Ordering::SeqCst) {
+        if !playing_ref.load(Ordering::SeqCst) || crate::system::call_media::held() {
             let pause_start = Instant::now();
-            while !playing_ref.load(Ordering::SeqCst) && gen_ref.load(Ordering::SeqCst) == my_gen {
+            while (!playing_ref.load(Ordering::SeqCst) || crate::system::call_media::held()) && gen_ref.load(Ordering::SeqCst) == my_gen {
                 std::thread::sleep(Duration::from_millis(24));
             }
             paused_accum += pause_start.elapsed();
@@ -787,7 +787,8 @@ fn run_audio_decode_loop(
         stream_cfg,
         move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
             let active = gen_cb.load(Ordering::Relaxed) == my_gen
-                && play_cb.load(Ordering::Relaxed);
+                && play_cb.load(Ordering::Relaxed)
+                && !crate::system::call_media::held();
             let muted = mute_cb.load(Ordering::Relaxed);
             if !active {
                 data.fill(0.0);
@@ -857,7 +858,7 @@ fn run_audio_decode_loop(
         if gen_ref.load(Ordering::SeqCst) != my_gen {
             break;
         }
-        if !playing_ref.load(Ordering::SeqCst) {
+        if !playing_ref.load(Ordering::SeqCst) || crate::system::call_media::held() {
             std::thread::sleep(Duration::from_millis(16));
             continue;
         }

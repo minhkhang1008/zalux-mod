@@ -131,18 +131,37 @@ pub fn start_event_pump(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Khởi động vòng làm mới hội thoại định kỳ 45s khi đã đăng nhập (tự dừng khi ngủ đông chạy nền không cửa sổ).
+/// Khởi động vòng làm mới hội thoại định kỳ 45s khi đã đăng nhập.
+/// Khi cửa sổ chính đã thu xuống khay (`cx.windows()` rỗng) thì bỏ qua nhịp
+/// thường — WebSocket đã cập nhật tin mới/unread realtime — và chỉ chạy dự
+/// phòng mỗi 15 phút (20 nhịp); mở lại cửa sổ từ tray sẽ đồng bộ ngay 1 lần.
 pub fn start_periodic_refresh(store: Entity<AppStore>, cx: &mut App) {
-    cx.spawn(async move |cx: &mut AsyncApp| loop {
-        cx.background_executor()
-            .timer(Duration::from_secs(45))
-            .await;
-        let should_refresh = cx.update(|cx| {
-            let s = store.read(cx);
-            s.logged_in && !s.background_hibernated && !cx.windows().is_empty()
-        });
-        if should_refresh {
-            load_threads_async(store.clone(), cx).await;
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut hidden_ticks: u32 = 0;
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(45))
+                .await;
+            let (logged_in, has_window) = cx.update(|cx| {
+                (
+                    store.read(cx).logged_in,
+                    !cx.windows().is_empty(),
+                )
+            });
+            if !logged_in {
+                hidden_ticks = 0;
+                continue;
+            }
+            if has_window {
+                hidden_ticks = 0;
+                load_threads_async(store.clone(), cx).await;
+            } else {
+                hidden_ticks += 1;
+                if hidden_ticks >= 20 {
+                    hidden_ticks = 0;
+                    load_threads_async(store.clone(), cx).await;
+                }
+            }
         }
     })
     .detach();
@@ -225,6 +244,14 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
             if !accepted {
                 return;
             }
+            // Link mời nhóm chờ từ CLI lúc cold-start (#239): mở preview trong
+            // app ngay sau khi phiên đăng nhập được khôi phục.
+            cx.update(|cx| {
+                let pending = store.update(cx, |s, _| s.pending_invite_link.take());
+                if let Some(url) = pending {
+                    crate::app::social_actions::open_link(&store, &url, cx);
+                }
+            });
             let maint_gen = api::current_session_gen();
             // Tầng 1 tức thì (< 10ms) từ SQLite cục bộ.
             chat_actions::hydrate_threads_local_instant_async(store.clone(), cx).await;
@@ -386,6 +413,12 @@ pub fn reset_session(store: Entity<AppStore>, cx: &mut App) {
         cx.emit(AppEvent::LoggedInChanged(false));
         cx.notify();
     });
+    spawn_bg(async move {
+        let _ = tokio::task::spawn_blocking(|| {
+            system::profiles::sync_local_identity_and_status("", "", 0, false);
+        })
+        .await;
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +533,16 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                 _ => return,
             };
             store.update(cx, |s, cx| s.show_toast(msg, true, cx));
+        }
+        "call-bg-fallback" => {
+            store.update(cx, |s, cx| {
+                let msg = i18n::t(
+                    s.lang(),
+                    "Không bật được phông nền, đang dùng camera gốc",
+                    "Background unavailable, using normal camera",
+                );
+                s.show_toast(msg, true, cx);
+            });
         }
         "group-call-state" => handle_group_call_state(store, payload, cx),
         "group-call-video" => {
@@ -846,6 +889,62 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             .detach();
         }
         "system-event" => handle_system_event(store, payload, cx),
+        "media-device-busy" => {
+            let kind = payload
+                .get("kind")
+                .and_then(|x| x.as_str())
+                .unwrap_or("camera");
+            let holder = payload
+                .get("holder_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let is_group = payload
+                .get("is_group")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            store.update(cx, |s, cx| {
+                let lang = s.lang();
+                if kind == "camera" {
+                    if is_group {
+                        if let Some(g) = s.group_call.as_mut() {
+                            g.cam_on = false;
+                        }
+                    } else if let Some(c) = s.call_state.as_mut() {
+                        c.cam_on = false;
+                    }
+                    s.emit_active_call_window(cx);
+                    let msg = if holder.is_empty() {
+                        i18n::t(
+                            lang,
+                            "Camera đang được dùng ở một cửa sổ Zalux khác.",
+                            "Camera is currently in use by another Zalux window.",
+                        )
+                        .to_string()
+                    } else if lang.is_en() {
+                        format!("Camera is in use by {holder}.")
+                    } else {
+                        format!("Camera đang được dùng bởi tài khoản {holder}.")
+                    };
+                    s.show_toast(msg, true, cx);
+                } else {
+                    let msg = if holder.is_empty() {
+                        i18n::t(
+                            lang,
+                            "Micro đang được dùng ở một cửa sổ Zalux khác.",
+                            "Microphone is currently in use by another Zalux window.",
+                        )
+                        .to_string()
+                    } else if lang.is_en() {
+                        format!("Microphone is also in use by {holder}.")
+                    } else {
+                        format!("Micro cũng đang được dùng bởi tài khoản {holder}.")
+                    };
+                    s.show_toast(msg, false, cx);
+                }
+            });
+        }
         "legacy-session-incomplete" => store.update(cx, |s, cx| {
             let msg = i18n::t(
                 s.lang(),
@@ -1028,13 +1127,19 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     let saved_packs = api::saved_packs();
     let sticker_recent = api::recent_stickers();
 
+    // Giữ link mời nhóm chờ (#239) qua `reset_account_session_state` (vốn xoá
+    // pending theo session mới) để mở ngay sau khi đăng nhập QR hoàn tất.
+    let pending_restore = store.read(cx).pending_invite_link.clone();
     store.update(cx, |s, cx| {
         let qr_name = std::mem::take(&mut s.qr_name);
         let qr_avatar = std::mem::take(&mut s.qr_avatar);
         s.reset_account_session_state();
+        s.pending_invite_link = pending_restore;
         s.saved_packs = saved_packs;
         s.sticker_recent = sticker_recent;
         s.account = format!("uid {uid}");
+        let sync_uid = uid.clone();
+        let sync_name = qr_name.clone();
         s.my_uid = uid;
         s.logged_in = true;
         s.qr_image = None;
@@ -1046,6 +1151,12 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
             avatar: qr_avatar,
             ..Default::default()
         };
+        spawn_bg(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                system::profiles::sync_local_identity_and_status(&sync_uid, &sync_name, 0, false);
+            })
+            .await;
+        });
         s.rail_tab = 0;
         s.side_tab = 0;
         s.contacts_tab = 0;
@@ -1085,6 +1196,11 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         cx.notify();
     });
 
+    // Mở link mời nhóm chờ ngay khi đăng nhập hoàn tất (#239).
+    if let Some(url) = store.update(cx, |s, _| s.pending_invite_link.take()) {
+        crate::app::social_actions::open_link(store, &url, cx);
+    }
+
     load_emoji(store.clone(), cx);
     load_me(store.clone(), cx);
     chat_actions::load_threads(store.clone(), cx);
@@ -1104,6 +1220,21 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     if state.is_empty() {
         return;
     }
+    let incoming_cid = payload
+        .get("call_id")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .unwrap_or(0);
+
+    // A delayed end event for the previous call must not stop a new ring.
+    if matches!(state, "ended" | "incoming-ended") && incoming_cid != 0
+        && store.read(cx).call_state.as_ref().is_some_and(|c|
+            c.call_id != 0 && c.call_id != incoming_cid)
+    {
+        return;
+    }
     if state == "incoming" {
         system::sound::start_ringtone_loop();
     } else {
@@ -1114,14 +1245,6 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         }
         system::notification::close_incoming_call_notification();
     }
-
-    let incoming_cid = payload
-        .get("call_id")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-        })
-        .unwrap_or(0);
 
     let (terminal, sync_peer_after_call, incoming_notif) = store.update(cx, |s, cx| {
         let prev = s.call_state.clone();
@@ -2538,10 +2661,11 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     let before = s.messages.len();
                     s.messages
                         .retain(|m| !(gone.contains(&m.id) || gone.contains(&m.cli_id)));
+                    let dropped_fwd =
+                        s.drop_forward_msgs(|m| gone.contains(&m.id) || gone.contains(&m.cli_id));
                     if s.messages.len() != before {
                         // Vô hiệu các chỉ số `usize` phụ thuộc vị trí trong `s.messages` để tránh thao tác nhầm tin liền kề.
                         s.selected_msgs.clear();
-                        s.forward_for = None;
                         s.hovered_msg_idx = None;
                         s.msg_menu = None;
                         s.react_for = None;
@@ -2568,6 +2692,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                                 sync_thread_preview_in_store(s, &tid_sync, &preview, prev.ts);
                             }
                         }
+                        cx.notify();
+                    } else if dropped_fwd {
                         cx.notify();
                     }
                 });
@@ -2615,6 +2741,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     let recalled_label =
                         i18n::t(lang, "Tin nhắn đã được thu hồi", "Message recalled").to_string();
                     let mut changed = false;
+                    let dropped_fwd =
+                        s.drop_forward_msgs(|m| gone.contains(&m.id) || gone.contains(&m.cli_id));
                     for m in s.messages.iter_mut() {
                         if gone.contains(&m.id) || gone.contains(&m.cli_id) {
                             if m.kind != "chat.undo" {
@@ -2652,6 +2780,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                         {
                             sync_thread_preview_in_store(s, &tid, &preview, ts);
                         }
+                        cx.notify();
+                    } else if dropped_fwd {
                         cx.notify();
                     }
                     changed
@@ -2979,6 +3109,83 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
                 cx.emit(AppEvent::QuitApp);
             });
         }
+        "release-camera" => {
+            // Nhả cả Settings camera preview (đồng thời thả `cam_lease`) để
+            // profile khác cần gọi video không bị chặn bởi preview đang mở.
+            let _stopped_settings_preview =
+                zalo_app::call_video::request_stop_settings_camera_preview();
+            let (stop_1v1, stop_grp) = store.update(cx, |s, cx| {
+                let mut released_1v1 = false;
+                let mut released_grp = false;
+                if let Some(c) = s.call_state.as_mut() {
+                    if c.cam_on {
+                        c.cam_on = false;
+                        released_1v1 = true;
+                    }
+                }
+                if let Some(g) = s.group_call.as_mut() {
+                    if g.cam_on {
+                        g.cam_on = false;
+                        released_grp = true;
+                    }
+                }
+                if released_1v1 || released_grp {
+                    s.emit_active_call_window(cx);
+                    let msg = i18n::t(
+                        s.lang(),
+                        "Đã nhả camera cho cửa sổ tài khoản khác",
+                        "Camera handed off to another account window",
+                    );
+                    s.show_toast(msg, false, cx);
+                }
+                (released_1v1, released_grp)
+            });
+            if stop_1v1 {
+                spawn_bg(async move {
+                    let _ = api::call_camera(false).await;
+                });
+            }
+            if stop_grp {
+                spawn_bg(async move {
+                    let _ = api::group_camera(false).await;
+                });
+            }
+        }
+        "open-link" => {
+            // Link mời nhóm chuyển tiếp qua CLI/single-instance (#239): đã đăng
+            // nhập thì mở preview ngay + hiện cửa sổ chính; chưa đăng nhập thì
+            // cất vào `pending_invite_link` để mở sau khi đăng nhập xong.
+            let url = payload
+                .get("url")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if url.is_empty() {
+                return;
+            }
+            // Chuẩn hoá: không phải link mời nhóm hợp lệ → bỏ qua hẳn, không bao
+            // giờ rơi vào `social_actions::open_link` → `open_external`.
+            let Some(canon) = crate::api::canonical_group_invite_link(&url) else {
+                return;
+            };
+            let (logged_in, locked) = {
+                let s = store.read(cx);
+                (s.logged_in, s.app_lock.locked())
+            };
+            if logged_in && !locked {
+                store.update(cx, |_, cx| {
+                    cx.emit(AppEvent::FocusMainWindow);
+                });
+                crate::app::social_actions::open_group_link_preview(store.clone(), canon, cx);
+            } else {
+                // Chưa đăng nhập hoặc đang khoá app: cất canonical để mở sau.
+                store.update(cx, |s, cx| {
+                    s.pending_invite_link = Some(canon);
+                    cx.notify();
+                });
+            }
+        }
         "open-thread" => {
             let tid = payload
                 .get("thread_id")
@@ -3016,6 +3223,23 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
                 select_thread(store.clone(), tid, cx);
             }
         }
+        #[cfg(target_os = "macos")]
+        "open-accounts" => {
+            let opened = store.update(cx, |s, cx| {
+                cx.emit(AppEvent::FocusMainWindow);
+                if !s.logged_in || s.app_lock.locked() {
+                    return false;
+                }
+                s.close_popovers();
+                s.avatar_menu_open = true;
+                s.avatar_menu_closed_at = None;
+                cx.notify();
+                true
+            });
+            if opened {
+                crate::ui::rail::refresh_profile_menu_items(store.clone(), cx);
+            }
+        }
         "open-settings" => {
             store.update(cx, |s, cx| {
                 s.settings_open = true;
@@ -3032,21 +3256,21 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
             sync_check_now(store.clone(), cx);
         }
         // --- Điều khiển cuộc gọi 1-1 ---
-        "call-accept" => sys_call_accept(store.clone(), false, cx),
-        "call-accept-no-cam" => sys_call_accept(store.clone(), true, cx),
-        "call-decline" => sys_call_decline(store.clone(), cx),
+        "call-accept" => super::call_actions::call_accept_opts(store.clone(), false, cx),
+        "call-accept-no-cam" => super::call_actions::call_accept_opts(store.clone(), true, cx),
+        "call-decline" => super::call_actions::call_decline(store.clone(), cx),
         "call-decline-reply" => {
             let msg = payload
                 .get("message")
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            sys_call_decline_with_reply(store.clone(), msg, cx);
+            super::call_actions::call_decline_with_reply(store.clone(), msg, cx);
         }
         "call-toggle-mute" => sys_call_toggle_mute(store.clone(), cx),
         "call-toggle-speaker" => sys_call_toggle_speaker(store.clone(), cx),
         "call-toggle-camera" => sys_call_toggle_camera(store.clone(), cx),
-        "call-hangup" => sys_call_hangup(store.clone(), cx),
+        "call-hangup" => super::call_actions::call_hangup(store.clone(), cx),
         "call-set-audio-device" => {
             let inp = payload
                 .get("input")
@@ -3067,7 +3291,7 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
             api::set_video_device(&path);
         }
         // --- Điều khiển cuộc gọi nhóm ---
-        "group-call-accept" => sys_group_accept(store.clone(), cx),
+        "group-call-accept" => super::call_actions::group_accept(store.clone(), cx),
         "group-call-decline" => sys_group_decline(store.clone(), cx),
         "group-toggle-mute" => sys_group_toggle_mute(store.clone(), cx),
         "group-toggle-speaker" => sys_group_toggle_speaker(store.clone(), cx),
@@ -3134,177 +3358,6 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
 // ---------------------------------------------------------------------------
 // Bộ xử lý cuộc gọi nội bộ cho `system-event` (độc lập, tránh vòng phụ thuộc)
 // ---------------------------------------------------------------------------
-
-fn sys_call_accept(store: Entity<AppStore>, cam_start_off: bool, cx: &mut App) {
-    system::sound::stop_ringtone_loop();
-    system::notification::close_incoming_call_notification();
-    let call_id = store.update(cx, |s, cx| {
-        let c = s.call_state.as_mut()?;
-        c.state = "connecting".into();
-        if cam_start_off {
-            c.cam_on = false;
-        } else {
-            c.cam_on = c.video;
-        }
-        let id = c.call_id.to_string();
-        s.emit_incoming_call_window(cx);
-        s.emit_active_call_window(cx);
-        cx.notify();
-        Some(id)
-    });
-    let Some(id) = call_id else { return };
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { api::call_accept_with_options(&id, cam_start_off).await })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        if let Err(e) = res {
-            store.update(cx, |s, cx| s.show_toast(e, true, cx));
-        }
-    })
-    .detach();
-}
-
-fn sys_call_decline(store: Entity<AppStore>, cx: &mut App) {
-    system::sound::stop_ringtone_loop();
-    system::notification::close_incoming_call_notification();
-    let call_id = store.update(cx, |s, cx| {
-        let c = s.call_state.as_mut()?;
-        let id = c.call_id.to_string();
-        c.state = "ended".into();
-        s.emit_incoming_call_window(cx);
-        s.emit_active_call_window(cx);
-        cx.notify();
-        Some(id)
-    });
-    let Some(id) = call_id else { return };
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let _ = spawn_bg(async move { api::call_decline(&id).await }).await;
-        cx.background_executor()
-            .timer(Duration::from_millis(600))
-            .await;
-        store.update(cx, |s, cx| {
-            s.call_state = None;
-            s.emit_incoming_call_window(cx);
-            s.emit_active_call_window(cx);
-            cx.notify();
-        });
-    })
-    .detach();
-}
-
-fn sys_call_decline_with_reply(store: Entity<AppStore>, message: String, cx: &mut App) {
-    system::sound::stop_ringtone_loop();
-    system::notification::close_incoming_call_notification();
-    let info = store.update(cx, |s, cx| {
-        let c = s.call_state.as_mut()?;
-        let id = c.call_id.to_string();
-        let peer_uid = c.peer_uid.clone();
-        c.state = "ended".into();
-        s.emit_incoming_call_window(cx);
-        s.emit_active_call_window(cx);
-        cx.notify();
-        Some((id, peer_uid))
-    });
-    let Some((id, peer_uid)) = info else { return };
-    let trimmed = message.trim().to_string();
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let _ = spawn_bg(async move { api::call_decline(&id).await }).await;
-        if !trimmed.is_empty() && !peer_uid.is_empty() {
-            let p_bg = peer_uid.clone();
-            let t_bg = trimmed.clone();
-            let res = spawn_bg(async move { api::send_text(&p_bg, &t_bg).await })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            store.update(cx, |s, cx| match res {
-                Ok((cli, mid)) => {
-                    let ts = now_ms();
-                    sync_thread_preview_in_store(s, &peer_uid, &trimmed, ts);
-                    if s.active.as_deref() == Some(peer_uid.as_str()) {
-                        if s.has_newer {
-                            s.has_newer = false;
-                            if let Some(mut local) = api::history_cached_only(&peer_uid) {
-                                dedupe_messages(&mut local);
-                                s.has_older = local.len() >= crate::app::chat_actions::INITIAL_CHAT_LIMIT;
-                                s.messages = local;
-                            }
-                        }
-                        let new_id = if mid.is_empty() { cli.clone() } else { mid };
-                        let dup = s.messages.iter().any(|m| {
-                            (!new_id.is_empty() && m.id == new_id)
-                                || (!cli.is_empty() && m.cli_id == cli)
-                        });
-                        if !dup {
-                            s.messages.push(api::Message {
-                                id: new_id,
-                                cli_id: cli,
-                                text: trimmed.clone(),
-                                ts,
-                                mine: true,
-                                kind: "webchat".into(),
-                                ..Default::default()
-                            });
-                        }
-                        s.scroll_seq = s.scroll_seq.saturating_add(1);
-                        cx.emit(AppEvent::ScrollChatBottom);
-                    }
-                    let msg = i18n::t(
-                        s.lang(),
-                        "Đã từ chối và gửi lời nhắn nhanh",
-                        "Declined and sent quick reply",
-                    );
-                    s.show_toast(msg, false, cx);
-                }
-                Err(e) => {
-                    let prefix = i18n::t(
-                        s.lang(),
-                        "Đã từ chối nhưng gửi tin lỗi",
-                        "Declined, but failed to send reply",
-                    );
-                    s.show_toast(format!("{prefix}: {e}"), true, cx);
-                }
-            });
-        }
-        cx.background_executor()
-            .timer(Duration::from_millis(600))
-            .await;
-        store.update(cx, |s, cx| {
-            s.call_state = None;
-            s.emit_incoming_call_window(cx);
-            s.emit_active_call_window(cx);
-            cx.notify();
-        });
-    })
-    .detach();
-}
-
-fn sys_call_hangup(store: Entity<AppStore>, cx: &mut App) {
-    system::sound::stop_ringtone_loop();
-    system::notification::close_incoming_call_notification();
-    let call_id = store.update(cx, |s, cx| {
-        let c = s.call_state.as_mut()?;
-        let id = c.call_id.to_string();
-        c.state = "ended".into();
-        c.minimized = false;
-        s.emit_incoming_call_window(cx);
-        s.emit_active_call_window(cx);
-        cx.notify();
-        Some(id)
-    });
-    let Some(id) = call_id else { return };
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let _ = spawn_bg(async move { api::call_hangup(&id).await }).await;
-        cx.background_executor()
-            .timer(Duration::from_millis(800))
-            .await;
-        store.update(cx, |s, cx| {
-            s.call_state = None;
-            s.emit_incoming_call_window(cx);
-            s.emit_active_call_window(cx);
-            cx.notify();
-        });
-    })
-    .detach();
-}
 
 fn sys_call_toggle_mute(store: Entity<AppStore>, cx: &mut App) {
     let info = store.update(cx, |s, cx| {
@@ -3375,30 +3428,6 @@ fn sys_call_set_audio_device(
             }
             Err(e) => s.show_toast(e, true, cx),
         });
-    })
-    .detach();
-}
-
-fn sys_group_accept(store: Entity<AppStore>, cx: &mut App) {
-    system::sound::stop_ringtone_loop();
-    system::notification::close_incoming_call_notification();
-    let call_id = store.update(cx, |s, cx| {
-        let g = s.group_call.as_mut()?;
-        g.state = "connecting".into();
-        let id = g.call_id.clone();
-        s.emit_incoming_call_window(cx);
-        s.emit_active_call_window(cx);
-        cx.notify();
-        Some(id)
-    });
-    let Some(id) = call_id else { return };
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { api::group_accept(&id).await })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        if let Err(e) = res {
-            store.update(cx, |s, cx| s.show_toast(e, true, cx));
-        }
     })
     .detach();
 }
@@ -3601,6 +3630,7 @@ fn sys_start_group_call(store: Entity<AppStore>, member_ids: Option<Vec<String>>
             members: initial_members,
             ..Default::default()
         });
+        s.emit_incoming_call_window(cx);
         s.emit_active_call_window(cx);
         cx.notify();
         Some((tid, thread.name, thread.avatar))
@@ -3617,7 +3647,11 @@ fn sys_start_group_call(store: Entity<AppStore>, member_ids: Option<Vec<String>>
         .unwrap_or_else(|e| Err(e.to_string()));
         if let Err(e) = res {
             store.update(cx, |s, cx| {
+                if !s.group_call.as_ref().is_some_and(|g| g.state == "calling") {
+                    return;
+                }
                 s.group_call = None;
+                s.emit_incoming_call_window(cx);
                 s.emit_active_call_window(cx);
                 s.show_toast(e, true, cx);
             });

@@ -119,7 +119,30 @@ pub(crate) fn resolve_find_shortcut(
     }
 }
 
-/// Cửa sổ chính của Zalux Mod trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
+/// Trong thời gian khôi phục lúc mở cửa sổ (Wayland `configure` đầu tiên có thể
+/// báo `maximized=false` dù cửa sổ sắp được phóng to), bỏ qua việc lưu hình học
+/// để không ghi đè `maximized: true` đã lưu bằng `false` sai.
+pub(crate) fn should_skip_geom_save_during_restore(
+    expect_maximized: bool,
+    is_maximized: bool,
+    elapsed: std::time::Duration,
+) -> bool {
+    expect_maximized && !is_maximized && elapsed < Duration::from_millis(1200)
+}
+
+/// Khi đăng nhập thành công, chỉ resize khi đang ở khung login nhỏ và không
+/// muốn phóng to — cửa sổ đã mở sẵn ở kích thước chat hợp lệ tuyệt đối không
+/// resize (tránh thu nhỏ cửa sổ vừa maximize trên Wayland), chỉ zoom lại nếu cần.
+pub(crate) fn should_resize_window_on_login(
+    cur_w: f64,
+    cur_h: f64,
+    cur_maximized: bool,
+    want_maximized: bool,
+) -> bool {
+    !cur_maximized && !want_maximized && (cur_w < 500.0 || cur_h < 560.0)
+}
+
+/// Cửa sổ chính của Zalux trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
 /// Shell 3-pane, đồng thời gắn toàn bộ overlay tầng gốc.
 pub struct RootShell {
     store: Entity<AppStore>,
@@ -141,11 +164,13 @@ pub struct RootShell {
     settings_modal: Entity<settings::SettingsModalView>,
     storage_modal: Entity<storage_modal::StorageModalView>,
     contact_manager: Entity<contact_manager::ContactManagerModalView>,
-    lightbox: Entity<lightbox::LightboxView>,
+    lightbox: Option<Entity<lightbox::LightboxView>>,
     modals: Entity<modals::GlobalModalsView>,
     mobile_dock: Entity<mobile_dock::MobileDockView>,
     mobile_view: u8,
     mobile_view_gen: u64,
+    opened_at: std::time::Instant,
+    expect_maximized: bool,
     pending_geom: Option<system::WindowGeom>,
     geom_save_seq: u64,
     last_title_unread: i64,
@@ -202,6 +227,8 @@ fn escape_closes_overlay(s: &AppStore) -> bool {
         || s.thread_menu.is_some()
         || s.side_ctx.is_some()
         || s.side_filter_open
+        || s.side_more_open
+        || s.avatar_menu_open
         || s.react_for.is_some()
         || s.chat_menu
         || s.sticker_open
@@ -213,8 +240,7 @@ fn escape_closes_overlay(s: &AppStore) -> bool {
         || s.profile_modal_open
         || s.person_card.is_some()
         || s.group_popup_open
-        || s.forward_for.is_some()
-        || s.forward_batch.is_some()
+        || !s.forward_msgs().is_empty()
         || s.forward_media.is_some()
         || s.poll_modal_open
         || s.reminder_modal_open
@@ -267,7 +293,7 @@ impl RootShell {
             cx.new(|cx| storage_modal::StorageModalView::new(store.clone(), window, cx));
         let contact_manager =
             cx.new(|cx| contact_manager::ContactManagerModalView::new(store.clone(), window, cx));
-        let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), window, cx, false));
+        let lightbox = None;
         let modals = cx.new(|cx| modals::GlobalModalsView::new(store.clone(), window, cx));
         let mobile_dock = cx.new(|cx| mobile_dock::MobileDockView::new(store.clone(), cx));
 
@@ -301,7 +327,16 @@ impl RootShell {
                 AppEvent::LoggedInChanged(logged_in) => {
                     if *logged_in {
                         let (w, h, max) = system::saved_chat_window_size();
-                        window.resize(zoom::unscaled_window_size(w, h));
+                        this.expect_maximized = max;
+                        this.opened_at = std::time::Instant::now();
+                        let (cur_w, cur_h, cur_max, _) = system::window_geometry(window);
+                        let login_sized =
+                            !cur_max && !window.is_maximized() && (cur_w < 500.0 || cur_h < 560.0);
+                        if should_resize_window_on_login(cur_w, cur_h, cur_max, max)
+                            || (login_sized && max)
+                        {
+                            window.resize(zoom::unscaled_window_size(w, h));
+                        }
                         if max && !window.is_maximized() {
                             window.zoom_window();
                         }
@@ -359,7 +394,17 @@ impl RootShell {
         }));
 
         subs.push(cx.observe_window_bounds(window, |this, window, cx| {
+            if window.is_maximized() {
+                this.expect_maximized = false;
+            }
             let geom = system::window_geometry(window);
+            if should_skip_geom_save_during_restore(
+                this.expect_maximized,
+                geom.2,
+                this.opened_at.elapsed(),
+            ) {
+                return;
+            }
             if this.store.read(cx).logged_in && geom.0 >= 500.0 && geom.1 >= 560.0 {
                 this.pending_geom = Some(geom);
                 this.geom_save_seq = this.geom_save_seq.wrapping_add(1);
@@ -371,7 +416,19 @@ impl RootShell {
                     let to_save = weak
                         .update(cx, |this, _cx| {
                             if this.geom_save_seq == seq {
-                                this.pending_geom.take()
+                                let geom = this.pending_geom.take();
+                                match geom {
+                                    Some(g)
+                                        if should_skip_geom_save_during_restore(
+                                            this.expect_maximized,
+                                            g.2,
+                                            this.opened_at.elapsed(),
+                                        ) =>
+                                    {
+                                        None
+                                    }
+                                    other => other,
+                                }
                             } else {
                                 None
                             }
@@ -444,6 +501,8 @@ impl RootShell {
             mobile_dock,
             mobile_view: 0,
             mobile_view_gen: 0,
+            opened_at: std::time::Instant::now(),
+            expect_maximized: system::saved_chat_window_size().2 || window.is_maximized(),
             pending_geom: None,
             geom_save_seq: 0,
             last_title_unread: -1,
@@ -795,6 +854,7 @@ impl RootShell {
         self.store.update(cx, |s, cx| {
             s.collapsed_drawer_open = false;
             s.side_filter_open = false;
+            s.side_more_open = false;
             cx.notify();
         });
         self.start_floating_slide(false, cx);
@@ -806,7 +866,7 @@ impl RootShell {
     /// trong lúc gõ/đọc kết quả → input bị tháo khỏi cây, mất focus).
     fn has_sidebar_blocking_popover(&self, cx: &App) -> bool {
         let s = self.store.read(cx);
-        s.side_filter_open
+        s.side_filter_open || s.side_more_open
             || s.search_open
             || s.thread_menu.is_some()
             || s.side_ctx.is_some()
@@ -970,9 +1030,7 @@ impl RootShell {
                     return true;
                 }
                 if s.chat_search_open {
-                    s.chat_search_open = false;
-                    s.chat_search_q.clear();
-                    s.chat_search_hits.clear();
+                    s.reset_chat_search();
                     cx.notify();
                     return true;
                 }
@@ -1310,7 +1368,14 @@ fn sync_native_titlebar(window: &Window, theme_name: &str) {
 /// Thanh tiêu đề + vùng kéo đổi kích thước dự phòng (Client-Side Decorations)
 /// chỉ hiển thị khi compositor Wayland (ví dụ GNOME/Mutter trên Ubuntu 26) từ chối
 /// Server-Side Decorations (`Decorations::Client`). Không bao giờ hiện trên Windows/macOS/KDE/X11.
-fn render_csd_titlebar(title: &str, pal: theme::Palette, window: &Window) -> gpui::AnyElement {
+fn render_csd_titlebar(
+    title: &str,
+    pal: theme::Palette,
+    window: &Window,
+    logged_in: bool,
+    expect_maximized: bool,
+    opened_at: std::time::Instant,
+) -> gpui::AnyElement {
     let is_max = window.is_maximized();
     let logo_el = if let Some(logo) = crate::app::media_cache::zalux_logo() {
         gpui::img(gpui::ImageSource::Render(logo))
@@ -1415,7 +1480,22 @@ fn render_csd_titlebar(title: &str, pal: theme::Palette, window: &Window) -> gpu
                     "csd-win-close",
                     "×",
                     true,
-                    Box::new(|window, _| window.remove_window()),
+                    Box::new(move |window, _| {
+                        if logged_in {
+                            let geom = system::window_geometry(window);
+                            if geom.0 >= 500.0
+                                && geom.1 >= 560.0
+                                && !should_skip_geom_save_during_restore(
+                                    expect_maximized,
+                                    geom.2,
+                                    opened_at.elapsed(),
+                                )
+                            {
+                                system::SystemManager::save_window_geometry(geom);
+                            }
+                        }
+                        window.remove_window();
+                    }),
                 )),
         )
         .into_any_element()
@@ -1704,7 +1784,16 @@ impl Render for RootShell {
                 .font_family(theme::current_ui_font_family())
                 .bg(pal.bg)
                 .text_color(pal.text)
-                .when(needs_csd, |d| d.child(render_csd_titlebar(&title, pal, window)))
+                .when(needs_csd, |d| {
+                    d.child(render_csd_titlebar(
+                        &title,
+                        pal,
+                        window,
+                        logged_in,
+                        self.expect_maximized,
+                        self.opened_at,
+                    ))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -1817,7 +1906,14 @@ impl Render for RootShell {
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
 
         if needs_csd {
-            root = root.child(render_csd_titlebar(&title, pal, window));
+            root = root.child(render_csd_titlebar(
+                &title,
+                pal,
+                window,
+                logged_in,
+                self.expect_maximized,
+                self.opened_at,
+            ));
         }
 
         if let Some(bar) = call_bar {
@@ -2609,6 +2705,17 @@ impl Render for RootShell {
                 ) {
                     root = root.child(ov);
                 }
+                // Popover menu `⋯` (#250) ngay cạnh dropdown Phân loại, deferred(65)
+                // giống các popover/menu gốc khác (nổi trên modal thường).
+                if let Some(m) = sidebar::render_side_more_popover(
+                    &self.store,
+                    left_px,
+                    top_px,
+                    (sb_w - 20.0).max(240.0),
+                    cx,
+                ) {
+                    root = root.child(gpui::deferred(m).with_priority(65));
+                }
             }
         }
 
@@ -2643,6 +2750,9 @@ impl Render for RootShell {
                 root = root.child(gpui::deferred(m).with_priority(65));
             }
             if let Some(m) = menu::render_quick_react_bar(&self.store, window, cx) {
+                root = root.child(gpui::deferred(m).with_priority(65));
+            }
+            if let Some(m) = rail::render_avatar_menu_popover(&self.store, cx) {
                 root = root.child(gpui::deferred(m).with_priority(65));
             }
         }
@@ -2714,7 +2824,18 @@ impl Render for RootShell {
         // --- Lightbox ảnh/video toàn màn hình (deferred 55: nổi trên PersonCard 45 & chat 8,
         // đồng thời vẫn cho phép popup cảm xúc & chi tiết cảm xúc chung ở tầng 65 nổi phía trên) ---
         if lightbox_open {
-            root = root.child(gpui::deferred(lightbox::render_lightbox(&self.lightbox)).with_priority(55));
+            if self.lightbox.is_none() {
+                let store_lb = self.store.clone();
+                self.lightbox = Some(
+                    cx.new(|cx| lightbox::LightboxView::new(store_lb, window, cx, false)),
+                );
+            }
+            if let Some(lb) = self.lightbox.as_ref() {
+                root = root.child(gpui::deferred(lightbox::render_lightbox(lb)).with_priority(55));
+            }
+        } else {
+            // Giải phóng hoàn toàn entity Lightbox overlay (kèm observer) khi không mở.
+            self.lightbox = None;
         }
 
         if let Some(dialog) = wallpaper::render(&self.store, pal, lang, cx) {
@@ -2743,7 +2864,11 @@ impl Render for RootShell {
 
 #[cfg(test)]
 mod find_shortcut_tests {
-    use super::{resolve_configured_find_shortcut, resolve_find_shortcut, FindShortcutAction};
+    use super::{
+        resolve_configured_find_shortcut, resolve_find_shortcut, should_resize_window_on_login,
+        should_skip_geom_save_during_restore, FindShortcutAction,
+    };
+    use std::time::Duration;
 
     #[test]
     fn ctrl_or_cmd_f_without_active_thread_opens_global_search() {
@@ -2816,5 +2941,42 @@ mod find_shortcut_tests {
             resolve_configured_find_shortcut(true, false, true, 1),
             Some(GlobalSearch)
         );
+    }
+
+    #[test]
+    fn restore_grace_skips_false_maximized_only_early() {
+        assert!(should_skip_geom_save_during_restore(
+            true,
+            false,
+            Duration::from_millis(400)
+        ));
+        assert!(!should_skip_geom_save_during_restore(
+            true,
+            false,
+            Duration::from_millis(1200)
+        ));
+        assert!(!should_skip_geom_save_during_restore(
+            true,
+            true,
+            Duration::from_millis(100)
+        ));
+        assert!(!should_skip_geom_save_during_restore(
+            false,
+            false,
+            Duration::from_millis(100)
+        ));
+    }
+
+    #[test]
+    fn login_resize_only_from_login_frame_without_want_maximized() {
+        // Khung login 400x640, không maximize -> resize lên khung chat.
+        assert!(should_resize_window_on_login(400.0, 640.0, false, false));
+        // Đã ở khung chat hợp lệ do boot_win mở -> không resize phá maximize.
+        assert!(!should_resize_window_on_login(1180.0, 780.0, false, true));
+        assert!(!should_resize_window_on_login(1180.0, 780.0, false, false));
+        // Đang maximized -> không resize.
+        assert!(!should_resize_window_on_login(400.0, 640.0, true, false));
+        // Muốn maximize -> helper không resize (caller chỉ resize khi login-sized).
+        assert!(!should_resize_window_on_login(400.0, 640.0, false, true));
     }
 }

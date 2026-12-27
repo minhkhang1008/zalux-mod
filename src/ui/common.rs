@@ -1608,7 +1608,13 @@ fn hash_text_seed(text: &str) -> u64 {
 
 /// Dựng văn bản tin nhắn có nhúng sprite emoji Zalo (`api::tokenize_emoji`) và tự động
 /// nhận diện liên kết `http://` / `https://` (gồm `meet.google.com`, v.v.) thành liên kết bấm được.
-pub fn render_rich_text(text: &str, font_px: f32, color: Hsla, pal: Palette) -> AnyElement {
+pub fn render_rich_text(
+    store: &Entity<AppStore>,
+    text: &str,
+    font_px: f32,
+    color: Hsla,
+    pal: Palette,
+) -> AnyElement {
     let seed = hash_text_seed(text);
     let emoji_px = (font_px * 1.28).round().clamp(16.0, 26.0);
     let line_h = px((font_px * 1.46).round());
@@ -1696,6 +1702,7 @@ pub fn render_rich_text(text: &str, font_px: f32, color: Hsla, pal: Palette) -> 
                             }
                             TextLinkPart::Url(url) => {
                                 let url_owned = url.to_string();
+                                let st_url = store.clone();
                                 let link_id = ElementId::Name(SharedString::from(format!(
                                     "rich-link-{seed:x}-{line_idx}-{tok_idx}"
                                 )));
@@ -1717,7 +1724,9 @@ pub fn render_rich_text(text: &str, font_px: f32, color: Hsla, pal: Palette) -> 
                                         })
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
-                                            crate::app::open_external(&url_owned);
+                                            crate::app::social_actions::open_link(
+                                                &st_url, &url_owned, cx,
+                                            );
                                         })
                                         .child(url.to_string()),
                                 );

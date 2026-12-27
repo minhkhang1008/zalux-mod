@@ -217,10 +217,17 @@ pub fn group_accept(store: Entity<AppStore>, cx: &mut App) {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { api::group_accept(&id).await }).await;
-        if let Ok(Err(e)) = res {
+        let requested = id.clone();
+        let res = spawn_bg(async move { api::group_accept(&requested).await })
+            .await.unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = res {
             store.update(cx, |s, cx| {
-                if s.logged_in && s.session_gen == sess_gen {
+                if s.logged_in && s.session_gen == sess_gen
+                    && s.group_call.as_ref().is_some_and(|g| g.call_id == id && g.state == "connecting")
+                {
+                    s.group_call = None;
+                    s.emit_incoming_call_window(cx);
+                    s.emit_active_call_window(cx);
                     s.show_toast(e, true, cx);
                 }
             });
@@ -755,9 +762,14 @@ pub fn call_accept_opts(store: Entity<AppStore>, cam_start_off: bool, cx: &mut A
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
+        let expected = call_id.clone();
         let res =
             spawn_bg(async move { api::call_accept_with_options(&call_id, cam_start_off).await })
                 .await;
+        if !store.read_with(cx, |s, _| s.call_state.as_ref().is_some_and(|c|
+            c.state == "connecting" && c.call_id.to_string() == expected)) {
+            return;
+        }
         match res {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => end_call_with_error_async(store, sess_gen, e, cx),
@@ -793,6 +805,9 @@ pub fn call_decline(store: Entity<AppStore>, cx: &mut App) {
         .await;
         store.update(cx, |s, cx| {
             if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            if !s.call_state.as_ref().is_some_and(|c| c.state == "incoming-ended") {
                 return;
             }
             s.call_state = None;
@@ -937,7 +952,7 @@ pub fn call_decline_with_reply(store: Entity<AppStore>, message: String, cx: &mu
                 {
                     s.group_call = None;
                 }
-            } else {
+            } else if s.call_state.as_ref().is_some_and(|c| c.state == "incoming-ended") {
                 s.call_state = None;
             }
             s.emit_incoming_call_window(cx);
@@ -975,6 +990,9 @@ pub fn call_hangup(store: Entity<AppStore>, cx: &mut App) {
         .await;
         store.update(cx, |s, cx| {
             if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            if !s.call_state.as_ref().is_some_and(|c| c.state == "ended") {
                 return;
             }
             s.call_state = None;

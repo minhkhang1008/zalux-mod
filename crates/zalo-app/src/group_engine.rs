@@ -156,6 +156,61 @@ fn emit(core: &AppCore) {
     }
 }
 
+/// Callback rollback khi mở camera nhóm thất bại/bận: bắt sẵn `tokio::runtime::Handle`
+/// từ caller (vì callback chạy trên `std::thread::spawn` capture ngoài Tokio), chỉ rollback
+/// nếu `cid` và `cam_stop` vẫn khớp phiên hiện tại, tắt `cam_on`/`cam_capture_started`,
+/// phát lại state + broadcast media state mới.
+fn group_cam_capture_failed_rollback(
+    core: Arc<AppCore>,
+    cid: String,
+    expected_cam_stop: Arc<AtomicBool>,
+) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+    let rt = tokio::runtime::Handle::try_current().ok();
+    Some(Box::new(move || {
+        let mut matched = false;
+        if let Ok(mut st) = core.group.lock() {
+            let cur = st
+                .call
+                .as_ref()
+                .map(|c| c.ring.call_id.clone())
+                .or_else(|| st.ring.as_ref().map(|r| r.call_id.clone()));
+            let same_capture = st
+                .cam_stop
+                .as_ref()
+                .is_some_and(|cur_stop| Arc::ptr_eq(cur_stop, &expected_cam_stop));
+            if cur.as_deref() == Some(cid.as_str()) && same_capture {
+                matched = true;
+                st.cam_on = false;
+                st.cam_capture_started = false;
+                if let Some(old) = st.cam_stop.take() {
+                    old.store(true, Ordering::Relaxed);
+                }
+                if let Some(media) = st.media.as_ref() {
+                    media.set_camera_on(false);
+                }
+                let cs = if st.media.is_some() {
+                    ACTIVE_MEDIA_CALL_STATE
+                } else {
+                    IN_ROOM_CALL_STATE
+                };
+                let muted = st.muted;
+                if let Some(gc) = st.call.as_mut() {
+                    gc.set_self_media_state(muted, false, cs);
+                }
+            }
+        }
+        if matched {
+            emit(&core);
+            if let Some(handle) = rt {
+                let core2 = core.clone();
+                handle.spawn(async move {
+                    broadcast_media(&core2).await;
+                });
+            }
+        }
+    }))
+}
+
 fn emit_ended(core: &AppCore, call_id: &str, conv_id: &str) {
     core.emit(
         "group-call-ended",
@@ -734,14 +789,20 @@ fn remap_partners_to_short(ring: &mut GroupRing) {
         .collect();
 }
 
-fn clear_pending(core: &AppCore, err: &str) {
-    if let Ok(mut st) = core.group.lock() {
+fn end_failed_call(core: &AppCore, ring: &GroupRing, gen: u64, err: &str) {
+    {
+        let Ok(mut st) = core.group.lock() else {
+            return;
+        };
+        if st.gen != gen {
+            return;
+        }
         stop_media(&mut st);
         st.ring = None;
         st.phase = "ended".into();
         st.error = Some(err.to_string());
     }
-    emit(core);
+    emit_ended(core, &ring.call_id, ring.effective_group_id());
 }
 
 // ---------------------------------------------------------------------------
@@ -831,7 +892,7 @@ pub async fn start(
     let span = (0x7fffffffu64).saturating_sub(1_000_000_000);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64 ^ (d.as_secs() as u64) << 20)
+        .map(|d| d.subsec_nanos() as u64 ^ d.as_secs() << 20)
         .unwrap_or(0);
     let call_id = 1_000_000_000 + nanos % span.max(1);
     let mut seen_ids: Vec<String> = Vec::new();
@@ -930,6 +991,8 @@ pub async fn start(
     // Mở camera preview `grp-local` ngay lập tức ở pha `calling` (khớp ZWC `openMedia` & gọi 1-1),
     // sau khi SFU `GroupMediaRunner` sẵn sàng sẽ nối thẳng `video_sink` mà không mở lại V4L2.
     if let Some((cid, sink, call_stop, cam_stop)) = early_preview {
+        let rollback =
+            group_cam_capture_failed_rollback(core.clone(), cid.clone(), cam_stop.clone());
         call_video::start_capture_to_with_preview(
             core.clone(),
             cid,
@@ -937,6 +1000,7 @@ pub async fn start(
             call_stop,
             cam_stop,
             20,
+            rollback,
         );
     }
     glog(
@@ -952,7 +1016,7 @@ pub async fn start(
     let resp = match group_http(core, 12433, &payload).await {
         Ok(v) => v,
         Err(e) => {
-            clear_pending(core, &e);
+            end_failed_call(core, &ring, gen, &e);
             return Err(e);
         }
     };
@@ -972,7 +1036,7 @@ pub async fn start(
         } else {
             format!("Không tạo được cuộc gọi nhóm (err={ec12433}, status={st12433})")
         };
-        clear_pending(core, &err);
+        end_failed_call(core, &ring, gen, &err);
         return Err(err);
     }
     ring.absorb_signal_response(&resp);
@@ -1155,13 +1219,13 @@ pub async fn accept(core: &Arc<AppCore>, call_id: &str) -> Result<Value, String>
         let resp = match group_http(core, op, &payload).await {
             Ok(v) => v,
             Err(e) => {
-                clear_pending(core, &e);
+                end_failed_call(core, &ring, gen, &e);
                 return Err(e);
             }
         };
         if group_failed(&resp, op == 12043) {
             let err = "Không vào được cuộc gọi nhóm".to_string();
-            clear_pending(core, &err);
+            end_failed_call(core, &ring, gen, &err);
             return Err(err);
         }
         glog(core, format!("step {op} err={}", resp.get("error_code").and_then(|x| x.as_i64()).unwrap_or(-1)));
@@ -1297,6 +1361,7 @@ fn start_media(core: Arc<AppCore>, ring: GroupRing, gen: u64) {
     };
     cfg.data_dir = Some(core.data_dir.clone());
     let call_id = ring.call_id.clone();
+    let call_id_events = call_id.clone();
     let video_enabled = ring.video;
     let (video_tx, mut video_rx) = mpsc::channel::<GroupVideoFrame>(16);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<MediaEvent>();
@@ -1438,7 +1503,20 @@ fn start_media(core: Arc<AppCore>, ring: GroupRing, gen: u64) {
                 }
             });
             if let Some((sink, call_stop, cam_stop)) = spawn_cap {
-                call_video::start_capture_to_with_preview(core2, call_id, sink, call_stop, cam_stop, 20);
+                let rollback = group_cam_capture_failed_rollback(
+                    core2.clone(),
+                    call_id.clone(),
+                    cam_stop.clone(),
+                );
+                call_video::start_capture_to_with_preview(
+                    core2,
+                    call_id,
+                    sink,
+                    call_stop,
+                    cam_stop,
+                    20,
+                    rollback,
+                );
             }
         }
         Err(e) => {
@@ -1465,6 +1543,22 @@ fn start_media(core: Arc<AppCore>, ring: GroupRing, gen: u64) {
                 MediaEvent::AudioDeviceFailed(device) => {
                     core4.emit("call-audio-device", json!({"device": device}))
                 }
+                MediaEvent::DeviceBusy {
+                    kind,
+                    device,
+                    holder_profile_id,
+                    holder_name,
+                } => core4.emit(
+                    "media-device-busy",
+                    json!({
+                        "kind": kind,
+                        "device": device,
+                        "holder_profile_id": holder_profile_id,
+                        "holder_name": holder_name,
+                        "call_id": call_id_events.clone(),
+                        "is_group": true,
+                    }),
+                ),
                 MediaEvent::PeerEnded => {
                     let _ = hangup(&core4).await;
                     break;
@@ -1624,7 +1718,7 @@ pub async fn hangup(core: &Arc<AppCore>) -> Result<Value, String> {
         Out::Cancel(ring) => {
             glog(core, format!("HANGUP (calling) call={}", ring.call_id));
             record_group_call_badge(core, &ring, 0, "me");
-            emit_ended(core, &ring.call_id, &ring.effective_group_id());
+            emit_ended(core, &ring.call_id, ring.effective_group_id());
             let _ = group_http(core, 12437, &ring.cancel_payload()).await;
             Ok(json!({"ok": true}))
         }
@@ -1633,7 +1727,7 @@ pub async fn hangup(core: &Arc<AppCore>) -> Result<Value, String> {
             if finish.is_some() {
                 record_group_call_badge(core, &ring, duration, "me");
             }
-            emit_ended(core, &ring.call_id, &ring.effective_group_id());
+            emit_ended(core, &ring.call_id, ring.effective_group_id());
             if let Some(finish) = finish {
                 let _ = group_http(core, 12438, &ring.endcall_payload()).await;
                 let _ = group_http(core, 12446, &finish).await;
@@ -1663,7 +1757,7 @@ pub async fn decline(core: &Arc<AppCore>, call_id: &str) -> Result<Value, String
         ring
     };
     glog(core, format!("DECLINE (local dismiss) call={}", ring.call_id));
-    emit_ended(core, &ring.call_id, &ring.effective_group_id());
+    emit_ended(core, &ring.call_id, ring.effective_group_id());
     Ok(json!({"ok": true}))
 }
 
@@ -1799,7 +1893,17 @@ pub async fn set_camera(core: &Arc<AppCore>, on: bool) -> Result<Value, String> 
     }
     let _ = ss_off_payload;
     if let Some((cid, sink, call_stop, cam_stop)) = spawn_cap {
-        call_video::start_capture_to_with_preview(core.clone(), cid, sink, call_stop, cam_stop, 20);
+        let rollback =
+            group_cam_capture_failed_rollback(core.clone(), cid.clone(), cam_stop.clone());
+        call_video::start_capture_to_with_preview(
+            core.clone(),
+            cid,
+            sink,
+            call_stop,
+            cam_stop,
+            20,
+            rollback,
+        );
     }
     emit(core);
     broadcast_media(core).await;
@@ -2203,13 +2307,13 @@ pub async fn rejoin(
     let resp = match group_http(core, 12043, &join_p).await {
         Ok(v) => v,
         Err(e) => {
-            clear_pending(core, &e);
+            end_failed_call(core, &ring, gen, &e);
             return Err(e);
         }
     };
     if group_failed(&resp, true) {
         let err = "Cuộc gọi nhóm đã kết thúc".to_string();
-        clear_pending(core, &err);
+        end_failed_call(core, &ring, gen, &err);
         return Err(err);
     }
     ring.absorb_signal_response(&resp);
@@ -2505,6 +2609,76 @@ mod tests {
             .expect_err("phải từ chối khi screen_share_pending=true");
         assert!(err.contains("Đang mở"), "unexpected err: {err}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn core_with_events(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        Arc<AppCore>,
+        tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("zalo-app-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Arc::new(AppCore::new(dir.clone(), tx).expect("core"));
+        core.db.set_setting("short_uid", "466795960");
+        (dir, core, rx)
+    }
+
+    fn group_events(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
+    ) -> Vec<(String, Value)> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|(name, _)| name.starts_with("group-call-"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn failed_start_tells_the_ui_the_call_ended() {
+        let (dir, core, mut rx) = core_with_events("grp-start-failed");
+        let member = ("1199030532497728607".into(), "Minh Anh".into(), String::new());
+
+        start(&core, "g511554024108118419", "Nhóm test", "", false, &[member])
+            .await
+            .expect_err("no session, so the request must fail");
+
+        let events = group_events(&mut rx);
+        let (last, ended) = events.last().expect("events");
+        assert_eq!(events[0].1["state"], "calling");
+        assert_eq!(last, "group-call-ended");
+        assert_eq!(ended["call_id"], events[0].1["call_id"]);
+        assert!(!core.group.active());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn late_failure_leaves_a_newer_call_alone() {
+        let (dir, core, mut rx) = core_with_events("grp-late-failure");
+        let ring = |call_id| {
+            GroupRing::new_outgoing(
+                call_id,
+                "511554024108118419".to_string(),
+                "Nhóm test".to_string(),
+                String::new(),
+                466795960,
+                false,
+                vec![],
+            )
+        };
+        let old_gen = core.group.next_gen();
+        {
+            let mut st = core.group.lock().unwrap();
+            st.ring = Some(ring(1_500_000_002));
+            st.phase = "calling".into();
+            st.gen = core.group.next_gen();
+        }
+
+        end_failed_call(&core, &ring(1_500_000_001), old_gen, "timeout");
+
+        assert!(group_events(&mut rx).is_empty());
+        assert!(core.group.active());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

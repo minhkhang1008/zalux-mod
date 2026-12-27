@@ -2976,6 +2976,26 @@ pub fn clear_all_caches() {
     if let Ok(mut g) = send2me_id_cache().lock() {
         *g = None;
     }
+    if let Ok(mut map) = user_global_links().lock() {
+        map.clear();
+    }
+    if let Ok(mut cache) = noto_extra_cells_cache().lock() {
+        cache.clear();
+    }
+    crate::ui::menu::clear_react_profiles();
+}
+
+/// Thu gọn cache lạnh khi ẩn xuống khay hệ thống: xóa trang lịch sử cũ + cache
+/// media theo hội thoại và thả decoded `EMOJI_SHEET`/`NOTO_EXTRA_SHEET` khỏi RAM
+/// (lần sau cần sẽ tự nạp lại từ đĩa). Giữ nguyên cache hội thoại đang mở.
+pub fn trim_cold_caches_for_tray() {
+    if let Ok(mut map) = older_page_cache().lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = thread_media_cache().lock() {
+        map.clear();
+    }
+    drop_emoji_sheet();
 }
 
 /// Số tin nhắn nạp mỗi trang khi cuộn lên xem lịch sử cũ (`history_before` / `prewarm_older`).
@@ -3692,6 +3712,126 @@ pub fn star(tid: &str, ts: i64, text: &str) -> Result<(), String> {
     core().toggle_star(tid, ts, text).map(|_| ())
 }
 
+/// Loại nội dung khi lọc nhanh tìm kiếm trong hội thoại (#210).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatSearchKind {
+    #[default]
+    All,
+    Photo,
+    Video,
+    File,
+    Link,
+    Voice,
+}
+
+impl ChatSearchKind {
+    /// Chuỗi loại nội dung gửi xuống tầng DB; `None` nghĩa là mọi loại.
+    pub fn as_db_str(&self) -> Option<&'static str> {
+        match self {
+            ChatSearchKind::All => None,
+            ChatSearchKind::Photo => Some("photo"),
+            ChatSearchKind::Video => Some("video"),
+            ChatSearchKind::File => Some("file"),
+            ChatSearchKind::Link => Some("link"),
+            ChatSearchKind::Voice => Some("voice"),
+        }
+    }
+}
+
+/// Mốc thời gian khi lọc nhanh tìm kiếm trong hội thoại (#210).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatSearchTimeRange {
+    #[default]
+    Any,
+    Today,
+    Last7Days,
+    Last30Days,
+    ThisMonth,
+    Last90Days,
+}
+
+impl ChatSearchTimeRange {
+    /// Mốc bắt đầu (Unix ms) cho `now_ms`; `None` nghĩa là mọi lúc. `Today` và
+    /// `ThisMonth` tính theo giờ địa phương tại mốc `now_ms`, các mốc "N ngày
+    /// qua" trừ chuẩn theo mili-giây.
+    pub fn to_from_ts(&self, now_ms: i64) -> Option<i64> {
+        const DAY_MS: i64 = 86_400_000;
+        match self {
+            ChatSearchTimeRange::Any => None,
+            ChatSearchTimeRange::Today => Some(local_day_start_ms(now_ms)),
+            ChatSearchTimeRange::ThisMonth => Some(local_month_start_ms(now_ms)),
+            ChatSearchTimeRange::Last7Days => Some(now_ms.saturating_sub(7 * DAY_MS)),
+            ChatSearchTimeRange::Last30Days => Some(now_ms.saturating_sub(30 * DAY_MS)),
+            ChatSearchTimeRange::Last90Days => Some(now_ms.saturating_sub(90 * DAY_MS)),
+        }
+    }
+}
+
+fn local_offset_at_ms(now_ms: i64) -> time::UtcOffset {
+    let Ok(dt) = time::OffsetDateTime::from_unix_timestamp_nanos(
+        (now_ms as i128).saturating_mul(1_000_000),
+    ) else {
+        return time::UtcOffset::UTC;
+    };
+    time::UtcOffset::local_offset_at(dt).unwrap_or(time::UtcOffset::UTC)
+}
+
+fn local_day_start_ms(now_ms: i64) -> i64 {
+    const DAY_MS: i64 = 86_400_000;
+    let Ok(dt) =
+        time::OffsetDateTime::from_unix_timestamp_nanos((now_ms as i128).saturating_mul(1_000_000))
+    else {
+        return now_ms.saturating_sub(now_ms.rem_euclid(DAY_MS));
+    };
+    let offset = local_offset_at_ms(now_ms);
+    let local = dt.to_offset(offset);
+    let start = time::PrimitiveDateTime::new(local.date(), time::Time::MIDNIGHT)
+        .assume_offset(offset);
+    (start.unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+fn local_month_start_ms(now_ms: i64) -> i64 {
+    let Ok(dt) =
+        time::OffsetDateTime::from_unix_timestamp_nanos((now_ms as i128).saturating_mul(1_000_000))
+    else {
+        return local_day_start_ms(now_ms);
+    };
+    let offset = local_offset_at_ms(now_ms);
+    let local = dt.to_offset(offset);
+    let date = local.date();
+    let first = time::Date::from_calendar_date(date.year(), date.month(), 1).unwrap_or(date);
+    let start =
+        time::PrimitiveDateTime::new(first, time::Time::MIDNIGHT).assume_offset(offset);
+    (start.unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+/// Phân loại thuần 1 tin theo `msg_type`/nội dung cho bộ lọc tìm kiếm trong
+/// hội thoại (dùng cho huy hiệu loại ở danh sách kết quả và khi gộp tin cục bộ).
+pub fn chat_search_kind_of(msg_type: &str, text: &str) -> ChatSearchKind {
+    let mt = msg_type.trim().to_lowercase();
+    if mt.contains("voice") {
+        ChatSearchKind::Voice
+    } else if mt.contains("video") {
+        ChatSearchKind::Video
+    } else if mt.contains("photo") || mt == "image" {
+        ChatSearchKind::Photo
+    } else if mt.contains("file") {
+        ChatSearchKind::File
+    } else if mt.contains("link")
+        || mt.contains("recommended")
+        || (mt != "chat.undo"
+            && mt != "recall"
+            && {
+                let tl = text.to_ascii_lowercase();
+                tl.contains("http://") || tl.contains("https://") || tl.contains("zalo.me/")
+            })
+    {
+        ChatSearchKind::Link
+    } else {
+        ChatSearchKind::All
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SearchHit {
     pub thread_id: String,
@@ -3701,6 +3841,20 @@ pub struct SearchHit {
     pub text: String,
     pub ts: i64,
     pub mine: bool,
+    /// Loại tin gốc (`chat.photo.msg`, `share.file`, ...); rỗng khi tương thích ngược.
+    pub msg_type: String,
+    /// Thumbnail preview (ảnh/video/link) cho kết quả tìm kiếm (#210).
+    pub media_thumb: String,
+    /// URL media/file/voice/link gốc của tin (#210).
+    pub media_url: String,
+    /// Tiêu đề thật: caption ảnh/video, tên tệp, tiêu đề link (#210).
+    pub media_title: String,
+    /// Dung lượng tệp (bytes) nếu là tin file (#210).
+    pub media_size: u64,
+    /// Thời lượng ms nếu là video/voice (#210).
+    pub media_duration_ms: u64,
+    /// Ngữ cảnh tin chữ liền trước trong cùng hội thoại (#210).
+    pub context_prev: String,
 }
 
 pub async fn search_messages(tid: Option<&str>, query: &str, limit: usize) -> Vec<SearchHit> {
@@ -3719,6 +3873,63 @@ pub async fn search_messages(tid: Option<&str>, query: &str, limit: usize) -> Ve
                 text: str_of(&v, "text"),
                 ts: v.get("ts").and_then(|x| x.as_i64()).unwrap_or(0),
                 mine: str_of(&v, "from") == "me",
+                msg_type: str_of(&v, "msg_type"),
+                ..Default::default()
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Tìm/lọc tin nhắn trong 1 hội thoại theo bộ lọc thông minh (#210): kết hợp
+/// từ khoá FTS5 hoặc lọc thuần theo loại/người gửi/thời gian không cần từ khoá.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_messages_filtered(
+    tid: &str,
+    query: &str,
+    kind: ChatSearchKind,
+    sender_uid: Option<&str>,
+    from_ts: Option<i64>,
+    to_ts: Option<i64>,
+    limit: usize,
+) -> Vec<SearchHit> {
+    let tid = tid.to_string();
+    let q = query.to_string();
+    let sender = sender_uid
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        let filter = zalo_app::db::MessageSearchFilter {
+            content_kind: kind.as_db_str().map(str::to_string),
+            sender_uid: sender,
+            from_ts,
+            to_ts,
+        };
+        match core().search_messages_filtered(&tid, &q, &filter, limit) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("[search] db search_messages_filtered failed: {e}");
+                Vec::new()
+            }
+        }
+            .into_iter()
+            .map(|v| SearchHit {
+                thread_id: str_of(&v, "thread_id"),
+                msg_id: str_of(&v, "msgId"),
+                cli_id: str_of(&v, "cliMsgId"),
+                sender: str_of(&v, "sender"),
+                text: str_of(&v, "text"),
+                ts: v.get("ts").and_then(|x| x.as_i64()).unwrap_or(0),
+                mine: str_of(&v, "from") == "me",
+                msg_type: str_of(&v, "msg_type"),
+                media_thumb: str_of(&v, "media_thumb"),
+                media_url: str_of(&v, "media_url"),
+                media_title: str_of(&v, "media_title"),
+                media_size: num_of(&v, "media_size").max(0) as u64,
+                media_duration_ms: num_of(&v, "media_duration_ms").max(0) as u64,
+                context_prev: str_of(&v, "context_prev"),
             })
             .collect()
     })
@@ -6258,22 +6469,100 @@ pub fn related_replies(tid: &str, msg_id: &str, cli_id: &str) -> Vec<Message> {
         .unwrap_or_default()
 }
 
-/// Hình học cửa sổ lightbox đã lưu: `(x, y, width, height, maximized)`.
-pub fn lightbox_window_bounds() -> Option<(f32, f32, f32, f32, bool)> {
-    let raw = core().db.setting("lightbox_window")?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
+/// Parse thuần hình học cửa sổ lightbox từ JSON đã lưu: số float (`1376.0`),
+/// số nguyên lẫn chuỗi số đều hợp lệ (lỗi cũ `num_of` chỉ gọi `as_i64()` nên
+/// JSON float luôn về `0`, bị bộ lọc ngưỡng loại bỏ — #249).
+pub(crate) fn parse_lightbox_window_bounds(
+    raw: &str,
+) -> Option<(f32, f32, f32, f32, bool)> {
+    fn float_of(v: &Value, key: &str) -> f32 {
+        match v.get(key) {
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) as f32,
+            Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0) as f32,
+            _ => 0.0,
+        }
+    }
+    let v: Value = serde_json::from_str(raw).ok()?;
     Some((
-        num_of(&v, "x") as f32,
-        num_of(&v, "y") as f32,
-        num_of(&v, "w") as f32,
-        num_of(&v, "h") as f32,
+        float_of(&v, "x"),
+        float_of(&v, "y"),
+        float_of(&v, "w"),
+        float_of(&v, "h"),
         bool_of(&v, "maximized"),
     ))
 }
 
+/// Cache RAM hình học lightbox: `None` (ngoài) = chưa prewarm; `Some(None)` = DB trống.
+/// Đọc trên UI thread chỉ chạm mutex O(1) này, tuyệt đối không gọi SQLite đồng bộ.
+static LIGHTBOX_WIN_CACHE: OnceLock<Mutex<Option<Option<(f32, f32, f32, f32, bool)>>>> =
+    OnceLock::new();
+
+fn lightbox_win_cache() -> &'static Mutex<Option<Option<(f32, f32, f32, f32, bool)>>> {
+    LIGHTBOX_WIN_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn set_lightbox_win_cache(v: Option<(f32, f32, f32, f32, bool)>) {
+    if let Ok(mut g) = lightbox_win_cache().lock() {
+        *g = Some(v);
+    }
+}
+
+/// Nạp hình học lightbox từ DB vào cache RAM (1 lần, chạy luồng nền lúc khởi động).
+/// Không ghi đè nếu người dùng đã kịp lưu hình học mới vào cache RAM trong phiên này.
+pub fn prewarm_lightbox_window_bounds() {
+    let parsed = core()
+        .db
+        .setting("lightbox_window")
+        .as_deref()
+        .and_then(parse_lightbox_window_bounds);
+    if let Ok(mut g) = lightbox_win_cache().lock() {
+        if g.is_none() {
+            *g = Some(parsed);
+        }
+    }
+}
+
+/// Hình học cửa sổ lightbox đã lưu: `(x, y, width, height, maximized)` — đọc từ cache RAM.
+pub fn lightbox_window_bounds() -> Option<(f32, f32, f32, f32, bool)> {
+    let cached = lightbox_win_cache()
+        .lock()
+        .ok()
+        .and_then(|g| *g);
+    match cached {
+        Some(v) => v,
+        None => {
+            #[cfg(test)]
+            {
+                // Test chưa prewarm: fallback đọc DB (không nằm trên UI thread của app thật).
+                let raw = core().db.setting("lightbox_window")?;
+                let parsed = parse_lightbox_window_bounds(&raw);
+                set_lightbox_win_cache(parsed);
+                parsed
+            }
+            #[cfg(not(test))]
+            {
+                None
+            }
+        }
+    }
+}
+
 pub fn save_lightbox_window_bounds(x: f32, y: f32, w: f32, h: f32, maximized: bool) {
+    // Cập nhật cache RAM ngay để lần mở tiếp theo trong cùng phiên thấy ngay.
+    set_lightbox_win_cache(Some((x, y, w, h, maximized)));
     let v = json!({"x": x, "y": y, "w": w, "h": h, "maximized": maximized});
     core().db.set_setting("lightbox_window", &v.to_string());
+}
+
+/// Cập nhật cache RAM đồng bộ O(1) rồi đẩy ghi SQLite xuống nền (`spawn_bg` → `spawn_blocking`).
+pub fn save_lightbox_window_bounds_async(x: f32, y: f32, w: f32, h: f32, maximized: bool) {
+    set_lightbox_win_cache(Some((x, y, w, h, maximized)));
+    drop(crate::app::spawn_bg(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            save_lightbox_window_bounds(x, y, w, h, maximized)
+        })
+        .await;
+    }));
 }
 
 /// Thông tin nhóm xem trước từ link mời công khai (`/api/group/link/ginfo`, #122).
@@ -6323,28 +6612,120 @@ pub async fn join_group_by_link(link: &str) -> Result<i64, String> {
 }
 
 /// Mã mời nếu `url` là link tham gia nhóm Zalo (`zalo.me/g/<code>`), để mở
-/// xem trước trong app thay vì trình duyệt (#122). Chấp nhận cả dạng thiếu scheme.
+/// xem trước trong app thay vì trình duyệt (#122, #239). Chấp nhận scheme/host
+/// không phân biệt hoa thường (`http://`/`https://`, `zalo.me`/`www.zalo.me`),
+/// dạng thiếu scheme, URL `zalo://` chứa đoạn `zalo.me/g/<code>`, và cắt dấu
+/// câu cuối câu bị dính theo link (`)`, `.`, `,`, `]`, `>`, `"`, `'`).
 pub fn group_invite_link_code(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let after_host = rest
-        .strip_prefix("zalo.me/")
-        .or_else(|| rest.strip_prefix("www.zalo.me/"))?;
-    let code = after_host.strip_prefix("g/")?;
-    let code = code
-        .split(['?', '#', '/'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if code.is_empty() {
-        None
-    } else {
-        Some(code)
+    fn trim_trailing_punct(s: &str) -> &str {
+        s.trim_end_matches([')', '.', ',', ']', '>', '"', '\''])
     }
+    // Percent-decode nhẹ (`%3A`→`:`, `%2F`→`/`, `%3F`→`?`, `%26`→`&`, `%3D`→`=`...)
+    // cho dạng `zalo://open?link=https%3A%2F%2Fzalo.me%2Fg%2F<...>`: không thêm crate.
+    fn percent_decode_light(s: &str) -> String {
+        fn hex_val(b: u8) -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        }
+        let bytes = s.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    let trimmed_raw = trim_trailing_punct(
+        url.trim()
+            .trim_start_matches(['(', '[', '{', '"', '\'', '<']),
+    );
+    if trimmed_raw.is_empty() {
+        return None;
+    }
+    let is_zalo_pre = trimmed_raw
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("zalo://"));
+    let decoded_buf: String;
+    let trimmed: &str = if is_zalo_pre {
+        decoded_buf = percent_decode_light(trimmed_raw);
+        &decoded_buf
+    } else {
+        trimmed_raw
+    };
+    // Bản sao ASCII-lowercase giữ nguyên độ dài byte để cắt theo chỉ số an toàn.
+    let lower = trimmed.to_ascii_lowercase();
+    let (rest, rest_lower, is_zalo_scheme) = if let Some(r) = lower.strip_prefix("https://") {
+        (&trimmed[8..], r, false)
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        (&trimmed[7..], r, false)
+    } else if let Some(r) = lower.strip_prefix("zalo://") {
+        (&trimmed[7..], r, true)
+    } else {
+        (trimmed, lower.as_str(), false)
+    };
+    // Độ lệch scheme (`https://`/`http://`/`zalo://`/không có) trong chuỗi gốc:
+    // `code_start` tính theo `rest` phải cộng thêm độ lệch này khi cắt `trimmed`.
+    let scheme_len = trimmed.len() - rest.len();
+    // Dạng chuẩn: phần còn lại bắt đầu bằng host `zalo.me/g/` (hoặc `www.`).
+    let after_host_lower = rest_lower
+        .strip_prefix("www.zalo.me/")
+        .or_else(|| rest_lower.strip_prefix("zalo.me/"));
+    let code_start = match after_host_lower {
+        Some(after) => {
+            let host_len = rest_lower.len() - after.len();
+            let after_g = after.strip_prefix("g/")?;
+            host_len + (after.len() - after_g.len())
+        }
+        None => {
+            // `zalo://...` chứa tham số/đoạn `zalo.me/g/<code>` ở phía sau.
+            if !is_zalo_scheme {
+                return None;
+            }
+            let idx = rest_lower.find("zalo.me/g/")?;
+            let before = &rest_lower[..idx];
+            let boundary_ok = before.is_empty()
+                || before.ends_with(['/', '.', '=', '?', '&', ':', '%']);
+            if !boundary_ok {
+                return None;
+            }
+            idx + "zalo.me/g/".len()
+        }
+    };
+    // Tách mã theo `?`/`#`/`/`/`&` và khoảng trắng để không dính `&utm_source=...`.
+    let raw_code = trimmed[scheme_len + code_start..]
+        .split(|c: char| matches!(c, '?' | '#' | '/' | '&') || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    let code = trim_trailing_punct(raw_code.trim()).to_string();
+    // Ràng buộc ký tự mã mời hợp lệ (chống dính query/path lạ hoặc mã quá dài).
+    if !code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+/// Link mời nhóm chuẩn hoá `https://zalo.me/g/<code>` từ mọi biến thể URL (#239),
+/// dùng để chuyển tiếp qua CLI/single-instance và nạp vào preview trong app.
+pub fn canonical_group_invite_link(url: &str) -> Option<String> {
+    group_invite_link_code(url).map(|code| format!("https://zalo.me/g/{code}"))
 }
 
 pub async fn update_group_settings(gid: &str, settings: &GroupSettings) -> Result<(), String> {
@@ -9597,6 +9978,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chat_search_time_range_fixed_day_offsets() {
+        const DAY: i64 = 86_400_000;
+        let now = 1_700_123_456_789;
+        assert_eq!(ChatSearchTimeRange::Any.to_from_ts(now), None);
+        assert_eq!(
+            ChatSearchTimeRange::Last7Days.to_from_ts(now),
+            Some(now - 7 * DAY)
+        );
+        assert_eq!(
+            ChatSearchTimeRange::Last30Days.to_from_ts(now),
+            Some(now - 30 * DAY)
+        );
+        assert_eq!(
+            ChatSearchTimeRange::Last90Days.to_from_ts(now),
+            Some(now - 90 * DAY)
+        );
+    }
+
+    #[test]
+    fn chat_search_time_range_today_and_this_month_use_local_midnight() {
+        const DAY: i64 = 86_400_000;
+        let now = 1_700_123_456_789;
+        let today = ChatSearchTimeRange::Today.to_from_ts(now).expect("today");
+        assert!(today <= now && now - today < DAY, "today={today} now={now}");
+        let offset = local_offset_at_ms(now);
+        let today_dt =
+            time::OffsetDateTime::from_unix_timestamp_nanos((today as i128) * 1_000_000)
+                .expect("today dt")
+                .to_offset(offset);
+        assert_eq!(
+            (today_dt.hour(), today_dt.minute(), today_dt.second()),
+            (0, 0, 0)
+        );
+
+        let month = ChatSearchTimeRange::ThisMonth
+            .to_from_ts(now)
+            .expect("this month");
+        assert!(month <= today && today - month < 32 * DAY);
+        let month_dt =
+            time::OffsetDateTime::from_unix_timestamp_nanos((month as i128) * 1_000_000)
+                .expect("month dt")
+                .to_offset(offset);
+        assert_eq!(month_dt.day(), 1);
+        assert_eq!(
+            (month_dt.hour(), month_dt.minute(), month_dt.second()),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn chat_search_kind_db_str_and_classifier() {
+        assert_eq!(ChatSearchKind::All.as_db_str(), None);
+        assert_eq!(ChatSearchKind::Photo.as_db_str(), Some("photo"));
+        assert_eq!(ChatSearchKind::Video.as_db_str(), Some("video"));
+        assert_eq!(ChatSearchKind::File.as_db_str(), Some("file"));
+        assert_eq!(ChatSearchKind::Link.as_db_str(), Some("link"));
+        assert_eq!(ChatSearchKind::Voice.as_db_str(), Some("voice"));
+        assert_eq!(chat_search_kind_of("chat.photo.msg", ""), ChatSearchKind::Photo);
+        assert_eq!(chat_search_kind_of("image", ""), ChatSearchKind::Photo);
+        assert_eq!(chat_search_kind_of("chat.gif", ""), ChatSearchKind::All);
+        assert_eq!(chat_search_kind_of("chat.video.msg", ""), ChatSearchKind::Video);
+        assert_eq!(chat_search_kind_of("share.file", ""), ChatSearchKind::File);
+        assert_eq!(chat_search_kind_of("chat.voice.msg", ""), ChatSearchKind::Voice);
+        assert_eq!(chat_search_kind_of("chat.recommended", ""), ChatSearchKind::Link);
+        assert_eq!(
+            chat_search_kind_of("webchat", "xem https://a.b"),
+            ChatSearchKind::Link
+        );
+        assert_eq!(
+            chat_search_kind_of("webchat", "HTTPS://ZALO.ME/G/ABC"),
+            ChatSearchKind::Link
+        );
+        assert_eq!(chat_search_kind_of("webchat", "chào"), ChatSearchKind::All);
+        assert_eq!(SearchHit::default().msg_type, "");
+    }
+
+    #[test]
+    fn lightbox_window_bounds_parses_json_floats_and_integers() {
+        // JSON float do `save_lightbox_window_bounds` ghi (f32) — lỗi #249 cũ
+        // khiến mọi giá trị về 0.0 qua `as_i64()`.
+        let floats = parse_lightbox_window_bounds(
+            r#"{"x":0.0,"y":0.0,"w":1376.0,"h":980.0,"maximized":true}"#,
+        )
+        .expect("float bounds");
+        assert_eq!(floats, (0.0, 0.0, 1376.0, 980.0, true));
+        // JSON int (tương thích ngược / ghi tay) vẫn parse đúng.
+        let ints =
+            parse_lightbox_window_bounds(r#"{"x":12,"y":34,"w":960,"h":640,"maximized":false}"#)
+                .expect("int bounds");
+        assert_eq!(ints, (12.0, 34.0, 960.0, 640.0, false));
+        // Chuỗi số cũng hợp lệ; JSON hỏng -> None thay vì (0,0,0,0) giả tạo.
+        let strs = parse_lightbox_window_bounds(
+            r#"{"x":"5","y":"6.5","w":"800","h":"600","maximized":true}"#,
+        )
+        .expect("string bounds");
+        assert_eq!(strs, (5.0, 6.5, 800.0, 600.0, true));
+        assert_eq!(parse_lightbox_window_bounds("not json"), None);
+    }
+
+    #[test]
     fn file_title_keeps_bracket_names_and_never_uses_host() {
         let title_of = |title: &str, text: &str, href: &str| {
             message_from_row(&serde_json::json!({
@@ -9677,6 +10158,115 @@ mod tests {
         assert_eq!(group_invite_link_code("https://example.com/g/abc"), None);
         assert_eq!(group_invite_link_code("https://zalo.me/someuser"), None);
         assert_eq!(group_invite_link_code("not a url"), None);
+    }
+
+    #[test]
+    fn group_invite_link_code_variants_and_canonical() {
+        // Scheme/host không phân biệt hoa thường.
+        assert_eq!(
+            group_invite_link_code("HTTPS://ZALO.ME/g/AbC123"),
+            Some("AbC123".into())
+        );
+        assert_eq!(
+            group_invite_link_code("Http://WWW.ZALO.ME/g/code9"),
+            Some("code9".into())
+        );
+        // Thiếu scheme + host www.
+        assert_eq!(
+            group_invite_link_code("WWW.ZALO.ME/g/plain1"),
+            Some("plain1".into())
+        );
+        // URL zalo:// chứa đoạn zalo.me/g/<code>.
+        assert_eq!(
+            group_invite_link_code("zalo://open?link=https://zalo.me/g/deep42"),
+            Some("deep42".into())
+        );
+        assert_eq!(
+            group_invite_link_code("ZALO://zalo.me/g/direct7"),
+            Some("direct7".into())
+        );
+        // Dấu câu cuối câu bị dính theo link được cắt sạch.
+        assert_eq!(
+            group_invite_link_code("https://zalo.me/g/abc123XYZ."),
+            Some("abc123XYZ".into())
+        );
+        assert_eq!(
+            group_invite_link_code("(https://zalo.me/g/abc123XYZ)"),
+            Some("abc123XYZ".into())
+        );
+        assert_eq!(
+            group_invite_link_code("https://zalo.me/g/trail9,"),
+            Some("trail9".into())
+        );
+        assert_eq!(
+            group_invite_link_code("https://zalo.me/g/trail9]"),
+            Some("trail9".into())
+        );
+        assert_eq!(
+            group_invite_link_code("\"https://zalo.me/g/trail9\""),
+            Some("trail9".into())
+        );
+        assert_eq!(
+            group_invite_link_code("<https://zalo.me/g/trail9>"),
+            Some("trail9".into())
+        );
+        assert_eq!(
+            group_invite_link_code("https://zalo.me/g/trail9?x=1."),
+            Some("trail9".into())
+        );
+        // Host khác / host giả mạo không có ranh giới host hợp lệ.
+        assert_eq!(group_invite_link_code("https://evilzalo.me/g/abc"), None);
+        assert_eq!(group_invite_link_code("https://zalo.me/g/"), None);
+        assert_eq!(group_invite_link_code("https://zalo.me/g/)"), None);
+        // Canonical hoá.
+        assert_eq!(
+            canonical_group_invite_link("zalo.me/g/xyz789?from=chat"),
+            Some("https://zalo.me/g/xyz789".into())
+        );
+        assert_eq!(
+            canonical_group_invite_link("HTTPS://WWW.ZALO.ME/g/Code42/extra"),
+            Some("https://zalo.me/g/Code42".into())
+        );
+        assert_eq!(canonical_group_invite_link("https://example.com/g/abc"), None);
+    }
+
+    #[test]
+    fn group_invite_link_code_splits_query_params_and_rejects_bad_codes() {
+        // Không dính tham số truy vấn (`?utm=...` hay `&utm=...`).
+        assert_eq!(
+            group_invite_link_code("https://zalo.me/g/code123?utm_source=chat"),
+            Some("code123".into())
+        );
+        assert_eq!(
+            group_invite_link_code("https://zalo.me/g/code123&utm_source=chat"),
+            Some("code123".into())
+        );
+        // `zalo://` chứa link đã percent-encode toàn bộ (`%3A`/`%2F`...).
+        assert_eq!(
+            group_invite_link_code("zalo://open?link=https%3A%2F%2Fzalo.me%2Fg%2Fcode123"),
+            Some("code123".into())
+        );
+        assert_eq!(
+            canonical_group_invite_link("zalo://open?link=https%3A%2F%2Fzalo.me%2Fg%2Fcode123"),
+            Some("https://zalo.me/g/code123".into())
+        );
+        // Mã chứa ký tự lạ / khoảng trắng đầu mã / quá 64 ký tự → từ chối.
+        assert_eq!(group_invite_link_code("https://zalo.me/g/ab$cd"), None);
+        assert_eq!(group_invite_link_code("https://zalo.me/g/ab.cd"), None);
+        assert_eq!(group_invite_link_code("https://zalo.me/g/ ab"), None);
+        assert_eq!(
+            group_invite_link_code(&format!("https://zalo.me/g/{}", "a".repeat(65))),
+            None
+        );
+        assert_eq!(
+            group_invite_link_code(&format!("https://zalo.me/g/{}", "a".repeat(64))),
+            Some("a".repeat(64))
+        );
+        // Dấu `-`/`_` trong mã hợp lệ.
+        assert_eq!(
+            group_invite_link_code("https://zalo.me/g/ab-c_d12"),
+            Some("ab-c_d12".into())
+        );
     }
 
     #[test]

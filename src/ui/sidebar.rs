@@ -1267,6 +1267,7 @@ impl SidebarView {
             active_label,
             stranger_mode,
             filter_open,
+            more_open,
             tab_other,
             loading,
             has_hidden_unread,
@@ -1291,6 +1292,7 @@ impl SidebarView {
                 s.label_filter,
                 s.stranger_filter,
                 s.side_filter_open,
+                s.side_more_open,
                 s.side_tab == 1,
                 s.loading_threads,
                 s.has_hidden_unread(),
@@ -1629,8 +1631,8 @@ impl SidebarView {
                 .h(px(28.0))
                 .flex()
                 .items_center()
-                .gap(px(5.0))
-                .px(px(11.0))
+                .gap(px(4.0))
+                .px(px(8.0))
                 .rounded_full()
                 .bg(if prior_active {
                     pal.accent_soft
@@ -1686,8 +1688,8 @@ impl SidebarView {
                 .h(px(28.0))
                 .flex()
                 .items_center()
-                .gap(px(5.0))
-                .px(px(11.0))
+                .gap(px(4.0))
+                .px(px(8.0))
                 .rounded_full()
                 .bg(if other_active {
                     pal.accent_soft
@@ -1820,13 +1822,13 @@ impl SidebarView {
 
             let filter_btn = div()
                 .id("side-filter-toggle")
-                .w(px(96.0))
                 .h(px(28.0))
-                .flex_shrink_0()
+                .min_w(px(28.0))
+                .max_w(px(124.0))
                 .flex()
                 .items_center()
-                .gap(px(5.0))
-                .px(px(6.0))
+                .gap(px(4.0))
+                .px(px(7.0))
                 .rounded_full()
                 .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                 .bg(if has_active_filter {
@@ -1863,23 +1865,60 @@ impl SidebarView {
                     cx.stop_propagation();
                     st_f.update(cx, |s, cx| {
                         s.side_filter_open = !s.side_filter_open;
+                        s.side_more_open = false;
                         cx.notify();
                     });
                 })
                 .child(left_icon_slot)
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
+                        .max_w(px(96.0))
+                        .whitespace_nowrap()
                         .truncate()
                         .child(filter_btn_label),
                 );
 
+            // Nút menu `⋯` (#250): chứa mục "Đánh dấu tất cả đã đọc".
+            let st_more = self.store.clone();
+            let more_btn = div()
+                .id("side-more-toggle")
+                .size(px(28.0))
+                .rounded(px(8.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t(lang, "Thêm thao tác", "More actions")).build(window, cx)
+                })
+                .bg(if more_open {
+                    pal.accent_soft
+                } else {
+                    gpui::transparent_black()
+                })
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.surface2))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    st_more.update(cx, |s, cx| {
+                        s.side_more_open = !s.side_more_open;
+                        s.side_filter_open = false;
+                        cx.notify();
+                    });
+                })
+                .child(icon(
+                    IconKind::MoreHoriz,
+                    14.0,
+                    if more_open { pal.accent_fg } else { pal.muted },
+                ));
+
             let mut tabs_row = div()
                 .w_full()
                 .flex()
+                .overflow_hidden()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(3.0))
                 .child(tab_prior)
                 .child(tab_other_btn);
 
@@ -1913,7 +1952,10 @@ impl SidebarView {
                 );
             }
 
-            tabs_row = tabs_row.child(div().flex_1()).child(filter_btn);
+            tabs_row = tabs_row
+                .child(div().flex_1())
+                .child(filter_btn)
+                .child(more_btn);
             head = head.child(tabs_row);
         }
 
@@ -2608,7 +2650,19 @@ impl SidebarView {
                     let av_chat = av_card.clone();
                     let st_card = self.store.clone();
                     let st_chat = self.store.clone();
-                    let sub_lbl = if u.is_friend {
+                    let st_card_btn = self.store.clone();
+                    let (is_self, cloud_id) = {
+                        let s = self.store.read(cx);
+                        (
+                            chat_actions::is_self_uid(&s.my_uid, &u.uid),
+                            chat_actions::resolve_cloud_id(s),
+                        )
+                    };
+                    let cloud_for_btn = cloud_id.clone();
+                    let is_self_btn = is_self;
+                    let sub_lbl = if is_self {
+                        t(lang, "Tài khoản của bạn", "Your account")
+                    } else if u.is_friend {
                         t(lang, "Bạn bè", "Friend")
                     } else {
                         t(lang, "Người dùng Zalo", "Zalo user")
@@ -2630,16 +2684,17 @@ impl SidebarView {
                             .hover(move |s| s.bg(pal.surface3))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
-                                st_card.update(cx, |s, cx| {
-                                    s.person_card = Some(api::GroupMember {
+                                social_actions::open_person_card(
+                                    st_card.clone(),
+                                    api::GroupMember {
                                         uid: uid_card.clone(),
                                         global: String::new(),
                                         name: name_card.clone(),
                                         avatar: av_card.clone(),
                                         admin: false,
-                                    });
-                                    cx.notify();
-                                });
+                                    },
+                                    cx,
+                                );
                             })
                             .child(av)
                             .child(
@@ -2683,6 +2738,34 @@ impl SidebarView {
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
+                                        if is_self_btn {
+                                            if let Some(cid) = cloud_for_btn.clone() {
+                                                this.close_search(window, cx);
+                                                st_chat.update(cx, |s, cx| {
+                                                    s.rail_tab = 0;
+                                                    s.person_card = None;
+                                                    cx.notify();
+                                                });
+                                                chat_actions::select_thread(
+                                                    st_chat.clone(),
+                                                    cid,
+                                                    cx,
+                                                );
+                                            } else {
+                                                social_actions::open_person_card(
+                                                    st_card_btn.clone(),
+                                                    api::GroupMember {
+                                                        uid: uid_chat.clone(),
+                                                        global: String::new(),
+                                                        name: name_chat.clone(),
+                                                        avatar: av_chat.clone(),
+                                                        admin: false,
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                            return;
+                                        }
                                         let uid_open = uid_chat.clone();
                                         api::seed_user_mini(&uid_open, "", &name_chat, &av_chat);
                                         this.close_search(window, cx);
@@ -2692,7 +2775,15 @@ impl SidebarView {
                                             cx,
                                         );
                                     }))
-                                    .child(t(lang, "Nhắn tin", "Message")),
+                                    .child(match (is_self, cloud_id) {
+                                        (true, Some(_)) => {
+                                            t(lang, "Cloud của tôi", "My Cloud")
+                                        }
+                                        (true, None) => {
+                                            t(lang, "Xem hồ sơ", "View profile")
+                                        }
+                                        _ => t(lang, "Nhắn tin", "Message"),
+                                    }),
                             ),
                     );
                 }
@@ -6841,6 +6932,170 @@ pub(crate) fn render_side_filter_overlay(
                         cx.stop_propagation();
                         st_backdrop_r.update(cx, |s, cx| {
                             s.side_filter_open = false;
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(dropdown_card)
+            .into_any_element(),
+    )
+}
+
+/// Popover menu `⋯` ở cuối thanh tab Tin nhắn (#250): mục "Đánh dấu tất cả đã
+/// đọc" gọi `social_actions::mark_all_notifications_read_now`. Cấu trúc
+/// backdrop + card gọn giống `render_side_filter_overlay`, neo thẳng mép phải
+/// dưới nút `⋯` nhờ toạ độ `(left_px, top_px, width_px)` từ `RootShell`.
+pub fn render_side_more_popover(
+    store: &Entity<AppStore>,
+    left_px: f32,
+    top_px: f32,
+    width_px: f32,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let (pal, lang, unread_count) = {
+        let s = store.read(cx);
+        if !(s.rail_tab == 0 && s.side_more_open) {
+            return None;
+        }
+        let hidden: HashSet<&str> = s
+            .threads
+            .iter()
+            .filter(|th| th.hidden)
+            .map(|th| th.id.as_str())
+            .collect();
+        let mut ids: HashSet<&str> = HashSet::new();
+        for th in &s.threads {
+            if !th.hidden && th.unread > 0 {
+                ids.insert(th.id.as_str());
+            }
+        }
+        for n in &s.notifications {
+            if n.kind == "unread" && !hidden.contains(n.thread_id.as_str()) {
+                ids.insert(n.thread_id.as_str());
+            }
+        }
+        (
+            palette(&s.shell_settings.theme),
+            s.lang(),
+            ids.len() as i64,
+        )
+    };
+    let has_unread = unread_count > 0;
+    let card_w = 216.0;
+    let card_left = (left_px + width_px - card_w).max(left_px);
+
+    let st_backdrop_l = store.clone();
+    let st_backdrop_r = store.clone();
+    let st_item = store.clone();
+
+    let item = div()
+        .id("side-more-mark-all-read")
+        .w_full()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(9.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(pal.surface2))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            if has_unread {
+                st_item.update(cx, |s, cx| {
+                    s.side_more_open = false;
+                    cx.notify();
+                });
+                social_actions::mark_all_notifications_read_now(st_item.clone(), cx);
+            } else {
+                st_item.update(cx, |s, cx| {
+                    s.side_more_open = false;
+                    let lang = s.lang();
+                    s.show_toast(
+                        t(lang, "Không có tin nhắn chưa đọc", "No unread messages"),
+                        false,
+                        cx,
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .child(icon(
+            IconKind::CheckDouble,
+            15.0,
+            if has_unread { pal.text } else { pal.muted },
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if has_unread { pal.text } else { pal.muted })
+                .truncate()
+                .child(t(lang, "Đánh dấu tất cả đã đọc", "Mark all as read")),
+        )
+        .when(has_unread, |el| {
+            el.child(count_badge(
+                format_tab_unread(unread_count),
+                pal.badge,
+                hex(0xffffff),
+                true,
+            ))
+        });
+
+    let dropdown_card = div()
+        .id("side-more-dropdown-card")
+        .absolute()
+        .top(px(top_px))
+        .left(px(card_left))
+        .w(px(card_w))
+        .rounded(px(12.0))
+        .bg(pal.glass)
+        .border_1()
+        .border_color(pal.border_strong)
+        .shadow_lg()
+        .overflow_hidden()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .px(px(6.0))
+        .py(px(6.0))
+        .child(item)
+        .with_animation(
+            "side-more-dropdown-enter",
+            Animation::new(Duration::from_millis(160)).with_easing(|t| 1.0 - (1.0 - t).powi(4)),
+            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * -6.0)),
+        );
+
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .child(
+                div()
+                    .id("side-more-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_backdrop_l.update(cx, |s, cx| {
+                            s.side_more_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_backdrop_r.update(cx, |s, cx| {
+                            s.side_more_open = false;
                             cx.notify();
                         });
                     }),

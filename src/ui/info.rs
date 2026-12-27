@@ -1003,6 +1003,7 @@ impl InfoPanelView {
         cx: &mut App,
     ) -> AnyElement {
         let url_open = l.url.clone();
+        let st_link = self.store.clone();
         let st_rctx = self.store.clone();
         let url_rctx = l.url.clone();
         let title_rctx = l.title.clone();
@@ -1079,7 +1080,7 @@ impl InfoPanelView {
             })
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                crate::app::open_external(&url_open);
+                crate::app::social_actions::open_link(&st_link, &url_open, cx);
             })
             .child(leading)
             .child(

@@ -26,6 +26,13 @@ pub(super) enum SamplePlaybackMode {
     Denoised,
 }
 
+pub(super) fn device_tests_blocked(s: &AppStore) -> bool {
+    !s.settings_open
+        || s.call_state.is_some()
+        || s.group_call.is_some()
+        || s.app_lock.mode != crate::app::app_lock::Mode::Ready
+}
+
 fn webcam_filter_label(filter: crate::api::WebcamFilter, lang: Lang) -> &'static str {
     match filter {
         crate::api::WebcamFilter::None => t(lang, "Tự nhiên", "Natural"),
@@ -88,8 +95,8 @@ fn countdown_secs_left(elapsed_ms: u64, duration_ms: u64) -> u32 {
 }
 
 /// Chuẩn hoá thiết bị đang chọn: giữ nguyên nếu chọn `"default"` hoặc còn trong
-/// danh sách, ngược lại rơi về `fallback` (mặc định hệ thống) nếu có, rồi tới
-/// thiết bị đầu tiên; danh sách rỗng thì giữ nguyên giá trị cũ.
+/// danh sách, ngược lại rơi về `fallback` nếu là `"default"` hoặc có trong danh
+/// sách, rồi tới thiết bị đầu tiên; danh sách rỗng thì giữ nguyên giá trị cũ.
 fn normalize_selected_device(selected: &str, available_ids: &[String], fallback: &str) -> String {
     if selected == "default" {
         return "default".to_string();
@@ -97,13 +104,13 @@ fn normalize_selected_device(selected: &str, available_ids: &[String], fallback:
     if available_ids.iter().any(|id| id == selected) {
         return selected.to_string();
     }
-    if available_ids.iter().any(|id| id == fallback) {
+    let Some(first) = available_ids.first() else {
+        return selected.to_string();
+    };
+    if fallback == "default" || available_ids.iter().any(|id| id == fallback) {
         return fallback.to_string();
     }
-    if let Some(first) = available_ids.first() {
-        return first.clone();
-    }
-    selected.to_string()
+    first.clone()
 }
 
 fn is_system_default(id: &str) -> bool {
@@ -188,6 +195,7 @@ pub(super) struct AudioCallState {
     pub(super) bg_model_installed: bool,
     pub(super) bg_model_downloading: bool,
     pub(super) bg_download_gen: u64,
+    pub(super) bg_rollback: Option<(String, String)>,
     pub(super) devices_loaded: bool,
     pub(super) devices_loading: bool,
     pub(super) device_load_gen: u64,
@@ -242,6 +250,7 @@ impl Default for AudioCallState {
             bg_model_installed: false,
             bg_model_downloading: false,
             bg_download_gen: 0,
+            bg_rollback: None,
             devices_loaded: false,
             devices_loading: false,
             device_load_gen: 0,
@@ -315,12 +324,87 @@ impl AudioCallState {
         self.cam_preview_starting = false;
         self.cam_frame_seq = 0;
         if let Some(img) = self.cam_render_image.take() {
-            self.stale_preview_images.push(img);
+            // Đẩy thẳng vào hàng đợi xả GPU atlas: `stale_preview_images` chỉ được
+            // `flush_stale_images` xả khi SettingsModalView còn render, dễ kẹt texture.
+            crate::app::media_cache::queue_drop_image(img);
         }
         if let Some(preview) = self.cam_preview.take() {
             // Giải phóng ffmpeg/V4L2 (tắt đèn LED) ở nền, không chặn luồng UI.
             std::thread::spawn(move || drop(preview));
         }
+    }
+
+    fn finish_bg_model_install(&mut self, gen: u64, installed: bool) -> bool {
+        self.bg_model_downloading = false;
+        self.bg_model_installed |= installed;
+        installed && self.cam_preview_gen == gen
+    }
+
+    /// Chuyển sang phông nền mới. Trả `true` nếu được lưu xuống đĩa ngay;
+    /// `false` khi cần tách nền mà mô hình chưa cài (chờ `apply_bg_model_finish`).
+    fn select_bg_pending(&mut self, new_mode: &str, new_image: Option<String>) -> bool {
+        let mode = crate::api::WebcamBackground::from_key(new_mode);
+        if !mode.needs_segmentation() {
+            self.bg_download_gen = self.bg_download_gen.wrapping_add(1);
+            self.bg_model_downloading = false;
+            self.bg_rollback = None;
+            self.selected_bg_mode = mode.as_key().to_string();
+            if let Some(image) = new_image {
+                self.selected_bg_image = image;
+            }
+            return true;
+        }
+        if self.bg_model_installed {
+            self.bg_rollback = None;
+            self.selected_bg_mode = mode.as_key().to_string();
+            if let Some(image) = new_image {
+                self.selected_bg_image = image;
+            }
+            return true;
+        }
+        if self.bg_rollback.is_none() {
+            self.bg_rollback = Some((
+                self.selected_bg_mode.clone(),
+                self.selected_bg_image.clone(),
+            ));
+        }
+        self.selected_bg_mode = mode.as_key().to_string();
+        if let Some(image) = new_image {
+            self.selected_bg_image = image;
+        }
+        false
+    }
+
+    /// Kết quả tải mô hình cho lựa chọn đang chờ. Trả `true` nếu commit & lưu;
+    /// `false` khi rollback về chế độ cũ (không lưu).
+    fn apply_bg_model_finish(&mut self, success: bool, err: Option<String>) -> bool {
+        self.bg_model_downloading = false;
+        if success {
+            self.bg_model_installed = true;
+            self.cam_error = None;
+            self.bg_rollback = None;
+            return true;
+        }
+        let (prev_mode, prev_image) = self.bg_rollback.take().unwrap_or_else(|| {
+            (
+                crate::api::WebcamBackground::None.as_key().to_string(),
+                String::new(),
+            )
+        });
+        self.selected_bg_mode = prev_mode;
+        self.selected_bg_image = prev_image;
+        // Thumb custom không khớp ảnh đã khôi phục sau rollback → xả GPU atlas ở nền.
+        if self
+            .bg_custom_thumb
+            .as_ref()
+            .is_some_and(|(p, _)| p != &self.selected_bg_image)
+        {
+            if let Some((_, img)) = self.bg_custom_thumb.take() {
+                crate::app::media_cache::queue_drop_image(img);
+            }
+        }
+        self.cam_error = err;
+        false
     }
 
     /// Dừng mọi kiểm tra âm thanh (loa thử, ghi thử, nghe lại, loopback).
@@ -346,14 +430,15 @@ impl AudioCallState {
         self.live_loopback_starting = false;
     }
 
-    /// Đưa toàn bộ thumbnail phông nền vào hàng đợi xả GPU atlas khi đóng Cài đặt
-    /// để `flush_stale_images(window)` giải phóng sạch texture trên cửa sổ.
+    /// Đưa toàn bộ thumbnail phông nền vào hàng đợi xả GPU atlas khi đóng Cài đặt;
+    /// `RootShell::render` xả khỏi `WgpuAtlas` ngay ở frame kế tiếp kể cả khi
+    /// `SettingsModalView::render()` đã ngừng chạy.
     pub(super) fn release_bg_thumbs(&mut self) {
         for (_, img) in self.bg_preset_thumbs.drain() {
-            self.stale_preview_images.push(img);
+            crate::app::media_cache::queue_drop_image(img);
         }
         if let Some((_, img)) = self.bg_custom_thumb.take() {
-            self.stale_preview_images.push(img);
+            crate::app::media_cache::queue_drop_image(img);
         }
         self.devices_loaded = false;
     }
@@ -504,12 +589,12 @@ impl SettingsModalView {
                     let video_ids: Vec<String> =
                         videos.iter().map(|(path, _, _)| path.clone()).collect();
                     let cand_in = if saved_in.is_empty() {
-                        def_in.clone()
+                        def_in
                     } else {
                         saved_in
                     };
                     let cand_out = if saved_out.is_empty() {
-                        def_out.clone()
+                        def_out
                     } else {
                         saved_out
                     };
@@ -519,9 +604,9 @@ impl SettingsModalView {
                         saved_vid
                     };
                     view.audio_call.selected_input =
-                        normalize_selected_device(&cand_in, &input_ids, &def_in);
+                        normalize_selected_device(&cand_in, &input_ids, "default");
                     view.audio_call.selected_output =
-                        normalize_selected_device(&cand_out, &output_ids, &def_out);
+                        normalize_selected_device(&cand_out, &output_ids, "default");
                     view.audio_call.selected_video =
                         normalize_selected_device(&cand_vid, &video_ids, &def_vid);
                     view.audio_call.inputs = inputs;
@@ -548,13 +633,18 @@ impl SettingsModalView {
         .detach();
     }
 
-    fn save_audio_device_prefs_bg(&self, cx: &mut Context<Self>) {
-        let input = self.audio_call.selected_input.clone();
-        let output = self.audio_call.selected_output.clone();
+    /// Chỉ lưu loại thiết bị vừa đổi: loại còn lại có thể đang hiển thị giá trị
+    /// dự phòng vì thiết bị đã lưu tạm thời bị rút.
+    fn save_audio_device_pref_bg(&self, kind: DeviceDropdown, cx: &mut Context<Self>) {
+        let (input, output) = match kind {
+            DeviceDropdown::Input => (Some(self.audio_call.selected_input.clone()), None),
+            DeviceDropdown::Output => (None, Some(self.audio_call.selected_output.clone())),
+            DeviceDropdown::Video => return,
+        };
         cx.spawn(async move |_, _cx| {
             let _ = crate::app::spawn_bg(async move {
                 tokio::task::spawn_blocking(move || {
-                    crate::api::set_audio_device_prefs(Some(&input), Some(&output));
+                    crate::api::set_audio_device_prefs(input.as_deref(), output.as_deref());
                 })
                 .await
             })
@@ -723,6 +813,9 @@ impl SettingsModalView {
             cx.notify();
             return;
         }
+        if device_tests_blocked(self.store.read(cx)) {
+            return;
+        }
         self.audio_call.stop_audio_tests();
         self.audio_call.audio_error = None;
         let stop = Arc::new(AtomicBool::new(false));
@@ -773,6 +866,9 @@ impl SettingsModalView {
                 stop.store(true, Ordering::Relaxed);
             }
             cx.notify();
+            return;
+        }
+        if device_tests_blocked(self.store.read(cx)) {
             return;
         }
         self.audio_call.stop_audio_tests();
@@ -842,6 +938,9 @@ impl SettingsModalView {
             cx.notify();
             return;
         }
+        if device_tests_blocked(self.store.read(cx)) {
+            return;
+        }
         let Some(sample) = self.audio_call.recorded_sample.clone() else {
             return;
         };
@@ -899,6 +998,9 @@ impl SettingsModalView {
             return;
         }
         if self.audio_call.live_loopback.is_some() || self.audio_call.live_loopback_starting {
+            return;
+        }
+        if device_tests_blocked(self.store.read(cx)) {
             return;
         }
         self.audio_call.stop_audio_tests();
@@ -992,8 +1094,48 @@ impl SettingsModalView {
         cx.notify();
     }
 
+    async fn install_bg_model(
+        this: &gpui::WeakEntity<Self>,
+        gen: u64,
+        running_preview: Option<zalo_app::call_video::SettingsCameraPreview>,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        let res = crate::app::spawn_bg(async move {
+            tokio::task::spawn_blocking(move || drop(running_preview))
+                .await
+                .map_err(|e| e.to_string())?;
+            crate::system::webcam_bg::ensure_model_installed().await
+        })
+        .await;
+        let error = match res {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e),
+            Err(e) => Some(e.to_string()),
+        };
+        this.update(cx, |view, cx| {
+            let open_camera = view
+                .audio_call
+                .finish_bg_model_install(gen, error.is_none());
+            if let Some(e) = error {
+                view.apply_cam_start_result(gen, Err(e), cx);
+            }
+            cx.notify();
+            open_camera
+        })
+        .unwrap_or(false)
+    }
+
     fn start_cam_preview(&mut self, cx: &mut Context<Self>) {
+        // Đang tải model ở đường khác: tuyệt đối không bắn song song tác vụ thứ hai
+        // làm lệch `bg_rollback`/`bg_download_gen` (#237).
+        if self.audio_call.bg_model_downloading {
+            cx.notify();
+            return;
+        }
         if self.audio_call.cam_preview_active || self.audio_call.cam_preview_starting {
+            return;
+        }
+        if device_tests_blocked(self.store.read(cx)) {
             return;
         }
         self.audio_call.cam_error = None;
@@ -1013,10 +1155,10 @@ impl SettingsModalView {
         self.ensure_cam_poll(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if needs_model && !Self::install_bg_model(&this, gen, None, cx).await {
+                return;
+            }
             let res = crate::app::spawn_bg(async move {
-                if needs_model {
-                    crate::system::webcam_bg::ensure_model_installed().await?;
-                }
                 tokio::task::spawn_blocking(move || {
                     crate::api::start_settings_camera_preview_with_bg(
                         &device, &filter, mirror, &bg_mode, &bg_image,
@@ -1031,15 +1173,7 @@ impl SettingsModalView {
                 Ok(Err(e)) => Err(e),
                 Err(e) => Err(e.to_string()),
             };
-            let _ = this.update(cx, |view, cx| {
-                if needs_model {
-                    view.audio_call.bg_model_downloading = false;
-                    if result.is_ok() {
-                        view.audio_call.bg_model_installed = true;
-                    }
-                }
-                view.apply_cam_start_result(gen, result, cx);
-            });
+            let _ = this.update(cx, |view, cx| view.apply_cam_start_result(gen, result, cx));
         })
         .detach();
     }
@@ -1049,10 +1183,14 @@ impl SettingsModalView {
     /// tự thử lại 1 lần sau 150ms nếu driver vừa nhả thiết bị) và giữ khung hình cũ
     /// trong lúc chuyển để không bị chớp đen.
     fn restart_cam_preview(&mut self, cx: &mut Context<Self>) {
+        if self.audio_call.bg_model_downloading {
+            cx.notify();
+            return;
+        }
         if !self.audio_call.cam_preview_active && !self.audio_call.cam_preview_starting {
             return;
         }
-        let old = self.audio_call.cam_preview.take();
+        let mut old = self.audio_call.cam_preview.take();
         self.audio_call.cam_frame_seq = 0;
         self.audio_call.cam_preview_active = false;
         self.audio_call.cam_preview_starting = true;
@@ -1072,10 +1210,10 @@ impl SettingsModalView {
         self.ensure_cam_poll(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if needs_model && !Self::install_bg_model(&this, gen, old.take(), cx).await {
+                return;
+            }
             let res = crate::app::spawn_bg(async move {
-                if needs_model {
-                    crate::system::webcam_bg::ensure_model_installed().await?;
-                }
                 tokio::task::spawn_blocking(move || {
                     drop(old);
                     match crate::api::start_settings_camera_preview_with_bg(
@@ -1099,15 +1237,7 @@ impl SettingsModalView {
                 Ok(Err(e)) => Err(e),
                 Err(e) => Err(e.to_string()),
             };
-            let _ = this.update(cx, |view, cx| {
-                if needs_model {
-                    view.audio_call.bg_model_downloading = false;
-                    if result.is_ok() {
-                        view.audio_call.bg_model_installed = true;
-                    }
-                }
-                view.apply_cam_start_result(gen, result, cx);
-            });
+            let _ = this.update(cx, |view, cx| view.apply_cam_start_result(gen, result, cx));
         })
         .detach();
     }
@@ -1125,7 +1255,7 @@ impl SettingsModalView {
             DeviceDropdown::Video => {}
         }
         self.audio_call.open_dropdown = None;
-        self.save_audio_device_prefs_bg(cx);
+        self.save_audio_device_pref_bg(kind, cx);
         cx.notify();
     }
 
@@ -1170,12 +1300,35 @@ impl SettingsModalView {
             cx.notify();
             return;
         }
+        // Nhả camera ngay (tắt đèn LED) trong suốt quá trình tải model (#237):
+        // drop preview cũ ở nền TRƯỚC khi gọi `ensure_model_installed`, và nhớ
+        // ý định mở lại sau khi tải xong thành công.
+        let had_preview =
+            self.audio_call.cam_preview_active || self.audio_call.cam_preview_starting;
+        let resume_preview = had_preview;
+        let running_preview = if had_preview {
+            self.audio_call.cam_preview_gen = self.audio_call.cam_preview_gen.wrapping_add(1);
+            let running = self.audio_call.cam_preview.take();
+            self.audio_call.cam_preview_active = false;
+            self.audio_call.cam_preview_starting = false;
+            self.audio_call.cam_frame_seq = 0;
+            running
+        } else {
+            None
+        };
+        let preview_gen = self.audio_call.cam_preview_gen;
         self.audio_call.bg_model_downloading = true;
         self.audio_call.cam_error = None;
         self.audio_call.bg_download_gen = self.audio_call.bg_download_gen.wrapping_add(1);
         let gen = self.audio_call.bg_download_gen;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if let Some(running_preview) = running_preview {
+                let _ = crate::app::spawn_bg(async move {
+                    let _ = tokio::task::spawn_blocking(move || drop(running_preview)).await;
+                })
+                .await;
+            }
             let res = crate::app::spawn_bg(async move {
                 crate::system::webcam_bg::ensure_model_installed().await
             })
@@ -1188,19 +1341,23 @@ impl SettingsModalView {
                 if view.audio_call.bg_download_gen != gen {
                     return;
                 }
-                view.audio_call.bg_model_downloading = false;
                 match outcome {
                     Ok(_) => {
-                        view.audio_call.bg_model_installed = true;
-                        view.audio_call.cam_error = None;
-                        if view.audio_call.cam_preview_active
-                            || view.audio_call.cam_preview_starting
+                        if view.audio_call.apply_bg_model_finish(true, None) {
+                            view.save_camera_background_bg(cx);
+                        }
+                        // Chỉ tự mở lại khi preview không bị tắt thủ công trong lúc tải
+                        // (`cam_preview_gen` đổi khi dừng preview) và test thiết bị
+                        // không bị chặn (đang có cuộc gọi/đã rời tab Âm thanh).
+                        if resume_preview
+                            && view.audio_call.cam_preview_gen == preview_gen
+                            && !device_tests_blocked(view.store.read(cx))
                         {
-                            view.restart_cam_preview(cx);
+                            view.start_cam_preview(cx);
                         }
                     }
                     Err(err) => {
-                        view.audio_call.cam_error = Some(err);
+                        view.audio_call.apply_bg_model_finish(false, Some(err));
                     }
                 }
                 cx.notify();
@@ -1217,13 +1374,17 @@ impl SettingsModalView {
             self.pick_custom_background_image(cx);
             return;
         }
-        self.audio_call.selected_bg_mode = mode.as_key().to_string();
         self.audio_call.cam_error = None;
-        self.save_camera_background_bg(cx);
-        if mode.needs_segmentation() {
+        if self
+            .audio_call
+            .select_bg_pending(mode.as_key(), None)
+        {
+            self.save_camera_background_bg(cx);
+            if self.audio_call.cam_preview_active || self.audio_call.cam_preview_starting {
+                self.restart_cam_preview(cx);
+            }
+        } else {
             self.ensure_bg_model_ready_then_apply(cx);
-        } else if self.audio_call.cam_preview_active || self.audio_call.cam_preview_starting {
-            self.restart_cam_preview(cx);
         }
         cx.notify();
     }
@@ -1252,16 +1413,27 @@ impl SettingsModalView {
             .ok()
             .flatten();
             let _ = this.update(cx, |view, cx| {
-                view.audio_call.selected_bg_image = path_str;
                 if let Some(old) = view.audio_call.bg_custom_thumb.take() {
-                    view.audio_call.stale_preview_images.push(old.1);
+                    crate::app::media_cache::queue_drop_image(old.1);
                 }
                 view.audio_call.bg_custom_thumb = custom_thumb;
-                view.audio_call.selected_bg_mode =
-                    crate::api::WebcamBackground::Custom.as_key().to_string();
                 view.audio_call.cam_error = None;
-                view.save_camera_background_bg(cx);
-                view.ensure_bg_model_ready_then_apply(cx);
+                let should_save = view.audio_call.select_bg_pending(
+                    crate::api::WebcamBackground::Custom.as_key(),
+                    Some(path_str),
+                );
+                if should_save {
+                    view.save_camera_background_bg(cx);
+                    if view.audio_call.cam_preview_active
+                        || view.audio_call.cam_preview_starting
+                    {
+                        view.restart_cam_preview(cx);
+                    }
+                    // Thumbnail/lựa chọn phải cập nhật ngay cả khi preview đang tắt.
+                    cx.notify();
+                } else {
+                    view.ensure_bg_model_ready_then_apply(cx);
+                }
             });
         })
         .detach();
@@ -2669,6 +2841,7 @@ impl SettingsModalView {
                     .audio_call
                     .bg_custom_thumb
                     .as_ref()
+                    .filter(|(p, _)| p == &self.audio_call.selected_bg_image)
                     .map(|(_, im)| im.clone()),
                 _ => self.audio_call.bg_preset_thumbs.get(bg).cloned(),
             };
@@ -3070,6 +3243,76 @@ mod tests {
     }
 
     #[test]
+    fn camera_stays_closed_when_the_preview_stops_during_the_model_download() {
+        let mut state = AudioCallState::default();
+        state.cam_preview_starting = true;
+        state.bg_model_downloading = true;
+        let gen = state.cam_preview_gen;
+
+        state.stop_cam_preview();
+
+        assert!(!state.finish_bg_model_install(gen, true));
+        assert!(state.bg_model_installed);
+        assert!(!state.bg_model_downloading);
+    }
+
+    #[test]
+    fn camera_opens_after_the_model_download_only_when_it_succeeded() {
+        let mut state = AudioCallState::default();
+        let gen = state.cam_preview_gen;
+
+        assert!(!state.finish_bg_model_install(gen, false));
+        assert!(!state.bg_model_installed);
+        assert!(state.finish_bg_model_install(gen, true));
+    }
+
+    #[test]
+    fn bg_select_commits_and_saves_when_model_download_succeeds() {
+        let mut state = AudioCallState::default();
+        state.selected_bg_mode = "none".to_string();
+        let blur = crate::api::WebcamBackground::BlurSoft.as_key();
+        assert!(!state.select_bg_pending(blur, None));
+        assert_eq!(state.selected_bg_mode, blur);
+        assert_eq!(
+            state.bg_rollback,
+            Some(("none".to_string(), String::new()))
+        );
+        assert!(state.apply_bg_model_finish(true, None));
+        assert!(state.bg_model_installed);
+        assert_eq!(state.bg_rollback, None);
+        assert_eq!(state.selected_bg_mode, blur);
+    }
+
+    #[test]
+    fn bg_select_rolls_back_without_save_when_model_download_fails() {
+        let mut state = AudioCallState::default();
+        state.selected_bg_mode = "none".to_string();
+        state.selected_bg_image = "old.png".to_string();
+        let blur = crate::api::WebcamBackground::BlurStrong.as_key();
+        assert!(!state.select_bg_pending(blur, None));
+        assert!(!state.apply_bg_model_finish(false, Some("no net".to_string())));
+        assert_eq!(state.selected_bg_mode, "none");
+        assert_eq!(state.selected_bg_image, "old.png");
+        assert_eq!(state.cam_error.as_deref(), Some("no net"));
+        assert_eq!(state.bg_rollback, None);
+    }
+
+    #[test]
+    fn bg_select_none_mid_download_cancels_and_saves_none() {
+        let mut state = AudioCallState::default();
+        state.selected_bg_mode = "none".to_string();
+        let blur = crate::api::WebcamBackground::BlurSoft.as_key();
+        assert!(!state.select_bg_pending(blur, None));
+        state.bg_model_downloading = true;
+        let gen = state.bg_download_gen;
+        assert!(state.select_bg_pending("none", None));
+        assert_eq!(state.selected_bg_mode, "none");
+        assert_eq!(state.bg_download_gen, gen.wrapping_add(1));
+        assert!(!state.bg_model_downloading);
+        assert_eq!(state.bg_rollback, None);
+    }
+
+    #[test]
     fn normalize_selected_device_falls_back_cleanly() {
         let ids: Vec<String> = vec![
             "mic-a".to_string(),
@@ -3082,6 +3325,8 @@ mod tests {
         assert_eq!(normalize_selected_device("mic-gone", &ids, "mic-b"), "mic-b");
         // Cả chọn lẫn mặc định đều lạ → thiết bị đầu tiên.
         assert_eq!(normalize_selected_device("mic-gone", &ids, "nope"), "mic-a");
+        // Mặc định hệ thống ("default") không nằm trong danh sách nhưng luôn hợp lệ.
+        assert_eq!(normalize_selected_device("mic-gone", &ids, "default"), "default");
         // Rỗng → mặc định, rồi đầu tiên.
         assert_eq!(normalize_selected_device("", &ids, "mic-c"), "mic-c");
         assert_eq!(normalize_selected_device("", &ids, "nope"), "mic-a");
@@ -3089,6 +3334,7 @@ mod tests {
         let empty: Vec<String> = Vec::new();
         assert_eq!(normalize_selected_device("default", &empty, "default"), "default");
         assert_eq!(normalize_selected_device("mic-a", &empty, "mic-b"), "mic-a");
+        assert_eq!(normalize_selected_device("mic-a", &empty, "default"), "mic-a");
     }
 
     #[test]
@@ -3104,5 +3350,31 @@ mod tests {
         // 0x0 → fallback 4:3 an toàn.
         let (w0, h0) = fit_preview_rect(540.0, 320.0, 0, 0);
         assert!(w0 <= 540.0 && h0 <= 320.0);
+    }
+
+    #[test]
+    fn device_tests_need_open_settings_no_call_and_an_unlocked_app() {
+        use crate::app::app_lock::Mode;
+        let mut s = AppStore::new();
+        s.settings_open = true;
+        s.app_lock.enter(Mode::Ready);
+        assert!(!device_tests_blocked(&s));
+
+        for mode in [Mode::Unlock, Mode::ConfirmLogout, Mode::Create, Mode::Disable] {
+            s.app_lock.enter(mode);
+            assert!(device_tests_blocked(&s));
+        }
+        s.app_lock.enter(Mode::Ready);
+
+        s.call_state = Some(Default::default());
+        assert!(device_tests_blocked(&s));
+        s.call_state = None;
+
+        s.group_call = Some(Default::default());
+        assert!(device_tests_blocked(&s));
+        s.group_call = None;
+
+        s.settings_open = false;
+        assert!(device_tests_blocked(&s));
     }
 }

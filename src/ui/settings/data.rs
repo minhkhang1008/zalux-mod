@@ -159,7 +159,7 @@ impl SettingsModalView {
         self.refresh_data(cx);
         let store = self.store.clone();
         let prog = store.read(cx).sync_progress.clone();
-        let active = window_state::shell_data_dir();
+        let active = zalo_app::root_data_dir().unwrap_or_else(|_| window_state::shell_data_dir());
         let root = active.clone();
         let busy = self.data.busy || prog.running;
         let weak = cx.weak_entity();
@@ -395,9 +395,9 @@ async fn run_action(
                 .spawn_blocking(move || location::destination(parent))
                 .await??;
             let desc=format!("{}\n\n{}\n→ {}\n{}",t(lang,
-                "Di chuyển tất cả tài khoản, tin nhắn, tệp và cài đặt vào lần mở tiếp theo? Thư mục tải xuống không đổi. Bản cũ được giữ lại.",
-                "Move all accounts, history, media and settings on next launch? Downloads stay in place. The old copy will be retained."),
-                window_state::shell_data_dir().display(),target.display(),usage);
+                "Di chuyển tất cả tài khoản, tin nhắn, tệp và cài đặt vào lần mở tiếp theo? Hãy thoát các hồ sơ khác trước khi khởi động lại. Thư mục tải xuống không đổi. Bản cũ được giữ lại.",
+                "Move all accounts, history, media and settings on next launch? Quit other profiles before restarting. Downloads stay in place. The old copy will be retained."),
+                zalo_app::root_data_dir().map_err(anyhow::Error::msg)?.display(),target.display(),usage);
             if !confirm(title, &desc).await {
                 return Ok(String::new());
             }

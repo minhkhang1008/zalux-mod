@@ -189,11 +189,17 @@ impl Codes {
                 copy(&store, code, true, cx);
             } else if let Some(member) = mentions.as_ref().and_then(|m| m.get(href)) {
                 social_actions::open_person_card(store.clone(), member.clone(), cx);
-            } else if href.starts_with("http://") || href.starts_with("https://") {
-                crate::app::open_external(href);
+            } else if has_openable_scheme(href) {
+                crate::app::social_actions::open_link(&store, href, cx);
             }
         })
     }
+}
+
+/// Scheme mở được, không phân biệt hoa thường (`HTTPS://…`, `ZALO://…` vẫn hợp lệ).
+fn has_openable_scheme(href: &str) -> bool {
+    let lower = href.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("zalo://")
 }
 
 fn inline_confirmation(code: &str, lang: Lang) -> String {
@@ -595,6 +601,18 @@ mod tests {
             super::super::extract_first_url(&message_code::prose(text)).as_deref(),
             Some("https://example.com/b")
         );
+    }
+
+    #[test]
+    fn openable_scheme_is_case_insensitive() {
+        assert!(has_openable_scheme("HTTPS://example.com/a"));
+        assert!(has_openable_scheme("Http://example.com/a"));
+        assert!(has_openable_scheme("https://example.com/a"));
+        assert!(has_openable_scheme("ZALO://zalo.me/g/abc"));
+        assert!(has_openable_scheme("zalo://zalo.me/g/abc"));
+        assert!(!has_openable_scheme("javascript:alert(1)"));
+        assert!(!has_openable_scheme("ftp://example.com/a"));
+        assert!(!has_openable_scheme("zalux-copy://0"));
     }
 
     #[test]

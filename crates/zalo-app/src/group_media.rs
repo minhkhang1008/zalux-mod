@@ -42,6 +42,12 @@ pub enum MediaEvent {
     GroupSpeaking { ssrc: u32, on: bool },
     MicLevel(f32),
     AudioDeviceFailed(&'static str),
+    DeviceBusy {
+        kind: String,
+        device: String,
+        holder_profile_id: String,
+        holder_name: String,
+    },
 }
 
 const GROUP_VIDEO_STATS: &[u8] = include_bytes!("group_video_stats.bin");
@@ -116,6 +122,7 @@ pub struct GroupMediaRunner {
     video_out: std::sync::mpsc::SyncSender<(Vec<u8>, bool, Option<u64>)>,
     event_tx: mpsc::UnboundedSender<MediaEvent>,
     audio: Arc<Mutex<Option<GroupAudioEngine>>>,
+    mic_lease: Arc<Mutex<Option<crate::media_lock::MediaDeviceLease>>>,
     /// UID ngắn của các thành viên đang ở trong phòng (gồm cả bản thân), dùng cho
     /// `ReqForward 0x0d` mỗi giây. Session cập nhật khi roster đổi.
     members: Arc<Mutex<Vec<u32>>>,
@@ -239,9 +246,44 @@ impl GroupMediaRunner {
             .map_err(|e| format!("group SRTP inbound key: {e}"))?;
 
         let (mic_dev, speaker_dev) = preferred_audio(cfg.data_dir.as_deref());
+        let mut mic_lease_val = match crate::media_lock::acquire_for_current_profile(
+            crate::media_lock::MediaDeviceKind::Microphone,
+            &mic_dev,
+            false,
+        ) {
+            Ok(lease) => lease,
+            Err(busy) => {
+                let _ = event_tx.send(MediaEvent::DeviceBusy {
+                    kind: "microphone".to_string(),
+                    device: mic_dev.clone(),
+                    holder_profile_id: busy.holder_profile_id().to_string(),
+                    holder_name: busy.holder_name().to_string(),
+                });
+                None
+            }
+        };
         let mut audio = match GroupAudioEngine::start(cfg.own_short, &mic_dev, &speaker_dev) {
             Ok(a) => a,
             Err(_) if mic_dev != "default" || speaker_dev != "default" => {
+                // Fallback `"default"`: thả lease thiết bị cũ, acquire lease cho
+                // `"default"` (bận thì phát DeviceBusy thay vì nuốt lỗi).
+                drop(mic_lease_val.take());
+                mic_lease_val = match crate::media_lock::acquire_for_current_profile(
+                    crate::media_lock::MediaDeviceKind::Microphone,
+                    "default",
+                    false,
+                ) {
+                    Ok(lease) => lease,
+                    Err(busy) => {
+                        let _ = event_tx.send(MediaEvent::DeviceBusy {
+                            kind: "microphone".to_string(),
+                            device: "default".to_string(),
+                            holder_profile_id: busy.holder_profile_id().to_string(),
+                            holder_name: busy.holder_name().to_string(),
+                        });
+                        None
+                    }
+                };
                 GroupAudioEngine::start(cfg.own_short, "default", "default")
                     .map_err(|e| format!("group audio engine: {e}"))?
             }
@@ -264,6 +306,7 @@ impl GroupMediaRunner {
             std::sync::mpsc::sync_channel::<(Vec<u8>, bool, Option<u64>)>(8);
         let event_tx_runner = event_tx.clone();
         let audio = Arc::new(Mutex::new(Some(audio)));
+        let mic_lease = Arc::new(Mutex::new(mic_lease_val));
         let members = Arc::new(Mutex::new(group_member_uids(&cfg.peers, cfg.own_short)));
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -787,6 +830,7 @@ impl GroupMediaRunner {
             video_out,
             event_tx: event_tx_runner,
             audio,
+            mic_lease,
             members,
             own_uid: cfg.own_short,
             is_callee,
@@ -923,12 +967,41 @@ impl GroupMediaRunner {
     }
 
     pub fn set_audio_device(&self, kind: &str, id: &str) {
+        // Chuyển thiết bị audio TRƯỚC; chỉ đổi lease sau khi chuyển xong và
+        // TUYỆT ĐỐI không giữ `mic_lease.lock()` qua `acquire_for_current_profile`
+        // (acquire có thể chạy `pactl` để giải tên thiết bị mặc định).
         if let Ok(guard) = self.audio.lock() {
             if let Some(audio) = guard.as_ref() {
                 match kind {
                     "mic" => audio.set_input_device(id),
                     "speaker" => audio.set_output_device(id),
                     _ => {}
+                }
+            }
+        }
+        if kind == "mic" {
+            // Thả lease cũ TRƯỚC khi acquire (nhưng KHÔNG giữ `mic_lease.lock()` qua
+            // `acquire_for_current_profile`) để chọn lại cùng mic / đổi giữa `"default"`
+            // và tên thực không tự `WouldBlock` chính mình.
+            let old_lease = self.mic_lease.lock().ok().and_then(|mut g| g.take());
+            drop(old_lease);
+            match crate::media_lock::acquire_for_current_profile(
+                crate::media_lock::MediaDeviceKind::Microphone,
+                id,
+                false,
+            ) {
+                Ok(next) => {
+                    if let Ok(mut lease_g) = self.mic_lease.lock() {
+                        *lease_g = next;
+                    }
+                }
+                Err(busy) => {
+                    let _ = self.event_tx.send(MediaEvent::DeviceBusy {
+                        kind: "microphone".to_string(),
+                        device: id.to_string(),
+                        holder_profile_id: busy.holder_profile_id().to_string(),
+                        holder_name: busy.holder_name().to_string(),
+                    });
                 }
             }
         }
@@ -957,8 +1030,9 @@ impl GroupMediaRunner {
         // Chỉ gửi RTCP BYE của riêng SSRC này; KHÔNG bắn `send_end_call(call_id)` để không huỷ phòng của người khác.
         self.transport.send_bye();
         let audio_opt = self.audio.lock().ok().and_then(|mut g| g.take());
-        let handles: Vec<JoinHandle<()>> = self.threads.drain(..).collect();
-        if audio_opt.is_some() || !handles.is_empty() {
+        let lease_opt = self.mic_lease.lock().ok().and_then(|mut g| g.take());
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut self.threads);
+        if audio_opt.is_some() || lease_opt.is_some() || !handles.is_empty() {
             std::thread::spawn(move || {
                 if let Some(audio) = audio_opt {
                     audio.stop();
@@ -966,6 +1040,7 @@ impl GroupMediaRunner {
                 for handle in handles {
                     let _ = handle.join();
                 }
+                drop(lease_opt);
             });
         }
     }

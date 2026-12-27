@@ -21,18 +21,27 @@ use std::time::Duration;
 pub fn start(store: Entity<AppStore>, cx: &mut App) {
     submit(&store, cx);
     cx.spawn(async move |cx: &mut AsyncApp| loop {
-        cx.background_executor().timer(Duration::from_secs(1)).await;
-        cx.update(|cx| {
+        // Không còn đánh thức UI mỗi giây: chỉ lỗi cooldown (đếm ngược mượt trên
+        // màn khóa) mới ngủ 1s; các trạng thái còn lại ngủ 15s rồi kiểm tra `due()`.
+        // `src/app/app_lock.rs` (ngoài phạm vi Wave A) không expose
+        // `remaining_until_due()`/`last_input`, nên nhịp 15s là trần của clamp
+        // 1s..=15s — khóa tự động vẫn đúng trong biên độ 15s quanh mốc idle.
+        let sleep = cx.update(|cx| {
             if store.read(cx).app_lock.due() {
                 lock(&store, cx);
+                Duration::from_secs(15)
             } else if store.read(cx).app_lock.error.is_some() {
                 store.update(cx, |s, cx| {
                     if s.app_lock.expire_cooldown() {
                         cx.notify();
                     }
                 });
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(15)
             }
         });
+        cx.background_executor().timer(sleep).await;
     })
     .detach();
 }
