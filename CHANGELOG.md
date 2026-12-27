@@ -4,6 +4,27 @@ Tài liệu này ghi nhận đầy đủ ghi chú phát hành của **Zalux Mod*
 
 ---
 
+## [v1.6.0] - 2026-12-27
+
+Zalux Mod cập nhật lên nền Zalux 1.6.0 và tự tạm dừng nhạc, video khi có cuộc gọi đến.
+
+### Cuộc gọi và media
+
+- Khi có cuộc gọi cá nhân hoặc nhóm, Zalux Mod tạm dừng video và tin nhắn thoại trong ứng dụng. Với trình phát bên ngoài, ứng dụng chỉ yêu cầu phát tiếp nếu vẫn nhận diện được nội dung đã tạm dừng sau khi bạn cúp máy, từ chối hoặc bỏ lỡ cuộc gọi.
+- Trên macOS, cài `media-control` bằng `brew install media-control`. Trên Linux, cài `playerctl`. Windows dùng phiên media của hệ thống. Với YouTube, trình duyệt cần hỗ trợ điều khiển media qua hệ điều hành.
+- Sửa lỗi chuông chờ tiếp tục phát sau khi nhận cuộc gọi hoặc khi cuộc gọi nhóm thất bại. Cải thiện việc chuyển camera giữa các hồ sơ và giữ lựa chọn micrô, loa khi rút thiết bị.
+
+### Tài khoản và trò chuyện
+
+- Dùng tối đa ba hồ sơ đăng nhập riêng. Mỗi hồ sơ có thư mục dữ liệu và khóa mã hóa riêng. Khi đổi nơi lưu dữ liệu, hãy thoát các hồ sơ khác trước khi khởi động lại.
+- Lọc tin nhắn trong hội thoại theo loại nội dung, người gửi và thời gian. Mở liên kết mời nhóm và đánh dấu tất cả hội thoại đã đọc.
+- Chuyển tiếp đúng các tin đã chọn ngay cả khi có tin mới. Giữ nguyên dấu tiếng Việt khi tải và giải nén thư mục.
+
+### Hiệu năng và cửa sổ
+
+- Giảm bộ nhớ dùng cho OCR, trình xem ảnh và bộ nhớ đệm khi chạy nền. Cải thiện tốc độ tìm kiếm lịch sử trò chuyện.
+- Hỗ trợ khởi động thu nhỏ cùng hệ thống và sửa lỗi khôi phục kích thước cửa sổ trên Wayland.
+
 ## [v1.5.1] - 2026-12-26
 
 ### Sửa lỗi
