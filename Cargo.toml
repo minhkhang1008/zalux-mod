@@ -10,12 +10,15 @@ exclude = [
 
 [package]
 name = "zalux-r"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 description = "Zalux Mod - native desktop client for Zalo (fork of zalux-r)"
 license = "GPL-3.0-only"
 authors = ["Zalux Contributors"]
 repository = "https://github.com/minhkhang1008/zalux-mod"
+
+[features]
+ram-profile = []
 
 [dependencies]
 quick-xml = "0.41"

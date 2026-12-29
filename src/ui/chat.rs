@@ -119,6 +119,59 @@ fn search_text_is_placeholder(text: &str) -> bool {
     PLACEHOLDERS.contains(&t.to_lowercase().as_str())
 }
 
+fn render_search_preview_tile(
+    store: &Entity<AppStore>,
+    src: &str,
+    size: f32,
+    radius: f32,
+    placeholder: IconKind,
+    pal: Palette,
+) -> gpui::Div {
+    let src = src.trim();
+    let cached = media_cache::get_cached_chat_preview(src, 120, 0);
+    let needs_preview = cached.is_none();
+    let image = cached.map_or_else(
+        || {
+            div()
+                .size(px(size))
+                .rounded(px(radius))
+                .bg(pal.surface3)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(placeholder, 16.0, pal.muted))
+                .into_any_element()
+        },
+        |image| {
+            img(ImageSource::Render(image))
+                .w(px(size))
+                .h(px(size))
+                .rounded(px(radius))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        },
+    );
+
+    let mut tile = div()
+        .relative()
+        .size(px(size))
+        .rounded(px(radius))
+        .overflow_hidden()
+        .border_1()
+        .border_color(pal.border)
+        .flex_shrink_0()
+        .child(image);
+    if needs_preview && !src.is_empty() {
+        tile = tile.child(crate::ui::common::load_visible_chat_preview(
+            store.clone(),
+            src.to_string(),
+            120,
+            0,
+        ));
+    }
+    tile
+}
+
 /// Nhãn song ngữ cho mốc thời gian lọc tìm kiếm (#210).
 fn search_time_label(lang: Lang, range: api::ChatSearchTimeRange) -> &'static str {
     match range {
@@ -2662,7 +2715,6 @@ impl ChatPaneView {
                 .flex()
                 .flex_col()
                 .gap(px(4.0));
-
             for (hi, h) in hits.iter().enumerate() {
                 let mid = h.msg_id.clone();
                 let cid = h.cli_id.clone();
@@ -2746,8 +2798,7 @@ impl ChatPaneView {
                     }
                     api::ChatSearchKind::All => Some(snippet.clone()),
                 };
-                // Ô preview trái 44×44 / 38×38 theo loại tin (#210): ảnh tải
-                // bất đồng bộ qua `render_async_img`, video phủ nút Play.
+                // Chỉ tải ảnh xem trước khi ô kết quả hiện trong vùng cuộn.
                 let preview_tile: Option<AnyElement> = match hit_kind {
                     api::ChatSearchKind::Photo => {
                         let src = if !h.media_thumb.is_empty() {
@@ -2755,65 +2806,15 @@ impl ChatPaneView {
                         } else {
                             h.media_url.as_str()
                         };
-                        if src.is_empty() {
-                            Some(
-                                div()
-                                    .size(px(44.0))
-                                    .rounded(px(6.0))
-                                    .bg(pal.surface3)
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .child(icon(IconKind::Image, 18.0, pal.muted))
-                                    .into_any_element(),
-                            )
-                        } else {
-                            Some(
-                                div()
-                                    .size(px(44.0))
-                                    .rounded(px(6.0))
-                                    .overflow_hidden()
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .flex_shrink_0()
-                                    .child(crate::ui::common::render_async_img(
-                                        &self.store, src, 120, 0, 44.0, 44.0, 6.0, pal, cx,
-                                    ))
-                                    .into_any_element(),
-                            )
-                        }
+                        Some(render_search_preview_tile(
+                            &self.store, src, 44.0, 6.0, IconKind::Image, pal,
+                        ).into_any_element())
                     }
                     api::ChatSearchKind::Video => {
-                        let mut tile = div()
-                            .relative()
-                            .size(px(44.0))
-                            .rounded(px(6.0))
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(pal.border)
-                            .flex_shrink_0();
-                        if h.media_thumb.is_empty() {
-                            tile = tile
-                                .bg(hexa(0x000000, 0.55))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(IconKind::Play, 16.0, hex(0xffffff)));
-                        } else {
-                            tile = tile.child(crate::ui::common::render_async_img(
-                                &self.store,
-                                &h.media_thumb,
-                                120,
-                                0,
-                                44.0,
-                                44.0,
-                                6.0,
-                                pal,
-                                cx,
-                            ));
+                        let mut tile = render_search_preview_tile(
+                            &self.store, &h.media_thumb, 44.0, 6.0, IconKind::Play, pal,
+                        );
+                        if !h.media_thumb.is_empty() {
                             tile = tile.child(
                                 div()
                                     .absolute()
@@ -2884,27 +2885,14 @@ impl ChatPaneView {
                                     .into_any_element(),
                             )
                         } else {
-                            Some(
-                                div()
-                                    .size(px(38.0))
-                                    .rounded(px(6.0))
-                                    .overflow_hidden()
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .flex_shrink_0()
-                                    .child(crate::ui::common::render_async_img(
-                                        &self.store,
-                                        &h.media_thumb,
-                                        120,
-                                        0,
-                                        38.0,
-                                        38.0,
-                                        6.0,
-                                        pal,
-                                        cx,
-                                    ))
-                                    .into_any_element(),
-                            )
+                            Some(render_search_preview_tile(
+                                &self.store,
+                                &h.media_thumb,
+                                38.0,
+                                6.0,
+                                IconKind::Link,
+                                pal,
+                            ).into_any_element())
                         }
                     }
                     api::ChatSearchKind::All => None,

@@ -707,6 +707,108 @@ pub fn request_image_for_store(
     None
 }
 
+const CHAT_PREVIEW_WIDTHS: [u32; 9] = [192, 256, 320, 384, 448, 512, 640, 768, 960];
+const CHAT_PREVIEW_PIXELS: f32 = (2 * 1024 * 1024 / 4) as f32;
+
+/// Reuse an already decoded chat tile while the original loads in the lightbox.
+/// No extra reference or duplicate entry is kept in the cache.
+pub(super) fn cached_chat_preview(src: &str, rot: u32) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    CHAT_PREVIEW_WIDTHS.iter().rev().copied().chain([480, 120])
+        .find_map(|width| media_cache::get_cached_chat_preview(src, width, rot))
+}
+
+/// Choose a stable decode width from the zoomed layout and display scale.
+/// `aspect` is the source width/height after the saved rotation.
+pub(super) fn chat_preview_width(
+    width: f32,
+    height: f32,
+    display_scale: f32,
+    aspect: Option<f32>,
+    animate: bool,
+) -> u32 {
+    if animate {
+        // The current decoder treats <=256 px requests as static GIF posters.
+        return if width.max(height) * display_scale <= 384.0 {
+            384
+        } else {
+            480
+        };
+    }
+
+    // Cover may need more than the tile width when showing a wide image in a taller box.
+    let cover_width = aspect.map_or(width, |ratio| width.max(height * ratio));
+    let desired_width = cover_width * display_scale;
+    // The static decoder caps height at three times this hint. Reserve for that
+    // worst case when the attachment did not include its dimensions.
+    let height_per_width = aspect.map_or(3.0, |ratio| (1.0 / ratio).min(3.0));
+    let mut selected = CHAT_PREVIEW_WIDTHS[0];
+    for bucket in CHAT_PREVIEW_WIDTHS {
+        let pixels = (bucket * bucket) as f32 * height_per_width;
+        if pixels > CHAT_PREVIEW_PIXELS {
+            break;
+        }
+        selected = bucket;
+        if bucket as f32 >= desired_width {
+            break;
+        }
+    }
+    selected
+}
+
+/// Start preview work only when the tile intersects its clipping viewport.
+/// The chat list also constructs offscreen rows to measure its scroll range.
+pub(super) fn load_visible_chat_preview(
+    store: Entity<AppStore>,
+    src: String,
+    width: u32,
+    rot: u32,
+) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| {
+            let src = src.trim();
+            let state = store.read(cx);
+            if src.is_empty()
+                || !window.is_visible()
+                || !bounds.intersects(&window.content_mask().bounds)
+                || state.background_hibernated
+                || media_cache::is_chat_preview_in_fail_backoff(src, width, rot)
+            {
+                return;
+            }
+            let session_gen = state.session_gen;
+            let owner_uid = state.my_uid.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+            if media_cache::request_chat_preview(src.to_owned(), width, rot, move |key| {
+                let _ = tx.send(key);
+            })
+            .is_some()
+            {
+                // The decode may have finished between building and painting the placeholder.
+                window.request_animation_frame();
+                return;
+            }
+            let weak = store.downgrade();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let Ok(key) = rx.await else { return };
+                let Some(store) = weak.upgrade() else { return };
+                if store.read_with(cx, |state, _| {
+                    state.session_gen == session_gen
+                        && state.my_uid == owner_uid
+                        && !state.background_hibernated
+                }) {
+                    schedule_media_notify(&store, key, cx);
+                }
+            })
+            .detach();
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 pub fn request_avatar_image_for_store(
     store: &Entity<AppStore>,
     src: &str,
@@ -2166,6 +2268,31 @@ pub fn clamp_popover_pos(x: f64, y: f64, pop_w: f64, pop_h: f64, vp: (f64, f64))
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_preview_width_follows_layout_zoom_and_display_scale() {
+        let aspect = Some(4.0 / 3.0);
+        assert_eq!(chat_preview_width(380.0, 285.0, 1.0, aspect, false), 384);
+        assert_eq!(chat_preview_width(380.0, 285.0, 2.0, aspect, false), 768);
+        assert_eq!(chat_preview_width(379.0, 285.0, 2.0, aspect, false), 768);
+        assert_eq!(chat_preview_width(200.0, 150.0, 2.0, aspect, false), 448);
+        assert_eq!(chat_preview_width(100.0, 80.0, 1.0, aspect, true), 384);
+        assert_eq!(chat_preview_width(380.0, 285.0, 2.0, aspect, true), 480);
+    }
+
+    #[test]
+    fn ten_chat_previews_fit_even_with_tall_or_unknown_source_dimensions() {
+        let landscape = chat_preview_width(380.0, 285.0, 2.0, Some(4.0 / 3.0), false);
+        let tall = chat_preview_width(140.0, 560.0, 2.0, Some(1.0 / 8.0), false);
+        let unknown = chat_preview_width(380.0, 285.0, 2.0, None, false);
+        let rgba_bytes = |w, h| w * h * 4;
+        let pool_bytes = 24 * 1024 * 1024;
+
+        assert!(10 * rgba_bytes(960, 720) > pool_bytes);
+        assert!(10 * rgba_bytes(landscape, landscape * 3 / 4) < pool_bytes);
+        assert!(10 * rgba_bytes(tall, tall * 3) < pool_bytes);
+        assert!(10 * rgba_bytes(unknown, unknown * 3) < pool_bytes);
+    }
 
     #[test]
     fn copy_stamp_is_day_month_year_hour_minute() {

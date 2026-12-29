@@ -502,7 +502,7 @@ pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
 /// Tải danh sách thông báo gần đây (mentions, lời mời kết bạn, nhắc hẹn…).
 pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
     let params = store.update(cx, |s, cx| {
-        if !s.logged_in || s.notifs_loading {
+        if !s.logged_in || s.background_hibernated || s.notifs_loading {
             return None;
         }
         s.notifs_loading = true;
@@ -543,7 +543,9 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
                     s.extend_notif_read_ids(read_ids);
                     s.notifs_state_loaded = true;
                 }
-                s.notifications = items;
+                if !s.background_hibernated {
+                    s.notifications = items;
+                }
             }
             s.notifs_loading = false;
             cx.notify();
@@ -2308,7 +2310,7 @@ pub async fn reload_chat_async(store: Entity<AppStore>, tid: String, cx: &mut As
     let (is_active, sess_gen) = cx.update(|cx| {
         let s = store.read(cx);
         (
-            s.logged_in && s.active.as_deref() == Some(tid.as_str()),
+            s.logged_in && !s.background_hibernated && s.active.as_deref() == Some(tid.as_str()),
             s.session_gen,
         )
     });
@@ -2323,6 +2325,7 @@ pub async fn reload_chat_async(store: Entity<AppStore>, tid: String, cx: &mut As
     };
     let should_reload_info = store.update(cx, |s, cx| {
         if s.logged_in
+            && !s.background_hibernated
             && s.session_gen == sess_gen
             && s.active.as_deref() == Some(tid.as_str())
         {
@@ -6844,7 +6847,7 @@ const RECALLED_PAGE_SIZE: usize = 40;
 
 pub fn load_recalled_page(store: Entity<AppStore>, reset: bool, cx: &mut App) {
     let prepared = store.update(cx, |s, cx| {
-        if !s.logged_in {
+        if !s.logged_in || s.background_hibernated {
             return Err(());
         }
         if !reset && (s.recalled_loading || !s.recalled_has_more) {
@@ -6878,6 +6881,10 @@ pub fn load_recalled_page(store: Entity<AppStore>, reset: bool, cx: &mut App) {
             if !s.logged_in || s.session_gen != sess_gen {
                 return;
             }
+            if s.background_hibernated {
+                s.recalled_loading = false;
+                return;
+            }
             let fetched_len = page.len();
             if reset {
                 s.recalled_msgs = page;
@@ -6907,7 +6914,7 @@ pub fn load_recalled_page(store: Entity<AppStore>, reset: bool, cx: &mut App) {
 pub fn refresh_hidden_msgs_now(store: Entity<AppStore>, cx: &mut App) {
     let (logged_in, sess_gen) = {
         let s = store.read(cx);
-        (s.logged_in, s.session_gen)
+        (s.logged_in && !s.background_hibernated, s.session_gen)
     };
     if !logged_in {
         return;
@@ -6922,7 +6929,7 @@ pub fn refresh_hidden_msgs_now(store: Entity<AppStore>, cx: &mut App) {
         .await
         .unwrap_or_default();
         store.update(cx, |s, cx| {
-            if !s.logged_in || s.session_gen != sess_gen {
+            if !s.logged_in || s.background_hibernated || s.session_gen != sess_gen {
                 return;
             }
             s.hidden_msgs_cache = items;
@@ -7246,17 +7253,9 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
         let time = s.chat_search_time;
         let from_ts = time.to_from_ts(now_ms());
         cx.notify();
-        Some((
-            s.session_gen, s.jump_seq,
-            tid,
-            s.messages.clone(),
-            kind,
-            sender,
-            time,
-            from_ts,
-        ))
+        Some((s.session_gen, s.jump_seq, tid, kind, sender, time, from_ts))
     });
-    let Some((sess_gen, jump_seq, tid, local_msgs, kind, sender, time_range, from_ts)) = prepared else {
+    let Some((sess_gen, jump_seq, tid, kind, sender, time_range, from_ts)) = prepared else {
         return;
     };
 
@@ -7265,19 +7264,22 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
         cx.background_executor()
             .timer(Duration::from_millis(140))
             .await;
-        let still_same = cx.update(|cx| {
+        let local_msgs = cx.update(|cx| {
             let s = store.read(cx);
-            s.logged_in
+            (s.logged_in
+                && !s.background_hibernated
                 && s.session_gen == sess_gen
+                && s.jump_seq == jump_seq
                 && s.chat_search_q.trim() == trimmed
                 && s.chat_search_kind == kind
                 && s.chat_search_sender == sender
                 && s.chat_search_time == time_range
-                && s.active.as_deref() == Some(tid.as_str())
+                && s.active.as_deref() == Some(tid.as_str()))
+                .then(|| s.messages.clone())
         });
-        if !still_same {
+        let Some(local_msgs) = local_msgs else {
             return;
-        }
+        };
         let tid_bg = tid.clone();
         let trimmed_bg = trimmed.clone();
         let sender_bg = sender.clone();
@@ -7375,6 +7377,7 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
 
         let first = store.update(cx, |s, cx| {
             if !s.logged_in
+                || s.background_hibernated
                 || s.session_gen != sess_gen
                 || s.jump_seq != jump_seq
                 || s.chat_search_q.trim() != trimmed

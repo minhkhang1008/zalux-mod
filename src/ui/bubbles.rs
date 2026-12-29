@@ -22,14 +22,15 @@ use serde_json::Value;
 use crate::api;
 use crate::app::{
     AppStore, LightboxItem, MsgPreviewModalState, ReminderDetailState, call_actions, chat_actions,
-    media_actions, social_actions, spawn_bg,
+    media_actions, media_cache, social_actions, spawn_bg,
 };
 use crate::i18n::{Lang, t, tr};
 use crate::system;
 use crate::ui::common::{
-    MentionSegment, TextLinkPart, fmt_day_sep, fmt_size, fmt_time, initials, is_placeholder_text,
-    render_async_img, render_avatar, render_inline_preview_text, render_sticker_img_interactive,
-    request_emoji_for_store, split_mentions, split_urls,
+    MentionSegment, TextLinkPart, chat_preview_width, fmt_day_sep, fmt_size, fmt_time, initials,
+    is_placeholder_text, load_visible_chat_preview, render_async_img, render_avatar,
+    render_inline_preview_text, render_sticker_img_interactive, request_emoji_for_store,
+    split_mentions, split_urls,
 };
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::media as m;
@@ -3445,6 +3446,7 @@ fn render_bubble_body(
                 bubble_max_w,
                 pal,
                 font_px,
+                window.scale_factor(),
                 cx,
             );
         }
@@ -3466,6 +3468,7 @@ fn render_bubble_body(
                     pal,
                     lang,
                     font_px,
+                    window,
                     cx,
                 );
             }
@@ -3990,6 +3993,17 @@ fn compute_media_box(
     (sw.clamp(min_w, max_w).round(), sh.clamp(100.0, max_h).round())
 }
 
+fn media_preview_aspect(dims: Option<(u32, u32)>, rot: u32) -> Option<f32> {
+    let (mut w, mut h) = dims?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if m::rot_flipped(rot) {
+        std::mem::swap(&mut w, &mut h);
+    }
+    Some(w as f32 / h as f32)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_media_bubble(
     store: &Entity<AppStore>,
@@ -4002,6 +4016,7 @@ fn render_media_bubble(
     pal: Palette,
     lang: Lang,
     font_px: f32,
+    window: &Window,
     cx: &mut App,
 ) -> AnyElement {
     let ms = m::media_src(&att.kind, &att.thumb, &att.url, &att.href);
@@ -4035,27 +4050,61 @@ fn render_media_bubble(
             .unwrap_or(0)
     };
     let has_caption = !caption.trim().is_empty() && !is_placeholder_text(caption);
-    let width_hint = if is_video { 480 } else { 960 };
-    let loaded_img =
-        crate::ui::common::request_image_for_store(store, &thumb_url, width_hint, rot, cx);
+    let thumb_url = thumb_url.trim();
     let raw_dims = m::media_dims(&msg.raw);
-    let natural_dims = loaded_img
-        .as_ref()
-        .map(|im| {
-            let sz = im.size(0);
-            (sz.width.0.max(1) as u32, sz.height.0.max(1) as u32)
-        })
-        .or(raw_dims);
+    let (layout_w, layout_h) = compute_media_box(raw_dims, rot, has_caption, bubble_max_w);
+    let is_animated = is_gif && !is_video;
+    let play_animation = is_animated && window.is_window_active() && !cx.reduce_motion();
+    let preview_width = |animate| {
+        chat_preview_width(
+            f32::from(px(layout_w)),
+            f32::from(px(layout_h)),
+            window.scale_factor(),
+            media_preview_aspect(raw_dims, rot),
+            animate,
+        )
+    };
+    let mut static_width = preview_width(false);
+    if is_animated || m::is_gif_url(thumb_url) {
+        static_width = static_width.min(256);
+    }
+    let width_hint = if play_animation {
+        preview_width(true)
+    } else {
+        static_width
+    };
+    let preferred = media_cache::get_cached_chat_preview(thumb_url, width_hint, rot);
+    let needs_preview = preferred.is_none();
+    let loaded_img = preferred.or_else(|| {
+        let alternate_width = if play_animation {
+            static_width
+        } else {
+            preview_width(true)
+        };
+        if is_animated {
+            media_cache::get_cached_chat_preview(thumb_url, alternate_width, rot)
+        } else {
+            None
+        }
+    });
+    let has_preview = loaded_img.is_some();
+    let natural_dims = loaded_img.as_ref().map(|im| {
+        let sz = im.size(0);
+        (sz.width.0.max(1) as u32, sz.height.0.max(1) as u32)
+    });
     let is_hd = !is_video
         && !is_gif
         && !is_doodle
         && raw_dims
             .or(natural_dims)
             .is_some_and(|(dw, dh)| dw >= 1200 || dh >= 1200);
-    let (w, h) = compute_media_box(natural_dims, rot, has_caption, bubble_max_w);
+    let (w, h) = natural_dims.map_or((layout_w, layout_h), |dims| {
+        // The decoder has already applied the rotation to the loaded frame.
+        compute_media_box(Some(dims), 0, has_caption, bubble_max_w)
+    });
     let seed = hash_u64(&format!("{}-{}", msg.id, full_url));
     let st = store.clone();
-    let click_item = LightboxItem::media(full_url.clone(), thumb_url.clone(), is_video);
+    let click_item = LightboxItem::media(full_url, thumb_url.to_owned(), is_video);
 
     // Áp bo góc trực tiếp lên texture `img` (GPUI `overflow_hidden` chỉ cắt khung chữ nhật):
     // ảnh lẻ không caption bo đủ 4 góc 13px; ảnh có caption bên dưới bo 2 góc trên 13px ăn khớp viền bong bóng 14px.
@@ -4140,6 +4189,14 @@ fn render_media_bubble(
             chat_actions::open_media_lightbox(st.clone(), click_item.clone(), cx);
         })
         .child(img_body);
+    if needs_preview && (play_animation || !has_preview) {
+        stage = stage.child(load_visible_chat_preview(
+            store.clone(),
+            thumb_url.to_owned(),
+            width_hint,
+            rot,
+        ));
+    }
 
     if is_video {
         stage = stage
@@ -4314,6 +4371,7 @@ fn render_photo_album(
     bubble_max_w: f32,
     pal: Palette,
     font_px: f32,
+    display_scale: f32,
     cx: &mut App,
 ) -> AnyElement {
     let total_w: f32 = 368.0f32.min(bubble_max_w).max(200.0);
@@ -4384,10 +4442,10 @@ fn render_photo_album(
             } else {
                 thumb.clone()
             };
-            let rot = store
-                .read(cx)
-                .media_rot
+            let rotations = &store.read(cx).media_rot;
+            let rot = rotations
                 .get(&full)
+                .or_else(|| rotations.get(&thumb))
                 .copied()
                 .unwrap_or(0);
             let item = LightboxItem::media(full.clone(), thumb.clone(), is_video);
@@ -4406,9 +4464,21 @@ fn render_photo_album(
             } else {
                 px(0.0)
             };
-            let tile_img: AnyElement = if let Some(arc_img) =
-                crate::ui::common::request_image_for_store(store, &thumb, 480, rot, cx)
-            {
+            let width_hint = chat_preview_width(
+                f32::from(px(tile_w)),
+                f32::from(px(row_h)),
+                display_scale,
+                media_preview_aspect(m::media_dims(&pm.raw), rot),
+                false,
+            );
+            let width_hint = if m::is_gif_url(&thumb) {
+                width_hint.min(256)
+            } else {
+                width_hint
+            };
+            let loaded_img = media_cache::get_cached_chat_preview(thumb.trim(), width_hint, rot);
+            let needs_preview = loaded_img.is_none();
+            let tile_img: AnyElement = if let Some(arc_img) = loaded_img {
                 img(ImageSource::Render(arc_img))
                     .w(px(tile_w))
                     .h(px(row_h))
@@ -4452,6 +4522,11 @@ fn render_photo_album(
                     chat_actions::open_media_lightbox(st.clone(), item.clone(), cx);
                 })
                 .child(tile_img);
+            if needs_preview {
+                tile = tile.child(load_visible_chat_preview(
+                    store.clone(), thumb, width_hint, rot,
+                ));
+            }
 
             if is_video {
                 tile = tile.child(
@@ -8734,6 +8809,16 @@ fn render_mention_rich_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_preview_aspect_applies_rotation_before_sizing() {
+        let dims = Some((800, 400));
+        assert_eq!(media_preview_aspect(dims, 0), Some(2.0));
+        assert_eq!(media_preview_aspect(dims, 90), Some(0.5));
+        assert_eq!(media_preview_aspect(dims, 180), Some(2.0));
+        assert_eq!(media_preview_aspect(dims, 270), Some(0.5));
+        assert_eq!(media_preview_aspect(Some((800, 0)), 90), None);
+    }
 
     #[test]
     fn inline_bankcard_preserves_zeroes_and_checks_logo_host() {

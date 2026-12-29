@@ -60,6 +60,7 @@ pub struct VideoSnapshot {
 }
 
 struct SharedState {
+    frame_exposed: bool,
     frame: Option<Arc<RenderImage>>,
     frame_seq: u64,
     width: u32,
@@ -74,6 +75,7 @@ struct SharedState {
 impl Default for SharedState {
     fn default() -> Self {
         Self {
+            frame_exposed: false,
             frame: None,
             frame_seq: 0,
             width: 0,
@@ -92,9 +94,21 @@ impl Default for SharedState {
 const VIDEO_MAX_SIDE: u32 = 1280;
 const VIDEO_MAX_PIXELS: u64 = 1280 * 720;
 
-fn replace_frame(slot: &mut Option<Arc<RenderImage>>, next: Option<Arc<RenderImage>>) {
-    if let Some(old) = std::mem::replace(slot, next) {
-        crate::app::media_cache::queue_drop_image(old);
+impl SharedState {
+    // Only a frame handed to GPUI can have an atlas entry. While the window is
+    // hidden, retire intervening frames immediately instead of queuing their pixels.
+    fn replace_frame(&mut self, next: Option<Arc<RenderImage>>) {
+        let old = std::mem::replace(&mut self.frame, next);
+        if std::mem::take(&mut self.frame_exposed) {
+            if let Some(image) = old {
+                crate::app::media_cache::queue_drop_image(image);
+            }
+        }
+    }
+
+    fn frame_for_display(&mut self) -> Option<Arc<RenderImage>> {
+        self.frame_exposed = self.frame.is_some();
+        self.frame.clone()
     }
 }
 
@@ -156,7 +170,7 @@ fn try_commit_frame(
         if gen_ref.load(Ordering::SeqCst) != my_gen {
             return false;
         }
-        replace_frame(&mut s.frame, Some(render_img));
+        s.replace_frame(Some(render_img));
         s.frame_seq = s.frame_seq.wrapping_add(1);
         s.position = if duration > 0.0 {
             pos.min(duration)
@@ -204,8 +218,8 @@ impl VideoPlayer {
         let playing = self.playing.load(Ordering::Relaxed);
         let muted = self.muted.load(Ordering::Relaxed);
         match g {
-            Some(s) => VideoSnapshot {
-                frame: s.frame.clone(),
+            Some(mut s) => VideoSnapshot {
+                frame: s.frame_for_display(),
                 frame_seq: s.frame_seq,
                 width: s.width,
                 height: s.height,
@@ -268,7 +282,7 @@ impl VideoPlayer {
         self.current_path = None;
         self.current_probe = None;
         if let Ok(mut s) = self.shared.lock() {
-            replace_frame(&mut s.frame, None);
+            s.replace_frame(None);
             *s = SharedState::default();
         }
     }
@@ -964,11 +978,28 @@ mod tests {
             Arc::new(RenderImage::new(frames))
         };
         let before = crate::app::media_cache::pending_drop_count();
-        let mut slot = Some(make_frame());
-        replace_frame(&mut slot, Some(make_frame()));
-        replace_frame(&mut slot, None);
+        let mut state = SharedState::default();
+        state.replace_frame(Some(make_frame()));
+        drop(state.frame_for_display());
+        state.replace_frame(Some(make_frame()));
+        drop(state.frame_for_display());
+        state.replace_frame(None);
         let after = crate::app::media_cache::pending_drop_count();
         assert!(after >= before + 2);
+    }
+
+    #[test]
+    fn unseen_video_frames_release_pixels_without_waiting_for_gpui() {
+        let mut state = SharedState::default();
+        for _ in 0..150 {
+            let frame = crate::app::media_cache::render_image_from_rgba(1, 1, vec![0; 4]).unwrap();
+            let previous = state.frame.as_ref().map(Arc::downgrade);
+            state.replace_frame(Some(frame));
+            if let Some(image) = previous {
+                assert!(image.upgrade().is_none());
+            }
+        }
+        assert!(state.frame_for_display().is_some());
     }
 
     #[test]

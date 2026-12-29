@@ -4,6 +4,24 @@ Tài liệu này ghi nhận đầy đủ ghi chú phát hành của **Zalux Mod*
 
 ---
 
+## [v1.6.1] - 2026-12-29
+
+Giảm mạnh lượng RAM sử dụng khi trò chuyện bình thường và khi chạy nền trên khay hệ thống.
+
+### Tối ưu bộ nhớ và hình ảnh
+
+- Chỉ tải ảnh xem trước cho các tin nhắn, album và kết quả tìm kiếm đang nằm trong vùng hiển thị. Chọn độ phân giải xem trước vừa khung hình để tránh giải mã lặp lại cùng một ảnh trong cuộc trò chuyện.
+- Giới hạn số ảnh giải mã đồng thời, xử lý GIF động theo từng khung thay vì giữ toàn bộ khung thô trong RAM, và loại bỏ ngay khung hình video chưa kịp hiển thị khi cửa sổ đang ẩn.
+- Trì hoãn sao chép danh sách tin nhắn khi tìm kiếm trong hội thoại đến khi người dùng ngừng gõ và hủy các yêu cầu tìm kiếm cũ.
+
+### Chạy nền và giải phóng bộ nhớ
+
+- Tự thu gọn bộ nhớ đệm khi cửa sổ chính bị ẩn hoặc che khuất quá 30 giây mà không ảnh hưởng tới hội thoại đang mở hay bản nháp.
+- Bổ sung bước dọn dẹp sau khi đóng cửa sổ cuối cùng và khi đóng thông báo bật lên lúc đang chạy nền, ngăn tác vụ tải muộn nạp lại ảnh và bộ đệm tin nhắn đã xóa.
+- Trên macOS, trả các vùng nhớ ảnh lớn về hệ điều hành nhanh hơn sau khi giải phóng.
+
+[Toàn bộ thay đổi từ v1.6.0](https://github.com/minhkhang1008/zalux-mod/compare/v1.6.0...v1.6.1)
+
 ## [v1.6.0] - 2026-12-27
 
 Zalux Mod cập nhật lên nền Zalux 1.6.0 và tự tạm dừng nhạc, video khi có cuộc gọi đến.

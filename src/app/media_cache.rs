@@ -1,16 +1,16 @@
 //! Bộ nhớ đệm ảnh GPU bất đồng bộ (`Arc<gpui::RenderImage>`) thay thế hoàn toàn
 //! cơ chế nạp ảnh tuần tự, cấp phát trực tiếp texture lên GPU cho GPUI.
 //!
-//! Thiết kế tách biệt 3 kho LRU độc lập để không bao giờ đuổi lẫn nhau:
-//! - `AVATARS` (1024 mục): avatar hội thoại & thành viên
-//! - `EMOJIS` (2400 mục): toàn bộ ô emoji Zalo + Google Noto bổ sung cắt từ sprite sheet
-//! - `MEDIA` (512 mục): ảnh chat, thumbnail video, GIF, sticker tĩnh & động (multi-frame)
-//!
+//! Các kho avatar, ảnh chat, ảnh HD, emoji và sticker có giới hạn byte riêng.
+//! Chỉ giữ một GIF đang phát khi rê chuột trong bộ chọn.
 //! Có khử trùng inflight (waiter fan-out) và backoff lỗi hợp lý, không chặn luồng UI GPUI.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+use tokio::io::AsyncReadExt as _;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use base64::Engine as _;
 use gpui::RenderImage;
@@ -28,6 +28,11 @@ const MAX_LIGHTBOX_BYTES: usize = 32 * 1024 * 1024; // 32 MB (ảnh hiện tại
 const MAX_EMOJI_ENTRIES: usize = 1600;
 const MAX_EMOJI_BYTES: usize = 12 * 1024 * 1024; // 12 MB (byte-cap là chốt chính; entries giữ trần phụ)
 const MAX_CONCURRENT_EMOJI_DECODES: usize = 6;
+const MAX_CONCURRENT_MEDIA_JOBS: usize = 2;
+const MAX_COMPRESSED_MEDIA_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECODE_ALLOCATION: u64 = 256 * 1024 * 1024;
+const MAX_GIF_CANVAS_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_GIF_FRAMES: usize = 36;
 const MAX_STICKER_ENTRIES: usize = 24;
 const MAX_STICKER_BYTES: usize = 12 * 1024 * 1024; // 12 MB sticker động/tĩnh
 const FAIL_BACKOFF_SECS: u64 = 10;
@@ -40,6 +45,26 @@ pub struct StickerFrames {
 }
 
 type ReadyCb = Box<dyn FnOnce(String) + Send + 'static>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Shared,
+    Lightbox,
+    Hover,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RequestId {
+    tick: u64,
+    session_gen: u64,
+    cache_gen: u64,
+}
+
+struct InflightRequest {
+    id: RequestId,
+    kind: RequestKind,
+    waiters: Vec<ReadyCb>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pool {
@@ -82,6 +107,7 @@ impl LruPool {
     fn get(&mut self, key: &str, tick: u64) -> Option<Arc<RenderImage>> {
         if let Some((img, _, last)) = self.entries.get_mut(key) {
             *last = tick;
+            CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return Some(img.clone());
         }
         None
@@ -126,6 +152,7 @@ impl LruPool {
             }
             if let Some((old_img, old_b, _)) = self.entries.remove(&old_k) {
                 self.cur_bytes = self.cur_bytes.saturating_sub(old_b);
+                CACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
                 dropped.push(old_img);
             }
         }
@@ -148,7 +175,8 @@ struct CacheInner {
     stickers_bytes: usize,
     /// Đúng 1 GIF động đang hover trong Picker (không bao giờ nạp 30 GIF động cùng lúc làm tràn Polychrome GPU atlas).
     hover_gif: Option<(String, Arc<StickerFrames>)>,
-    inflight: HashMap<String, Vec<ReadyCb>>,
+    inflight: HashMap<String, InflightRequest>,
+    generation: u64,
     failed: HashMap<String, (std::time::Instant, u8)>,
 }
 
@@ -163,8 +191,67 @@ impl CacheInner {
             stickers_bytes: 0,
             hover_gif: None,
             inflight: HashMap::new(),
+            generation: 0,
             failed: HashMap::new(),
         }
+    }
+
+    fn start_request(
+        &mut self,
+        key: &str,
+        kind: RequestKind,
+        waiter_cap: usize,
+        session_gen: u64,
+        on_ready: ReadyCb,
+    ) -> Option<RequestId> {
+        if let Some(request) = self.inflight.get_mut(key) {
+            if request.id.session_gen == session_gen {
+                if request.waiters.len() < waiter_cap {
+                    request.waiters.push(on_ready);
+                }
+                return None;
+            }
+        }
+        if kind == RequestKind::Hover {
+            self.invalidate(RequestKind::Hover);
+        }
+        let id = RequestId {
+            tick: next_tick(),
+            session_gen,
+            cache_gen: self.generation,
+        };
+        self.inflight.insert(
+            key.to_owned(),
+            InflightRequest {
+                id,
+                kind,
+                waiters: vec![on_ready],
+            },
+        );
+        CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        Some(id)
+    }
+
+    fn finish_request(
+        &mut self,
+        key: &str,
+        id: RequestId,
+        session_gen: u64,
+    ) -> Option<Vec<ReadyCb>> {
+        if self.inflight.get(key)?.id != id {
+            return None;
+        }
+        let request = self.inflight.remove(key)?;
+        (id.session_gen == session_gen).then_some(request.waiters)
+    }
+
+    fn invalidate(&mut self, kind: RequestKind) {
+        self.inflight.retain(|_, request| request.kind != kind);
+    }
+
+    fn invalidate_all(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.inflight.clear();
     }
 
     fn insert_sticker(
@@ -204,6 +291,7 @@ impl CacheInner {
             }
             if let Some((old_sf, old_b, _)) = self.stickers.remove(&old_k) {
                 self.stickers_bytes = self.stickers_bytes.saturating_sub(old_b);
+                CACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
                 dropped.extend(old_sf.frames.iter().cloned());
             }
         }
@@ -220,10 +308,19 @@ impl CacheInner {
 
 static CACHE: OnceLock<Mutex<CacheInner>> = OnceLock::new();
 static AVATAR_ACCENTS: OnceLock<Mutex<HashMap<String, (usize, u32)>>> = OnceLock::new();
-static PENDING_DROPS: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
+#[derive(Default)]
+struct PendingDrops {
+    images: Vec<Arc<RenderImage>>,
+    bytes: usize,
+}
+
+static PENDING_DROPS: OnceLock<Mutex<PendingDrops>> = OnceLock::new();
 static LOGO_IMG: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
 static TICK: AtomicU64 = AtomicU64::new(1);
-static LIGHTBOX_GEN: AtomicU64 = AtomicU64::new(1);
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static CACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static MEDIA_DECODES: AtomicU64 = AtomicU64::new(0);
 static DROPPED_BYTES_SINCE_PURGE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static BG_PURGE_INFLIGHT: std::sync::atomic::AtomicBool =
@@ -241,21 +338,62 @@ fn cache() -> &'static Mutex<CacheInner> {
     CACHE.get_or_init(|| Mutex::new(CacheInner::new()))
 }
 
+pub fn memory_stats() -> (usize, usize, usize, usize) {
+    let (decoded_bytes, inflight) = CACHE
+        .get()
+        .and_then(|cache| {
+            let g = cache.lock().ok()?;
+            let hover_bytes = g
+                .hover_gif
+                .as_ref()
+                .map_or(0, |(_, sf)| sticker_frames_bytes(sf));
+            let bytes = g.avatars.cur_bytes
+                + g.media.cur_bytes
+                + g.lightbox_hd.cur_bytes
+                + g.emojis.cur_bytes
+                + g.stickers_bytes
+                + hover_bytes;
+            Some((bytes, g.inflight.len()))
+        })
+        .unwrap_or_default();
+    let (pending, pending_bytes) = PENDING_DROPS
+        .get()
+        .and_then(|q| q.lock().ok().map(|g| (g.images.len(), g.bytes)))
+        .unwrap_or_default();
+    (decoded_bytes, inflight, pending, pending_bytes)
+}
+
+/// Returns cache hits, admitted misses, LRU evictions, and heavy decode attempts.
+pub fn activity_stats() -> (u64, u64, u64, u64) {
+    (
+        CACHE_HITS.load(Ordering::Relaxed),
+        CACHE_MISSES.load(Ordering::Relaxed),
+        CACHE_EVICTIONS.load(Ordering::Relaxed),
+        MEDIA_DECODES.load(Ordering::Relaxed),
+    )
+}
+
 fn enqueue_drops(imgs: Vec<Arc<RenderImage>>) {
     if imgs.is_empty() {
         return;
     }
-    let q = PENDING_DROPS.get_or_init(|| Mutex::new(Vec::new()));
+    let q = PENDING_DROPS.get_or_init(|| Mutex::new(PendingDrops::default()));
     if let Ok(mut g) = q.lock() {
-        g.extend(imgs);
+        let bytes = imgs
+            .iter()
+            .map(|img| render_image_bytes(img))
+            .sum::<usize>();
+        g.bytes = g.bytes.saturating_add(bytes);
+        g.images.extend(imgs);
     }
 }
 
 /// Đưa một `RenderImage` ngoài cache (ví dụ khung hình video cũ) vào hàng đợi giải phóng GPU Texture Atlas.
 pub fn queue_drop_image(img: Arc<RenderImage>) {
-    let q = PENDING_DROPS.get_or_init(|| Mutex::new(Vec::new()));
+    let q = PENDING_DROPS.get_or_init(|| Mutex::new(PendingDrops::default()));
     if let Ok(mut g) = q.lock() {
-        g.push(img);
+        g.bytes = g.bytes.saturating_add(render_image_bytes(&img));
+        g.images.push(img);
     }
 }
 
@@ -264,7 +402,7 @@ pub fn queue_drop_image(img: Arc<RenderImage>) {
 pub fn has_pending_drops() -> bool {
     PENDING_DROPS
         .get()
-        .and_then(|q| q.lock().ok().map(|g| !g.is_empty()))
+        .and_then(|q| q.lock().ok().map(|g| !g.images.is_empty()))
         .unwrap_or(false)
 }
 
@@ -272,7 +410,7 @@ pub fn has_pending_drops() -> bool {
 pub(crate) fn pending_drop_count() -> usize {
     PENDING_DROPS
         .get()
-        .and_then(|q| q.lock().ok().map(|g| g.len()))
+        .and_then(|q| q.lock().ok().map(|g| g.images.len()))
         .unwrap_or(0)
 }
 
@@ -280,15 +418,16 @@ fn flush_dropped_images_inner(window: Option<&mut gpui::Window>, cx: &mut gpui::
     let Some(q) = PENDING_DROPS.get() else {
         return 0;
     };
-    let batch: Vec<Arc<RenderImage>> = match q.lock() {
-        Ok(mut g) if !g.is_empty() => std::mem::take(&mut *g),
+    let PendingDrops {
+        images,
+        bytes: dropped_bytes,
+    } = match q.lock() {
+        Ok(mut g) if !g.images.is_empty() => std::mem::take(&mut *g),
         _ => return 0,
     };
-    let n = batch.len();
-    let mut dropped_bytes = 0usize;
+    let n = images.len();
     let mut win_opt = window;
-    for img in batch {
-        dropped_bytes = dropped_bytes.saturating_add(render_image_bytes(&img));
+    for img in images {
         if let Some(w) = win_opt.as_deref_mut() {
             cx.drop_image(img, Some(w));
         } else {
@@ -353,6 +492,12 @@ pub fn configure_allocator_options() {
         }
         mi_option_set(MI_OPTION_PURGE_DELAY, 50);
         mi_option_set(MI_OPTION_ALLOW_THP, 0);
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("MIMALLOC_ARENA_MAX_OBJECT_SIZE").is_none() {
+            // mi_option_arena_max_object_size is specified in KiB.
+            const MI_OPTION_ARENA_MAX_OBJECT_SIZE: std::ffi::c_int = 45;
+            mi_option_set(MI_OPTION_ARENA_MAX_OBJECT_SIZE, 1024);
+        }
     }
 }
 
@@ -366,32 +511,14 @@ pub fn collect_current_thread_force() {
     }
 }
 
-/// Trả trang RAM rảnh trên mọi pool của mimalloc về OS: 4 task song song trên
-/// `tokio_rt()` (barrier 4 worker để mỗi luồng thật sự chạy `mi_collect(true)`)
-/// + 1 `spawn_blocking` quét blocking pool và `malloc_trim(0)` (Linux/GNU).
-pub async fn purge_allocator_all_pools_async() {
-    let barrier = Arc::new(tokio::sync::Barrier::new(4));
-    let mut handles = Vec::with_capacity(4);
-    for _ in 0..4 {
-        let barrier = Arc::clone(&barrier);
-        handles.push(crate::app::tokio_rt().spawn(async move {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                barrier.wait(),
-            )
-            .await;
-            collect_current_thread_force();
-        }));
-    }
-    for handle in handles {
-        let _ = handle.await;
-    }
+/// Thu gom bộ nhớ nền qua mimalloc và allocator của hệ điều hành.
+pub async fn purge_allocator_async() {
     let _ = crate::app::tokio_rt()
         .spawn_blocking(purge_allocator_memory)
         .await;
 }
 
-fn collect_ui_thread_soft() {
+pub(crate) fn collect_ui_thread_soft() {
     unsafe {
         extern "C" {
             fn mi_collect(force: bool);
@@ -408,7 +535,7 @@ fn schedule_background_purge() {
         return;
     }
     super::spawn_bg(async move {
-        purge_allocator_all_pools_async().await;
+        purge_allocator_async().await;
         BG_PURGE_INFLIGHT.store(false, Ordering::Release);
     });
 }
@@ -437,24 +564,23 @@ pub fn purge_allocator_memory() {
     }
 }
 
-/// Xả ngay toàn bộ ảnh HD Lightbox khỏi RAM, vô hiệu hóa các tác vụ tải HD đang chạy nền
-/// (`LIGHTBOX_GEN`) & xếp hàng giải phóng GPU Texture Atlas khi đóng Lightbox.
+/// Xả ảnh HD Lightbox, vô hiệu hóa các tác vụ tải HD và xếp hàng giải phóng texture GPU.
 pub fn clear_lightbox_hd() {
-    LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
+        g.invalidate(RequestKind::Lightbox);
         g.lightbox_hd.clear(&mut dropped);
     }
     enqueue_drops(dropped);
 }
 
 /// Xả sạch ảnh HD Lightbox và hạ mềm phần cache media/filmstrip tích tụ sau khi đóng Lightbox:
-/// - Vô hiệu hoá mọi tác vụ tải HD in-flight (`LIGHTBOX_GEN`) để không chèn ngược ảnh sau khi đã đóng.
+/// - Vô hiệu hoá tác vụ tải HD đang chạy để ảnh không quay lại cache sau khi đóng.
 /// - Giữ lại tối đa media `32 / 14 MB`, avatars `256 / 14 MB` gần nhất để quay về cửa sổ chat không chớp.
 pub fn release_after_lightbox() {
-    LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
+        g.invalidate(RequestKind::Lightbox);
         g.lightbox_hd.clear(&mut dropped);
         g.media.evict_over_limit(32, 14 * 1024 * 1024, &mut dropped);
         g.avatars.evict_over_limit(256, 14 * 1024 * 1024, &mut dropped);
@@ -466,9 +592,11 @@ pub fn release_after_lightbox() {
 /// - Xả sạch `lightbox_hd`/`hover_gif`, hạ media `10 / 4 MB`, avatars `120 / 6 MB`,
 ///   stickers `6 / 2 MB`, emojis `160 / 2 MB`; phần nóng nhất đủ để mở lại không chớp.
 pub fn trim_for_tray() {
-    LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
+        // Older queued previews must not undo this trim. Restore requests
+        // the visible tiles again on the next paint.
+        g.invalidate_all();
         g.lightbox_hd.clear(&mut dropped);
         g.media.evict_over_limit(10, 4 * 1024 * 1024, &mut dropped);
         g.evict_stickers(6, 2 * 1024 * 1024, &mut dropped);
@@ -490,7 +618,6 @@ pub fn purge_for_background() {
 }
 
 fn clear_pools(include_emojis: bool) {
-    LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     if let Some(accents) = AVATAR_ACCENTS.get() {
         if let Ok(mut g) = accents.lock() {
             g.clear();
@@ -511,7 +638,7 @@ fn clear_pools(include_emojis: bool) {
         if include_emojis {
             g.emojis.clear(&mut dropped);
         }
-        g.inflight.clear();
+        g.invalidate_all();
         g.failed.clear();
     }
     enqueue_drops(dropped);
@@ -612,78 +739,10 @@ fn decode_bytes_to_render_image_sized_inner(
     rotate_deg: u32,
     square_crop: bool,
 ) -> Option<Arc<RenderImage>> {
-    if rotate_deg % 360 == 0 && bytes.len() >= 6 && (&bytes[..6] == b"GIF89a" || &bytes[..6] == b"GIF87a") {
-        use image::AnimationDecoder as _;
-        if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) {
-            let is_thumb = target_w > 0 && target_w <= 256;
-            if is_thumb {
-                // Ảnh thu nhỏ GIF trong lưới chọn (Picker): chỉ giải mã ĐÚNG 1 khung tĩnh (frame 0)
-                // để tránh nạp ~480 texture cùng lúc làm tràn GPU Polychrome atlas gây giật toàn giao diện!
-                // Animation động chỉ chạy riêng cho ĐÚNG 1 ô đang rê chuột qua `request_gif_hover_frames`.
-                if let Some(first) = dec.into_frames().flatten().next() {
-                    let mut rgba = first.into_buffer();
-                    if square_crop {
-                        rgba = center_crop_rgba_to_square(rgba);
-                    }
-                    if rgba.width() > target_w {
-                        let nw = target_w;
-                        let nh = ((rgba.height() as u64 * nw as u64) / (rgba.width().max(1) as u64))
-                            .max(1) as u32;
-                        rgba = image::imageops::resize(
-                            &rgba,
-                            nw,
-                            nh,
-                            image::imageops::FilterType::Triangle,
-                        );
-                    }
-                    rgba_to_bgra_in_place(rgba.as_mut());
-                    let mut frames = SmallVec::<[Frame; 1]>::new();
-                    frames.push(Frame::new(rgba));
-                    return Some(Arc::new(RenderImage::new(frames)));
-                }
-            } else {
-                // Giới hạn cả cạnh tối đa lẫn tổng dung lượng toàn bộ khung GIF động (≤ 16 MB BGRA)
-                // để 1 ảnh GIF 36 frame không bao giờ phình 50–100 MB VRAM/RAM hay đuổi sạch Pool::Media.
-                let gif_max_dim = if target_w > 0 { target_w.min(480) } else { 540 };
-                let raw_frames: Vec<Frame> = dec.into_frames().flatten().take(36).collect();
-                let frame_count = raw_frames.len().max(1);
-                let max_bytes_per_frame = (MAX_ANIM_GIF_BYTES / frame_count).max(64 * 1024);
-                let max_pixels_per_frame = (max_bytes_per_frame / 4) as f64;
-                let mut frames = SmallVec::<[Frame; 1]>::new();
-                for f in raw_frames {
-                    let delay = f.delay();
-                    let mut rgba = f.into_buffer();
-                    let (rw, rh) = (rgba.width().max(1), rgba.height().max(1));
-                    let max_side = rw.max(rh);
-                    let mut scale = if max_side > gif_max_dim {
-                        gif_max_dim as f64 / max_side as f64
-                    } else {
-                        1.0
-                    };
-                    let pixels = (rw as f64) * (rh as f64);
-                    if pixels * scale * scale > max_pixels_per_frame {
-                        scale = scale.min((max_pixels_per_frame / pixels).sqrt());
-                    }
-                    if scale < 0.999 {
-                        let nw = ((rw as f64) * scale).round().max(1.0) as u32;
-                        let nh = ((rh as f64) * scale).round().max(1.0) as u32;
-                        rgba = image::imageops::resize(
-                            &rgba,
-                            nw,
-                            nh,
-                            image::imageops::FilterType::Triangle,
-                        );
-                    }
-                    rgba_to_bgra_in_place(rgba.as_mut());
-                    frames.push(Frame::from_parts(rgba, 0, 0, delay));
-                }
-                if !frames.is_empty() {
-                    return Some(Arc::new(RenderImage::new(frames)));
-                }
-            }
-        }
+    if rotate_deg % 360 == 0 && is_gif(bytes) {
+        return decode_gif(bytes, target_w, square_crop);
     }
-    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let dyn_img = load_image_with_limits(bytes)?;
     let dyn_img = match rotate_deg % 360 {
         90 => dyn_img.rotate90(),
         180 => dyn_img.rotate180(),
@@ -723,7 +782,8 @@ fn decode_bytes_to_render_image_sized_inner(
     } else {
         // Preview chat / thumbnail: giới hạn cả chiều ngang lẫn chiều cao (tránh ảnh chụp màn hình
         // siêu dài vd 800x12000 vượt giới hạn texture GPU 4096px hoặc chiếm 30+ MB RAM cho 1 preview).
-        let max_h = (target_w.saturating_mul(3)).clamp(target_w, MAX_ORIG_GPU_DIM);
+        let target_w = target_w.min(MAX_ORIG_GPU_DIM);
+        let max_h = target_w.saturating_mul(3).min(MAX_ORIG_GPU_DIM);
         if iw > target_w || ih > max_h {
             let filter = if target_w <= 256 {
                 image::imageops::FilterType::Triangle
@@ -735,9 +795,176 @@ fn decode_bytes_to_render_image_sized_inner(
             dyn_img
         }
     };
-    let rgba = dyn_img.to_rgba8();
+    let rgba = dyn_img.into_rgba8();
     let (w, h) = rgba.dimensions();
     render_image_from_rgba(w, h, rgba.into_raw())
+}
+
+fn load_image_with_limits(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_ALLOCATION);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+fn is_gif(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a")
+}
+
+fn gif_decoder(bytes: &[u8]) -> Option<image::codecs::gif::GifDecoder<std::io::Cursor<&[u8]>>> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    if pixels == 0 || pixels > MAX_GIF_CANVAS_PIXELS {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some((MAX_GIF_CANVAS_PIXELS * 4 * 3) as u64);
+    decoder.set_limits(limits).ok()?;
+    Some(decoder)
+}
+
+// Count image blocks without decompressing pixels. A known count lets short GIFs use the
+// same frame dimensions and hover sampling as before while retaining one raw frame at a time.
+fn gif_frame_count(bytes: &[u8]) -> Option<usize> {
+    fn color_table_len(flags: u8) -> usize {
+        if flags & 0x80 == 0 {
+            0
+        } else {
+            3 * (2 << (flags & 7))
+        }
+    }
+
+    fn skip_sub_blocks(mut bytes: &[u8]) -> Option<&[u8]> {
+        loop {
+            let (&len, rest) = bytes.split_first()?;
+            if len == 0 {
+                return Some(rest);
+            }
+            bytes = rest.get(usize::from(len)..)?;
+        }
+    }
+
+    let flags = *bytes.get(10)?;
+    let mut blocks = bytes.get((13 + color_table_len(flags))..)?;
+    let mut frames = 0;
+    loop {
+        let (&tag, rest) = blocks.split_first()?;
+        blocks = match tag {
+            0x21 => skip_sub_blocks(rest.get(1..)?)?,
+            0x2c => {
+                frames += 1;
+                if frames == MAX_GIF_FRAMES {
+                    return Some(frames);
+                }
+                // Image descriptor, optional local palette, then LZW minimum code size.
+                let flags = *rest.get(8)?;
+                skip_sub_blocks(rest.get((10 + color_table_len(flags))..)?)?
+            }
+            0x3b => return Some(frames),
+            _ => return None,
+        };
+    }
+}
+
+fn resize_gif_frame(
+    rgba: RgbaImage,
+    max_width: u32,
+    max_height: u32,
+    max_bytes: usize,
+) -> RgbaImage {
+    let (width, height) = rgba.dimensions();
+    let width = f64::from(width);
+    let height = f64::from(height);
+    let scale = 1.0f64
+        .min(f64::from(max_width) / width)
+        .min(f64::from(max_height) / height)
+        .min(((max_bytes / 4) as f64 / (width * height)).sqrt());
+    if scale >= 1.0 {
+        return rgba;
+    }
+    image::imageops::resize(
+        &rgba,
+        (width * scale).floor().max(1.0) as u32,
+        (height * scale).floor().max(1.0) as u32,
+        image::imageops::FilterType::Triangle,
+    )
+}
+
+fn decode_gif(bytes: &[u8], target_w: u32, square_crop: bool) -> Option<Arc<RenderImage>> {
+    use image::AnimationDecoder as _;
+    let source = gif_decoder(bytes)?.into_frames();
+    let is_thumb = target_w > 0 && target_w <= 256;
+    let (frame_count, max_width, max_height) = if is_thumb {
+        (1, target_w, target_w * 3)
+    } else {
+        let count = gif_frame_count(bytes).unwrap_or(MAX_GIF_FRAMES).max(1);
+        let max_side = if target_w > 0 { target_w.min(480) } else { 540 };
+        (count, max_side, max_side)
+    };
+    let mut frames = SmallVec::<[Frame; 1]>::new();
+    for frame in source.take(frame_count).map_while(Result::ok) {
+        let delay = if is_thumb {
+            Delay::from_numer_denom_ms(0, 1)
+        } else {
+            frame.delay()
+        };
+        let mut rgba = frame.into_buffer();
+        if square_crop {
+            rgba = center_crop_rgba_to_square(rgba);
+        }
+        let mut rgba = resize_gif_frame(
+            rgba,
+            max_width,
+            max_height,
+            MAX_ANIM_GIF_BYTES / frame_count,
+        );
+        rgba_to_bgra_in_place(rgba.as_mut());
+        frames.push(Frame::from_parts(rgba, 0, 0, delay));
+    }
+    (!frames.is_empty()).then(|| Arc::new(RenderImage::new(frames)))
+}
+
+fn decode_gif_hover(bytes: &[u8], target_w: u32) -> Option<Arc<StickerFrames>> {
+    use image::AnimationDecoder as _;
+    let source = gif_decoder(bytes)?.into_frames();
+    let frame_count = gif_frame_count(bytes).unwrap_or(MAX_GIF_FRAMES);
+    let step = if frame_count > 16 {
+        (frame_count / 16).max(2)
+    } else {
+        1
+    };
+    let sampled_count = frame_count.div_ceil(step);
+    if sampled_count <= 1 {
+        return None;
+    }
+    // Advancing this iterator through skipped frames preserves GIF compositing and disposal.
+    let mut frames = Vec::with_capacity(sampled_count);
+    let mut delay_ms = 80;
+    let max_width = if target_w == 0 {
+        MAX_ORIG_GPU_DIM
+    } else {
+        target_w.min(MAX_ORIG_GPU_DIM)
+    };
+    for frame in source.take(frame_count).map_while(Result::ok).step_by(step) {
+        if frames.is_empty() {
+            let (num, den) = frame.delay().numer_denom_ms();
+            let delay = num / den.max(1);
+            delay_ms = (delay.max(40).saturating_mul(step as u32)).clamp(50, 220);
+        }
+        let max_bytes = MAX_ANIM_GIF_BYTES / sampled_count;
+        let mut rgba =
+            resize_gif_frame(frame.into_buffer(), max_width, MAX_ORIG_GPU_DIM, max_bytes);
+        rgba_to_bgra_in_place(rgba.as_mut());
+        let mut result = SmallVec::<[Frame; 1]>::new();
+        result.push(Frame::new(rgba));
+        frames.push(Arc::new(RenderImage::new(result)));
+    }
+    (frames.len() > 1).then(|| Arc::new(StickerFrames { frames, delay_ms }))
 }
 
 /// Viền đệm trong suốt (px) bọc quanh mỗi khung hình sticker để triệt tiêu lỗi tràn
@@ -764,6 +991,16 @@ fn pad_bgra_transparent(src: &RgbaImage, pad: u32) -> RgbaImage {
     RgbaImage::from_raw(nw, nh, out).unwrap_or_else(|| src.clone())
 }
 
+// Include transparent atlas padding and the minimum charge per frame. An
+// oversized animation would otherwise evict itself and start loading again.
+fn sticker_frames_fit(width: u32, height: u32, count: usize) -> bool {
+    let pad = 2 * STICKER_ATLAS_PAD;
+    let padded = u64::from(width.saturating_add(pad))
+        .saturating_mul(u64::from(height.saturating_add(pad)))
+        .saturating_mul(4);
+    padded.max(4096).saturating_mul(count as u64) <= MAX_STICKER_BYTES as u64
+}
+
 /// Cắt sprite sheet sticker ngang thành nhiều `Frame` để GPUI tự chạy animation.
 pub fn decode_sprite_sticker(
     bytes: &[u8],
@@ -773,12 +1010,12 @@ pub fn decode_sprite_sticker(
     if total_frames <= 1 {
         return decode_bytes_to_render_image(bytes, 0);
     }
-    let dyn_img = image::load_from_memory(bytes).ok()?;
-    let rgba = dyn_img.to_rgba8();
+    let dyn_img = load_image_with_limits(bytes)?;
+    let rgba = dyn_img.into_rgba8();
     let (full_w, full_h) = rgba.dimensions();
     let frame_w = full_w / (total_frames as u32).max(1);
-    if frame_w == 0 || full_h == 0 {
-        return decode_bytes_to_render_image(bytes, 0);
+    if frame_w == 0 || full_h == 0 || !sticker_frames_fit(frame_w, full_h, total_frames) {
+        return None;
     }
     let per_frame_ms = (duration_ms / total_frames as u32).clamp(40, 250);
     let delay = Delay::from_numer_denom_ms(per_frame_ms, 1);
@@ -838,12 +1075,12 @@ fn pool_for(width: u32, square_crop: bool) -> Pool {
 
 /// Tra nhanh ảnh đã có sẵn trong RAM cache theo key `(src, width, rotate_deg)`.
 pub fn get_cached(src: &str, width: u32, rotate_deg: u32) -> Option<Arc<RenderImage>> {
-    get_cached_inner(src, width, rotate_deg, false)
+    get_cached_inner(src, width, rotate_deg, false, false)
 }
 
 /// Tra nhanh ảnh đại diện (đã cắt vuông 1:1) trong RAM cache.
 pub fn get_cached_avatar(src: &str, width: u32) -> Option<Arc<RenderImage>> {
-    get_cached_inner(src, width, 0, true)
+    get_cached_inner(src, width, 0, true, false)
 }
 
 /// Màu nhấn mặc định (titanium-slate) khi ảnh đại diện thuần đen trắng / đơn sắc.
@@ -982,66 +1219,37 @@ fn get_cached_inner(
     width: u32,
     rotate_deg: u32,
     square_crop: bool,
+    chat_preview: bool,
 ) -> Option<Arc<RenderImage>> {
     if src.is_empty() {
         return None;
     }
-    let key = make_key(src, width, rotate_deg, square_crop);
-    let pool = pool_for(width, square_crop);
-    let t = next_tick();
-    let mut in_backoff = false;
-    if let Ok(mut g) = cache().lock() {
-        if let Some(img) = g.pool_mut(pool).get(&key, t) {
-            return Some(img);
-        }
-        if let Some((ts, _)) = g.failed.get(&key) {
-            if ts.elapsed().as_secs() < FAIL_BACKOFF_SECS {
-                in_backoff = true;
-            }
-        }
-    }
-    // Với `data:image/...` (như QR login) giải mã đồng bộ 1 lần rồi cache ngay;
-    // nếu dữ liệu hỏng thì ghi negative-cache để không lặp lại decode trên UI mỗi frame.
-    if let Some(rest) = src.strip_prefix("data:image/") {
-        if in_backoff {
-            return None;
-        }
-        if let Some((_, b64)) = rest.split_once(";base64,") {
-            if let Some(bytes) = decode_base64_lenient(b64) {
-                let decoded = if square_crop {
-                    decode_avatar_bytes_to_render_image_sized(&bytes, width)
-                } else {
-                    decode_bytes_to_render_image(&bytes, rotate_deg)
-                };
-                if let Some(img) = decoded {
-                    let mut dropped = Vec::new();
-                    if let Ok(mut g) = cache().lock() {
-                        g.failed.remove(&key);
-                        g.pool_mut(pool).insert(key, img.clone(), t, &mut dropped);
-                    }
-                    enqueue_drops(dropped);
-                    return Some(img);
-                }
-            }
-        }
-        if let Ok(mut g) = cache().lock() {
-            record_failed(&mut g.failed, key);
-        }
-    }
-    None
+    let (key, pool) = image_cache_slot(src, width, rotate_deg, square_crop, chat_preview);
+    cache().lock().ok()?.pool_mut(pool).get(&key, next_tick())
 }
 
-/// Kiểm tra nhanh xem khoá ảnh đang nằm trong khoảng thời gian backoff lỗi hay không
-/// (tránh tạo `oneshot` + `cx.spawn` vô ích trên luồng UI khi URL vừa lỗi).
+pub fn get_cached_chat_preview(src: &str, width: u32, rotate_deg: u32) -> Option<Arc<RenderImage>> {
+    get_cached_inner(src, width, rotate_deg, false, true)
+}
+
+/// Kiểm tra nhanh xem khoá ảnh đang nằm trong khoảng thời gian backoff lỗi hay không.
 pub fn is_in_fail_backoff(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> bool {
-    if src.is_empty() {
-        return true;
-    }
-    let key = make_key(src, width, rotate_deg, square_crop);
+    src.is_empty() || key_in_fail_backoff(&make_key(src, width, rotate_deg, square_crop))
+}
+
+pub fn is_chat_preview_in_fail_backoff(src: &str, width: u32, rotate_deg: u32) -> bool {
+    src.is_empty() || key_in_fail_backoff(&image_cache_slot(src, width, rotate_deg, false, true).0)
+}
+
+fn key_in_fail_backoff(key: &str) -> bool {
     cache()
         .lock()
         .ok()
-        .and_then(|g| g.failed.get(&key).map(|(ts, _)| ts.elapsed().as_secs() < FAIL_BACKOFF_SECS))
+        .and_then(|g| {
+            g.failed
+                .get(key)
+                .map(|(ts, _)| ts.elapsed().as_secs() < FAIL_BACKOFF_SECS)
+        })
         .unwrap_or(false)
 }
 
@@ -1066,7 +1274,7 @@ pub fn request_image(
     rotate_deg: u32,
     on_ready: impl FnOnce(String) + Send + 'static,
 ) -> Option<Arc<RenderImage>> {
-    request_image_inner(src, width, rotate_deg, false, on_ready)
+    request_image_inner(src, width, rotate_deg, false, false, on_ready)
 }
 
 /// Đảm bảo ảnh đại diện được tải & cắt vuông 1:1 bất đồng bộ trên Tokio pool.
@@ -1075,7 +1283,76 @@ pub fn request_avatar_image(
     width: u32,
     on_ready: impl FnOnce(String) + Send + 'static,
 ) -> Option<Arc<RenderImage>> {
-    request_image_inner(src, width, 0, true, on_ready)
+    request_image_inner(src, width, 0, true, false, on_ready)
+}
+
+pub fn request_chat_preview(
+    src: String,
+    width: u32,
+    rotate_deg: u32,
+    on_ready: impl FnOnce(String) + Send + 'static,
+) -> Option<Arc<RenderImage>> {
+    request_image_inner(src, width, rotate_deg, false, true, on_ready)
+}
+
+fn request_is_current(key: &str, id: RequestId) -> bool {
+    let Ok(mut g) = cache().lock() else {
+        return false;
+    };
+    let current = g.inflight.get(key).is_some_and(|request| request.id == id);
+    if current && id.session_gen != api::current_session_gen() {
+        g.inflight.remove(key);
+        return false;
+    }
+    current
+}
+
+struct MediaPermit {
+    _permit: OwnedSemaphorePermit,
+    _avatar: Option<OwnedSemaphorePermit>,
+}
+
+async fn acquire_media_permit(key: &str, id: RequestId, pool: Pool) -> Option<Arc<MediaPermit>> {
+    static MEDIA_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    static AVATAR_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    if !request_is_current(key, id) {
+        return None;
+    }
+    // Reserve room for chat photos and HD media when a list queues many slow avatars.
+    let avatar = if pool == Pool::Avatar {
+        let sem = AVATAR_SEM.get_or_init(|| Arc::new(Semaphore::new(1)));
+        let permit = Arc::clone(sem).acquire_owned().await.ok()?;
+        if !request_is_current(key, id) {
+            return None;
+        }
+        Some(permit)
+    } else {
+        None
+    };
+    let sem = MEDIA_SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA_JOBS)));
+    let permit = Arc::clone(sem).acquire_owned().await.ok()?;
+    request_is_current(key, id).then(|| {
+        Arc::new(MediaPermit {
+            _permit: permit,
+            _avatar: avatar,
+        })
+    })
+}
+
+async fn decode_on_worker<T: Send + 'static>(
+    permit: &Arc<MediaPermit>,
+    decode: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    // A cancelled async caller drops its handle, while a running blocking task keeps its permit.
+    let permit = Arc::clone(permit);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        MEDIA_DECODES.fetch_add(1, Ordering::Relaxed);
+        decode()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn request_image_inner(
@@ -1083,20 +1360,16 @@ fn request_image_inner(
     width: u32,
     rotate_deg: u32,
     square_crop: bool,
+    chat_preview: bool,
     on_ready: impl FnOnce(String) + Send + 'static,
 ) -> Option<Arc<RenderImage>> {
     if src.is_empty() {
         return None;
     }
-    if let Some(hit) = get_cached_inner(&src, width, rotate_deg, square_crop) {
-        return Some(hit);
-    }
-    let key = make_key(&src, width, rotate_deg, square_crop);
-    let pool = pool_for(width, square_crop);
-    let t = next_tick();
-    {
+    let (key, pool) = image_cache_slot(&src, width, rotate_deg, square_crop, chat_preview);
+    let id = {
         let mut g = cache().lock().ok()?;
-        if let Some(hit) = g.pool_mut(pool).get(&key, t) {
+        if let Some(hit) = g.pool_mut(pool).get(&key, next_tick()) {
             return Some(hit);
         }
         if let Some((ts, _)) = g.failed.get(&key) {
@@ -1104,51 +1377,49 @@ fn request_image_inner(
                 return None;
             }
         }
-        if let Some(waiters) = g.inflight.get_mut(&key) {
-            // Đang tải sẵn: chỉ giữ tối đa 2 waiter tránh tích tụ theo frame.
-            if waiters.len() < 2 {
-                waiters.push(Box::new(on_ready));
-            }
-            return None;
-        }
-        g.inflight.insert(key.clone(), vec![Box::new(on_ready)]);
-    }
+        let kind = if pool == Pool::LightboxHd {
+            RequestKind::Lightbox
+        } else {
+            RequestKind::Shared
+        };
+        g.start_request(
+            &key,
+            kind,
+            2,
+            api::current_session_gen(),
+            Box::new(on_ready),
+        )?
+    };
 
-    let src_bg = src.clone();
-    let key_bg = key.clone();
-    let lb_gen = LIGHTBOX_GEN.load(Ordering::SeqCst);
     super::spawn_bg(async move {
-        let bytes = fetch_raw_bytes(&src_bg, width).await;
-        // Nếu Lightbox đã đóng trong lúc tải mạng: bỏ qua giải mã HD để không tốn CPU/RAM vô ích.
-        if pool == Pool::LightboxHd && LIGHTBOX_GEN.load(Ordering::SeqCst) != lb_gen {
-            if let Ok(mut g) = cache().lock() {
-                let _ = g.inflight.remove(&key_bg);
-            }
+        let Some(permit) = acquire_media_permit(&key, id, pool).await else {
+            return;
+        };
+        let bytes = fetch_raw_bytes(&src, width).await;
+        if !request_is_current(&key, id) {
             return;
         }
         let decoded = match bytes {
-            Some(b) => tokio::task::spawn_blocking(move || {
-                decode_bytes_to_render_image_sized_inner(&b, width, rotate_deg, square_crop)
-            })
-            .await
-            .ok()
-            .flatten(),
+            Some(b) => {
+                decode_on_worker(&permit, move || {
+                    decode_bytes_to_render_image_sized_inner(&b, width, rotate_deg, square_crop)
+                })
+                .await
+            }
             None => None,
         };
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
-            let Some(ws) = g.inflight.remove(&key_bg) else { return };
-            if pool == Pool::LightboxHd && LIGHTBOX_GEN.load(Ordering::SeqCst) != lb_gen {
-                // Lightbox đã đóng trong khi đang giải mã: thả ngay `decoded` thay vì chèn ngược 12–48 MB vào cache.
-                Vec::new()
-            } else if let Some(img) = decoded {
-                g.failed.remove(&key_bg);
+            let Some(ws) = g.finish_request(&key, id, api::current_session_gen()) else {
+                return;
+            };
+            if let Some(img) = decoded {
+                g.failed.remove(&key);
                 g.pool_mut(pool)
-                    .insert(key_bg.clone(), img, next_tick(), &mut dropped);
+                    .insert(key.clone(), img, next_tick(), &mut dropped);
                 ws
             } else {
-                record_failed(&mut g.failed, key_bg.clone());
-                // Không gọi waiter khi tải/giải mã thất bại — tránh bão `AppStore::notify()` mỗi 24ms.
+                record_failed(&mut g.failed, key.clone());
                 Vec::new()
             }
         } else {
@@ -1156,7 +1427,7 @@ fn request_image_inner(
         };
         enqueue_drops(dropped);
         for cb in waiters {
-            cb(key_bg.clone());
+            cb(key.clone());
         }
     });
     None
@@ -1184,7 +1455,7 @@ pub fn request_emoji_cell(
         return Some(hit);
     }
     let key = format!("emoji:{pos}");
-    {
+    let id = {
         let mut g = cache().lock().ok()?;
         if let Some(hit) = g.emojis.get(&key, next_tick()) {
             return Some(hit);
@@ -1194,30 +1465,38 @@ pub fn request_emoji_cell(
                 return None;
             }
         }
-        if let Some(waiters) = g.inflight.get_mut(&key) {
-            if waiters.len() < 2 {
-                waiters.push(Box::new(on_ready));
-            }
-            return None;
-        }
-        g.inflight.insert(key.clone(), vec![Box::new(on_ready)]);
-    }
+        g.start_request(
+            &key,
+            RequestKind::Shared,
+            2,
+            api::current_session_gen(),
+            Box::new(on_ready),
+        )?
+    };
     let key_bg = key.clone();
     super::spawn_bg(async move {
         static EMOJI_SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
-        let sem = EMOJI_SEM.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_EMOJI_DECODES));
-        let _permit = sem.acquire().await.ok();
+        let sem =
+            EMOJI_SEM.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_EMOJI_DECODES));
+        let Ok(permit) = sem.acquire().await else {
+            return;
+        };
+        if !request_is_current(&key_bg, id) {
+            return;
+        }
         let decoded = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let png = api::emoji_cell_png_for_pos(&pos)?;
             decode_bytes_to_render_image_sized(&png, 64, 0)
         })
         .await
         .ok()
         .flatten();
-        drop(_permit);
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
-            let ws = g.inflight.remove(&key_bg).unwrap_or_default();
+            let Some(ws) = g.finish_request(&key_bg, id, api::current_session_gen()) else {
+                return;
+            };
             if let Some(img) = decoded {
                 g.failed.remove(&key_bg);
                 g.emojis
@@ -1315,7 +1594,7 @@ pub fn request_monochrome_emoji_cell(
         return Some(hit);
     }
     let key = monochrome_emoji_key(&pos, is_dark);
-    {
+    let id = {
         let mut g = cache().lock().ok()?;
         if let Some(hit) = g.emojis.get(&key, next_tick()) {
             return Some(hit);
@@ -1325,30 +1604,38 @@ pub fn request_monochrome_emoji_cell(
                 return None;
             }
         }
-        if let Some(waiters) = g.inflight.get_mut(&key) {
-            if waiters.len() < 2 {
-                waiters.push(Box::new(on_ready));
-            }
-            return None;
-        }
-        g.inflight.insert(key.clone(), vec![Box::new(on_ready)]);
-    }
+        g.start_request(
+            &key,
+            RequestKind::Shared,
+            2,
+            api::current_session_gen(),
+            Box::new(on_ready),
+        )?
+    };
     let key_bg = key.clone();
     super::spawn_bg(async move {
         static MONO_EMOJI_SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
-        let sem = MONO_EMOJI_SEM.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_EMOJI_DECODES));
-        let _permit = sem.acquire().await.ok();
+        let sem = MONO_EMOJI_SEM
+            .get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_EMOJI_DECODES));
+        let Ok(permit) = sem.acquire().await else {
+            return;
+        };
+        if !request_is_current(&key_bg, id) {
+            return;
+        }
         let decoded = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let png = api::emoji_cell_png_for_pos(&pos)?;
             decode_monochrome_emoji_png(&png, 64, is_dark)
         })
         .await
         .ok()
         .flatten();
-        drop(_permit);
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
-            let Some(ws) = g.inflight.remove(&key_bg) else { return };
+            let Some(ws) = g.finish_request(&key_bg, id, api::current_session_gen()) else {
+                return;
+            };
             if let Some(img) = decoded {
                 g.failed.remove(&key_bg);
                 g.emojis
@@ -1403,10 +1690,11 @@ pub fn request_gif_hover_frames(
         return None;
     }
     let key = format!("gifhover:{target_w}:{src}");
-    {
+    let id = {
         let mut g = cache().lock().ok()?;
         if let Some((ref k, ref sf)) = g.hover_gif {
             if k == &key {
+                CACHE_HITS.fetch_add(1, Ordering::Relaxed);
                 return Some(sf.clone());
             }
         }
@@ -1415,88 +1703,41 @@ pub fn request_gif_hover_frames(
                 return None;
             }
         }
-        if let Some(waiters) = g.inflight.get_mut(&key) {
-            if waiters.len() < 2 {
-                waiters.push(Box::new(on_ready));
-            }
-            return None;
-        }
-        g.inflight.insert(key.clone(), vec![Box::new(on_ready)]);
-    }
+        g.start_request(
+            &key,
+            RequestKind::Hover,
+            2,
+            api::current_session_gen(),
+            Box::new(on_ready),
+        )?
+    };
     let key_bg = key.clone();
     super::spawn_bg(async move {
+        let Some(permit) = acquire_media_permit(&key_bg, id, Pool::Media).await else {
+            return;
+        };
         let bytes = fetch_raw_bytes(&src, target_w).await;
+        if !request_is_current(&key_bg, id) {
+            return;
+        }
         let decoded = match bytes {
-            Some(b) => tokio::task::spawn_blocking(move || {
-                if b.len() < 6 || (&b[..6] != b"GIF89a" && &b[..6] != b"GIF87a") {
-                    return None;
-                }
-                use image::AnimationDecoder as _;
-                let dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&b)).ok()?;
-                let raw_frames: Vec<Frame> = dec.into_frames().flatten().take(36).collect();
-                if raw_frames.len() <= 1 {
-                    return None;
-                }
-                let step = if raw_frames.len() > 16 {
-                    (raw_frames.len() / 16).max(2)
-                } else {
-                    1
-                };
-                let mut delay_ms = 80u32;
-                let mut out_frames = Vec::with_capacity(16);
-                for (idx, f) in raw_frames.into_iter().enumerate() {
-                    if step > 1 && idx % step != 0 {
-                        continue;
-                    }
-                    if out_frames.is_empty() {
-                        let (num, den) = f.delay().numer_denom_ms();
-                        let d = if den > 0 { num / den } else { num };
-                        delay_ms = (d.max(40).saturating_mul(step as u32)).clamp(50, 220);
-                    }
-                    let mut rgba = f.into_buffer();
-                    if target_w > 0 && rgba.width() > target_w {
-                        let nw = target_w;
-                        let nh = ((rgba.height() as u64 * nw as u64) / (rgba.width().max(1) as u64))
-                            .max(1) as u32;
-                        rgba = image::imageops::resize(
-                            &rgba,
-                            nw,
-                            nh,
-                            image::imageops::FilterType::Triangle,
-                        );
-                    }
-                    rgba_to_bgra_in_place(rgba.as_mut());
-                    let mut sv = SmallVec::<[Frame; 1]>::new();
-                    sv.push(Frame::new(rgba));
-                    out_frames.push(Arc::new(RenderImage::new(sv)));
-                    if out_frames.len() >= 18 {
-                        break;
-                    }
-                }
-                if out_frames.len() > 1 {
-                    Some(Arc::new(StickerFrames {
-                        frames: out_frames,
-                        delay_ms,
-                    }))
-                } else {
-                    None
-                }
-            })
-            .await
-            .ok()
-            .flatten(),
+            Some(bytes) => {
+                decode_on_worker(&permit, move || decode_gif_hover(&bytes, target_w)).await
+            }
             None => None,
         };
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
-            let Some(ws) = g.inflight.remove(&key_bg) else { return };
+            let Some(ws) = g.finish_request(&key_bg, id, api::current_session_gen()) else {
+                return;
+            };
             if let Some(sf) = decoded {
                 g.failed.remove(&key_bg);
                 if let Some((_, old_sf)) = g.hover_gif.replace((key_bg.clone(), sf)) {
                     dropped.extend(old_sf.frames.iter().cloned());
                 }
             } else {
-                g.failed.insert(key_bg.clone(), (std::time::Instant::now(), 1));
+                record_failed(&mut g.failed, key_bg.clone());
             }
             ws
         } else {
@@ -1514,6 +1755,7 @@ pub fn request_gif_hover_frames(
 pub fn clear_gif_hover_frames() {
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
+        g.invalidate(RequestKind::Hover);
         if let Some((_, sf)) = g.hover_gif.take() {
             dropped.extend(sf.frames.iter().cloned());
         }
@@ -1523,12 +1765,12 @@ pub fn clear_gif_hover_frames() {
 
 /// Giải mã sprite sheet ngang hoặc ảnh GIF/WebP/PNG thành danh sách từng khung hình độc lập `StickerFrames`.
 fn decode_sticker_frames_from_sprite(bytes: &[u8], total_frames: usize) -> Option<Arc<StickerFrames>> {
-    let dyn_img = image::load_from_memory(bytes).ok()?;
-    let rgba = dyn_img.to_rgba8();
+    let dyn_img = load_image_with_limits(bytes)?;
+    let rgba = dyn_img.into_rgba8();
     let (full_w, full_h) = rgba.dimensions();
     let count = total_frames.max(1);
     let frame_w = full_w / (count as u32).max(1);
-    if frame_w == 0 || full_h == 0 {
+    if frame_w == 0 || full_h == 0 || !sticker_frames_fit(frame_w, full_h, count) {
         return None;
     }
     let mut frames = Vec::with_capacity(count);
@@ -1552,17 +1794,22 @@ fn decode_sticker_frames_from_sprite(bytes: &[u8], total_frames: usize) -> Optio
 }
 
 fn decode_sticker_frames_from_bytes(bytes: &[u8]) -> Option<Arc<StickerFrames>> {
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF89a" || &bytes[..6] == b"GIF87a") {
+    if is_gif(bytes) {
         use image::AnimationDecoder as _;
-        if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) {
+        if let Some(dec) = gif_decoder(bytes) {
             let mut frames = Vec::new();
             let mut delay_ms = 85u32;
-            for mut f in dec.into_frames().flatten().take(48) {
+            for mut f in dec.into_frames().take(48).map_while(Result::ok) {
                 let (num, den) = f.delay().numer_denom_ms();
                 if num > 0 && den > 0 {
                     delay_ms = (num / den).clamp(45, 220);
                 }
                 let buf = f.buffer_mut();
+                if !sticker_frames_fit(buf.width(), buf.height(), frames.len() + 1) {
+                    // Fall back to a poster rather than retaining a partial animation.
+                    frames.truncate(1);
+                    break;
+                }
                 rgba_to_bgra_in_place(buf.as_mut());
                 let padded = pad_bgra_transparent(buf, STICKER_ATLAS_PAD);
                 let mut sv = SmallVec::<[Frame; 1]>::new();
@@ -1574,9 +1821,12 @@ fn decode_sticker_frames_from_bytes(bytes: &[u8]) -> Option<Arc<StickerFrames>> 
             }
         }
     }
-    let dyn_img = image::load_from_memory(bytes).ok()?;
-    let rgba = dyn_img.to_rgba8();
+    let dyn_img = load_image_with_limits(bytes)?;
+    let rgba = dyn_img.into_rgba8();
     let (w, h) = rgba.dimensions();
+    if !sticker_frames_fit(w, h, 1) {
+        return None;
+    }
     let mut raw = rgba.into_raw();
     rgba_to_bgra_in_place(&mut raw);
     let bgra_img = RgbaImage::from_raw(w, h, raw)?;
@@ -1600,6 +1850,7 @@ pub fn get_cached_sticker_frames(sticker_id: i64, size: u32) -> Option<Arc<Stick
     let mut g = cache().lock().ok()?;
     if let Some((sf, _, last)) = g.stickers.get_mut(&key) {
         *last = t;
+        CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         return Some(sf.clone());
     }
     None
@@ -1619,10 +1870,11 @@ pub fn request_sticker_frames(
     }
     let key = format!("sticker-frames:{sticker_id}:{size}");
     let t = next_tick();
-    {
+    let id = {
         let mut g = cache().lock().ok()?;
         if let Some((hit, _, last)) = g.stickers.get_mut(&key) {
             *last = t;
+            CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return Some(hit.clone());
         }
         if let Some((ts, retries)) = g.failed.get(&key) {
@@ -1631,40 +1883,48 @@ pub fn request_sticker_frames(
                 return None;
             }
         }
-        if let Some(waiters) = g.inflight.get_mut(&key) {
-            if waiters.len() < 4 {
-                waiters.push(Box::new(on_ready));
-            }
-            return None;
-        }
-        g.inflight.insert(key.clone(), vec![Box::new(on_ready)]);
-    }
+        g.start_request(
+            &key,
+            RequestKind::Shared,
+            4,
+            api::current_session_gen(),
+            Box::new(on_ready),
+        )?
+    };
     let key_bg = key.clone();
     super::spawn_bg(async move {
-        let mut decoded: Option<Arc<StickerFrames>> = None;
-        if let Some((bytes, frames)) = api::sticker_sprite_raw_bytes(sticker_id).await {
-            if frames > 1 {
-                decoded = tokio::task::spawn_blocking(move || {
+        let Some(permit) = acquire_media_permit(&key_bg, id, Pool::Media).await else {
+            return;
+        };
+        let mut decoded = None;
+        let sprite = api::sticker_sprite_raw_bytes(sticker_id).await;
+        if !request_is_current(&key_bg, id) {
+            return;
+        }
+        if let Some((bytes, frames)) = sprite {
+            if frames > 1 && bytes.len() <= MAX_COMPRESSED_MEDIA_BYTES {
+                decoded = decode_on_worker(&permit, move || {
                     decode_sticker_frames_from_sprite(&bytes, frames as usize)
                 })
-                .await
-                .ok()
-                .flatten();
+                .await;
             }
         }
-        if decoded.is_none() {
+        if decoded.is_none() && request_is_current(&key_bg, id) {
             let cdn_size = if matches!(size, 100 | 130 | 240) { size } else { 130 };
             let url = api::sticker_url(sticker_id, cdn_size);
             if let Some(bytes) = fetch_raw_bytes(&url, cdn_size).await {
-                decoded = tokio::task::spawn_blocking(move || decode_sticker_frames_from_bytes(&bytes))
-                    .await
-                    .ok()
-                    .flatten();
+                if request_is_current(&key_bg, id) {
+                    decoded =
+                        decode_on_worker(&permit, move || decode_sticker_frames_from_bytes(&bytes))
+                            .await;
+                }
             }
         }
         let mut dropped = Vec::new();
         let (waiters, retry_needed) = if let Ok(mut g) = cache().lock() {
-            let Some(ws) = g.inflight.remove(&key_bg) else { return };
+            let Some(ws) = g.finish_request(&key_bg, id, api::current_session_gen()) else {
+                return;
+            };
             if let Some(sf) = decoded {
                 g.failed.remove(&key_bg);
                 g.insert_sticker(key_bg.clone(), sf, next_tick(), &mut dropped);
@@ -1680,9 +1940,15 @@ pub fn request_sticker_frames(
             (Vec::new(), false)
         };
         enqueue_drops(dropped);
+        drop(permit);
         if retry_needed {
             // Đợi 2.2s rồi đánh thức UI tự retry tải lại sticker mà không cần người dùng rê chuột!
             tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+            if !cache().lock().is_ok_and(|g| g.generation == id.cache_gen)
+                || api::current_session_gen() != id.session_gen
+            {
+                return;
+            }
         }
         for cb in waiters {
             cb(key_bg.clone());
@@ -1702,7 +1968,7 @@ pub fn request_sticker(
     }
     let key = format!("sticker:{sticker_id}:{size}");
     let t = next_tick();
-    {
+    let id = {
         let mut g = cache().lock().ok()?;
         if let Some(hit) = g.media.get(&key, t) {
             return Some(hit);
@@ -1712,46 +1978,55 @@ pub fn request_sticker(
                 return None;
             }
         }
-        if let Some(waiters) = g.inflight.get_mut(&key) {
-            if waiters.len() < 2 {
-                waiters.push(Box::new(on_ready));
-            }
-            return None;
-        }
-        g.inflight.insert(key.clone(), vec![Box::new(on_ready)]);
-    }
+        g.start_request(
+            &key,
+            RequestKind::Shared,
+            2,
+            api::current_session_gen(),
+            Box::new(on_ready),
+        )?
+    };
     let key_bg = key.clone();
     super::spawn_bg(async move {
-        let mut decoded: Option<Arc<RenderImage>> = None;
-        if let Some(meta) = api::sticker_sprite_meta(sticker_id).await {
+        let Some(permit) = acquire_media_permit(&key_bg, id, Pool::Media).await else {
+            return;
+        };
+        let mut decoded = None;
+        let meta = api::sticker_sprite_meta(sticker_id).await;
+        if !request_is_current(&key_bg, id) {
+            return;
+        }
+        if let Some(meta) = meta {
             if meta.frames > 1 && !meta.uri.is_empty() {
                 if let Some(bytes) = fetch_raw_bytes(&meta.uri, 0).await {
-                    let frames = meta.frames as usize;
-                    let duration_ms = (meta.frames * 90).clamp(400, 2400);
-                    decoded = tokio::task::spawn_blocking(move || {
-                        decode_sprite_sticker(&bytes, frames, duration_ms)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    if request_is_current(&key_bg, id) {
+                        let frames = meta.frames as usize;
+                        let duration_ms = (meta.frames * 90).clamp(400, 2400);
+                        decoded = decode_on_worker(&permit, move || {
+                            decode_sprite_sticker(&bytes, frames, duration_ms)
+                        })
+                        .await;
+                    }
                 }
             }
         }
-        if decoded.is_none() {
-            // Luôn chuẩn hoá về size 130 (cỡ gốc CDN Zalo) để tránh HTTP 200 5-byte rỗng với sticker GIF (vd. eid=5).
+        if decoded.is_none() && request_is_current(&key_bg, id) {
+            // Chuẩn hoá về size hỗ trợ bởi CDN Zalo để tránh nhận phản hồi 5 byte rỗng.
             let cdn_size = if matches!(size, 100 | 130 | 240) { size } else { 130 };
             let url = api::sticker_url(sticker_id, cdn_size);
             if let Some(bytes) = fetch_raw_bytes(&url, cdn_size).await {
-                decoded =
-                    tokio::task::spawn_blocking(move || decode_bytes_to_render_image(&bytes, 0))
-                        .await
-                        .ok()
-                        .flatten();
+                if request_is_current(&key_bg, id) {
+                    decoded =
+                        decode_on_worker(&permit, move || decode_bytes_to_render_image(&bytes, 0))
+                            .await;
+                }
             }
         }
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
-            let Some(ws) = g.inflight.remove(&key_bg) else { return };
+            let Some(ws) = g.finish_request(&key_bg, id, api::current_session_gen()) else {
+                return;
+            };
             if let Some(img) = decoded {
                 g.failed.remove(&key_bg);
                 g.media
@@ -1772,10 +2047,29 @@ pub fn request_sticker(
     None
 }
 
+fn image_cache_slot(
+    src: &str,
+    width: u32,
+    rotate_deg: u32,
+    square_crop: bool,
+    chat_preview: bool,
+) -> (String, Pool) {
+    let key = make_key(src, width, rotate_deg, square_crop);
+    if chat_preview {
+        (format!("chat-preview:{width}:{key}"), Pool::Media)
+    } else {
+        (key, pool_for(width, square_crop))
+    }
+}
+
 async fn fetch_raw_bytes(src: &str, width: u32) -> Option<Vec<u8>> {
     if let Some(rest) = src.strip_prefix("data:image/") {
         if let Some((_, b64)) = rest.split_once(";base64,") {
-            return decode_base64_lenient(b64);
+            if b64.len() > MAX_COMPRESSED_MEDIA_BYTES.div_ceil(3) * 4 {
+                return None;
+            }
+            return decode_base64_lenient(b64)
+                .filter(|bytes| bytes.len() <= MAX_COMPRESSED_MEDIA_BYTES);
         }
     }
     if src.starts_with("http://")
@@ -1783,10 +2077,21 @@ async fn fetch_raw_bytes(src: &str, width: u32) -> Option<Vec<u8>> {
         || src.starts_with("zasset://")
         || src.starts_with("/zasset/")
     {
-        return api::photo_thumb_bytes(src, width).await;
+        return api::photo_thumb_bytes(src, width)
+            .await
+            .filter(|bytes| bytes.len() <= MAX_COMPRESSED_MEDIA_BYTES);
     }
     let path = src.strip_prefix("file://").unwrap_or(src);
-    tokio::fs::read(path).await.ok()
+    let file = tokio::fs::File::open(path).await.ok()?;
+    if file.metadata().await.ok()?.len() > MAX_COMPRESSED_MEDIA_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_COMPRESSED_MEDIA_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    (bytes.len() <= MAX_COMPRESSED_MEDIA_BYTES).then_some(bytes)
 }
 
 fn make_key(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> String {
@@ -1809,6 +2114,237 @@ fn make_key(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "isolated memory replay, uses process-wide cache and allocator"]
+    fn replay_chat_photos_then_hibernate() {
+        configure_allocator_options();
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.png");
+        RgbaImage::from_pixel(4000, 3000, image::Rgba([21, 42, 84, 255]))
+            .save(&original)
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut paths = Vec::new();
+        for index in 0..10 {
+            let path = dir.path().join(format!("{index}.png"));
+            std::fs::copy(&original, &path).unwrap();
+            let src = path.to_str().unwrap().to_owned();
+            let ready = sender.clone();
+            assert!(request_chat_preview(src.clone(), 768, 0, move |_| {
+                ready.send(()).unwrap();
+            }).is_none());
+            paths.push(src);
+        }
+        drop(sender);
+        for _ in &paths {
+            receiver.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        }
+        let mut weak = Vec::new();
+        for _ in 0..5 {
+            for src in &paths {
+                let image = get_cached_chat_preview(src, 768, 0).unwrap();
+                weak.push(Arc::downgrade(&image));
+            }
+        }
+        eprintln!("warm cache {:?}, activity {:?}", memory_stats(), activity_stats());
+        assert_eq!(activity_stats().3, paths.len() as u64);
+        assert_eq!(memory_stats(), (10 * 768 * 576 * 4, 0, 0, 0));
+        purge_for_background();
+        assert_eq!(memory_stats(), (0, 0, paths.len(), 10 * 768 * 576 * 4));
+        // These images never reached a GPUI window or texture atlas.
+        drop(std::mem::take(&mut *PENDING_DROPS.get().unwrap().lock().unwrap()));
+        assert_eq!(memory_stats(), (0, 0, 0, 0));
+        assert!(weak.iter().all(|image| image.upgrade().is_none()));
+    }
+
+    #[tokio::test]
+    async fn cancelling_waiter_keeps_heavy_permit_until_decode_exits() {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA_JOBS));
+        let first = Arc::clone(&sem).try_acquire_owned().unwrap();
+        let second = Arc::new(MediaPermit {
+            _permit: Arc::clone(&sem).try_acquire_owned().unwrap(),
+            _avatar: None,
+        });
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            decode_on_worker(&second, move || {
+                entered.send(()).unwrap();
+                released.recv().ok()?;
+                // A failed decode must free the permit as well.
+                None::<()>
+            })
+            .await
+        });
+        running.await.unwrap();
+        assert!(sem.try_acquire().is_err());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(sem.try_acquire().is_err());
+        release.send(()).unwrap();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), sem.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sem.try_acquire().is_err());
+        drop((first, next));
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_MEDIA_JOBS);
+    }
+
+    #[test]
+    fn stale_lightbox_completion_leaves_same_key_retry_and_waiter_intact() {
+        let mut local = CacheInner::new();
+        let key = "lightbox-test";
+        let session = 1;
+        let stale = local
+            .start_request(key, RequestKind::Lightbox, 2, session, Box::new(|_| {}))
+            .unwrap();
+        local.invalidate(RequestKind::Lightbox);
+        let (send, receive) = std::sync::mpsc::channel();
+        let current = local
+            .start_request(
+                key,
+                RequestKind::Lightbox,
+                2,
+                session,
+                Box::new(move |key| {
+                    send.send(key).unwrap();
+                }),
+            )
+            .unwrap();
+        assert!(local.finish_request(key, stale, session).is_none());
+        let waiters = local.finish_request(key, current, session).unwrap();
+        assert_eq!(waiters.len(), 1);
+        for callback in waiters {
+            callback(key.to_owned());
+        }
+        assert_eq!(receive.try_recv().unwrap(), key);
+    }
+
+    #[test]
+    fn replacing_hover_cancels_the_previous_key_and_old_session_completion() {
+        let mut local = CacheInner::new();
+        let old = local
+            .start_request("hover:a", RequestKind::Hover, 2, 1, Box::new(|_| {}))
+            .unwrap();
+        let current = local
+            .start_request("hover:b", RequestKind::Hover, 2, 1, Box::new(|_| {}))
+            .unwrap();
+        assert!(local.finish_request("hover:a", old, 1).is_none());
+        assert!(local.finish_request("hover:b", current, 2).is_none());
+        assert!(local.inflight.is_empty());
+    }
+
+    #[test]
+    fn chat_preview_keys_include_width_and_preserve_raw_url_normalization() {
+        let src = "https://photo.example.test/test.jpg?sig=a";
+        let (small, small_pool) = image_cache_slot(src, 128, 0, false, true);
+        let (wide, wide_pool) = image_cache_slot(src, 192, 0, false, true);
+        assert_eq!(small_pool, Pool::Media);
+        assert_eq!(wide_pool, Pool::Media);
+        assert_ne!(small, wide);
+        assert_eq!(
+            small,
+            image_cache_slot(
+                "https://photo.example.test/test.jpg?sig=b",
+                128,
+                0,
+                false,
+                true
+            )
+            .0
+        );
+    }
+
+    #[test]
+    fn stable_chat_preview_width_keeps_ten_images_hot_in_the_media_pool() {
+        fn misses(width: u32, height: u32) -> Vec<usize> {
+            let mut pool = LruPool::new(MAX_MEDIA_ENTRIES, MAX_MEDIA_BYTES);
+            let mut dropped = Vec::new();
+            let mut tick = 0;
+            (0..5)
+                .map(|_| {
+                    let missing: Vec<_> = (0..10)
+                        .map(|index| index.to_string())
+                        .filter(|key| {
+                            tick += 1;
+                            pool.get(key, tick).is_none()
+                        })
+                        .collect();
+                    let count = missing.len();
+                    for key in missing {
+                        let img = render_image_from_rgba(
+                            width,
+                            height,
+                            vec![255; (width * height * 4) as usize],
+                        )
+                        .unwrap();
+                        tick += 1;
+                        pool.insert(key, img, tick, &mut dropped);
+                    }
+                    dropped.clear();
+                    count
+                })
+                .collect()
+        }
+
+        assert_eq!(misses(960, 720), vec![10, 1, 1, 1, 1]);
+        assert_eq!(misses(768, 576), vec![10, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn sticker_budget_includes_padding_and_avoids_overflow() {
+        assert!(sticker_frames_fit(240, 240, 48));
+        assert!(!sticker_frames_fit(256, 256, 48));
+        assert!(!sticker_frames_fit(u32::MAX, u32::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn gif_hover_samples_composited_frames_and_keeps_sampled_delay() {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            for index in 0..18u8 {
+                // Frame 2 is transparent, so the sampled result must use frame 1's pixels.
+                let alpha = if index == 2 { 0 } else { 255 };
+                let rgba = RgbaImage::from_pixel(8, 8, image::Rgba([index * 10, 40, 60, alpha]));
+                encoder
+                    .encode_frame(Frame::from_parts(
+                        rgba,
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(60, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        let second_control_block = gif_bytes
+            .windows(3)
+            .enumerate()
+            .filter(|(_, header)| *header == [0x21, 0xf9, 4])
+            .nth(1)
+            .unwrap()
+            .0;
+        // Change the encoder's default Background disposal to Keep on the skipped frame.
+        let flags = &mut gif_bytes[second_control_block + 3];
+        *flags = (*flags & !0b1_1100) | 0b0100;
+
+        assert_eq!(gif_frame_count(&gif_bytes), Some(18));
+        let animated = decode_gif(&gif_bytes, 0, false).unwrap();
+        assert_eq!(animated.frame_count(), 18);
+        assert_eq!(animated.delay(2).numer_denom_ms(), (60, 1));
+        assert_eq!(&animated.as_bytes(2).unwrap()[..4], &[60, 40, 10, 255]);
+        let hover = decode_gif_hover(&gif_bytes, 4).unwrap();
+        assert_eq!(hover.delay_ms, 120);
+        assert_eq!(hover.frames.len(), 9);
+        for (idx, frame) in hover.frames.iter().enumerate() {
+            assert_eq!(frame.as_bytes(0).unwrap().len(), 4 * 4 * 4);
+            let red = if idx == 1 { 10 } else { idx as u8 * 20 };
+            assert_eq!(&frame.as_bytes(0).unwrap()[..4], &[60, 40, red, 255]);
+        }
+    }
 
     #[test]
     fn decode_sized_caps_very_tall_screenshot_height() {
@@ -1841,16 +2377,14 @@ mod tests {
 
     #[test]
     fn background_purge_releases_emoji_and_pending_requests() {
-        let before = LIGHTBOX_GEN.load(Ordering::SeqCst);
         {
             let mut g = cache().lock().unwrap();
             let img = render_image_from_rgba(1, 1, vec![255; 4]).unwrap();
             g.emojis.insert("test".into(), img, next_tick(), &mut Vec::new());
-            g.inflight.insert("test".into(), Vec::new());
+            g.start_request("test", RequestKind::Shared, 2, 0, Box::new(|_| {}));
             record_failed(&mut g.failed, "test".into());
         }
         purge_for_background();
-        assert!(LIGHTBOX_GEN.load(Ordering::SeqCst) > before);
         let g = cache().lock().unwrap();
         for pool in [&g.avatars, &g.media, &g.lightbox_hd, &g.emojis] {
             assert!(pool.entries.is_empty());
@@ -1892,11 +2426,8 @@ mod tests {
     }
 
     #[test]
-    fn release_after_lightbox_bumps_gen_and_caps_pools() {
-        let gen_before = LIGHTBOX_GEN.load(Ordering::SeqCst);
+    fn release_after_lightbox_caps_pools() {
         release_after_lightbox();
-        let gen_after = LIGHTBOX_GEN.load(Ordering::SeqCst);
-        assert!(gen_after > gen_before);
         let g = cache().lock().unwrap();
         assert_eq!(g.lightbox_hd.entries.len(), 0);
         assert!(g.media.entries.len() <= 32);
@@ -1935,16 +2466,21 @@ mod tests {
         let mut gif_bytes = Vec::new();
         {
             let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
-            for i in 0..24u8 {
-                let rgba = RgbaImage::from_pixel(640, 640, image::Rgba([i.wrapping_mul(10), 80, 160, 255]));
+            for i in 0..36u8 {
+                let rgba = RgbaImage::from_pixel(
+                    480,
+                    480,
+                    image::Rgba([i.wrapping_mul(10), 80, 160, 255]),
+                );
                 let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(60, 1));
                 enc.encode_frame(frame).unwrap();
             }
         }
         let rendered = decode_bytes_to_render_image_sized(&gif_bytes, 0, 0).expect("decode gif");
         let total = render_image_bytes(&rendered);
+        assert_eq!(rendered.frame_count(), 36);
         assert!(
-            total <= MAX_ANIM_GIF_BYTES + 2 * 1024 * 1024,
+            total <= MAX_ANIM_GIF_BYTES,
             "animated GIF bytes ({total}) exceeded budget ({MAX_ANIM_GIF_BYTES})"
         );
     }

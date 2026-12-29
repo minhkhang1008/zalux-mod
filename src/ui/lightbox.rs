@@ -2162,10 +2162,12 @@ impl Render for LightboxView {
             let (display_img, loading_hd) = if let Some(img) = loaded_orig {
                 (Some(img), false)
             } else {
-                let preview = media_cache::get_cached(&url, 960, rot)
+                let preview = crate::ui::common::cached_chat_preview(&url, rot)
+                    .or_else(|| media_cache::get_cached(&url, 960, rot))
                     .or_else(|| {
                         if !thumb.is_empty() && thumb != url {
-                            media_cache::get_cached(&thumb, 960, rot)
+                            crate::ui::common::cached_chat_preview(&thumb, rot)
+                                .or_else(|| media_cache::get_cached(&thumb, 960, rot))
                         } else {
                             None
                         }

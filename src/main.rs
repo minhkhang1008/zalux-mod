@@ -4,6 +4,10 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(feature = "ram-profile")]
+mod ram_profile;
+
+#[cfg(not(feature = "ram-profile"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -64,7 +68,6 @@ fn enter_background_mode(store: &Entity<app::AppStore>, cx: &mut App) {
     let dropped = app::media_cache::flush_dropped_images(cx);
     ui::rich::clear_link_cache();
     ui::info::clear_person_cache();
-    ui::bubbles::clear_bubble_static_caches();
 
     #[cfg(target_os = "macos")]
     if cx.windows().is_empty() && !selftest::is_headless_self_test() {
@@ -75,16 +78,75 @@ fn enter_background_mode(store: &Entity<app::AppStore>, cx: &mut App) {
     drop(app::spawn_bg(async move {
         let _ = tokio::task::spawn_blocking(|| {
             system::ocr::clear_runtime_cache();
+            app::ocr_actions::clear_cache();
             api::trim_caches_for_background();
             api::shrink_db_memory();
             app::media_cache::purge_allocator_memory();
         })
         .await;
-        app::media_cache::purge_allocator_all_pools_async().await;
     }));
+
+    // Window teardown can release more images after on_window_closed returns.
+    // Revisit the UI heap only after GPUI has finished dropping the old scene.
+    let session = store.read(cx).session_gen;
+    let seq = store.read(cx).chat_seq;
+    let store = store.downgrade();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+        cx.update(|cx| {
+            let Some(store) = store.upgrade() else { return };
+            let s = store.read(cx);
+            if !s.background_hibernated || s.session_gen != session || s.chat_seq != seq
+                || !cx.windows().is_empty()
+            {
+                return;
+            }
+            app::media_cache::purge_for_background();
+            app::media_cache::flush_dropped_images(cx);
+            app::media_cache::collect_ui_thread_soft();
+            drop(app::spawn_bg(app::media_cache::purge_allocator_async()));
+        });
+    }).detach();
     tracing::info!(
         "[ram] đã chuyển sang chế độ chạy nền tiết kiệm RAM (drop_image={dropped}, db_shrink=true)"
     );
+}
+
+// GPUI reports a fully covered, minimized or hidden window. A visible
+// window losing keyboard focus must keep its working set. Dropping the
+// subscription's task cancels the timer on restore or window destruction.
+fn observe_hidden_window(store: Entity<app::AppStore>, window: &mut gpui::Window) {
+    let mut pending = None;
+    window.observe_window_visibility(move |visibility, window, cx| {
+        drop(pending.take());
+        if visibility.is_visible() {
+            window.refresh();
+            return;
+        }
+        let store = store.clone();
+        let session = store.read(cx).session_gen;
+        pending = Some(window.spawn(cx, async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+            let _ = cx.update(|window, cx| {
+                let s = store.read(cx);
+                if window.is_visible() || !s.logged_in || s.session_gen != session
+                    || s.background_hibernated || s.lightbox.is_some() || cx.windows().len() > 1
+                {
+                    return;
+                }
+                // Keep live chat, composer, calls and search state intact.
+                store.update(cx, |s, _| s.wallpaper.trim_for_tray());
+                app::media_cache::trim_for_tray();
+                app::media_cache::flush_dropped_images_in_window(window, cx);
+                drop(app::spawn_bg(async {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        api::trim_cold_caches_for_tray();
+                        app::media_cache::purge_allocator_memory();
+                    }).await;
+                }));
+            });
+        }));
+    }).detach();
 }
 
 fn open_main_window(
@@ -197,6 +259,7 @@ fn open_main_window(
             }
             true
         });
+        observe_hidden_window(store_win.clone(), window);
         let shell = cx.new(|cx| ui::RootShell::new(store_win, window, cx));
         cx.new(|cx| Root::new(shell, window, cx))
     });
@@ -273,7 +336,7 @@ fn schedule_lightbox_close_reclaim(store: Entity<app::AppStore>, cx: &mut App) {
                     let _ = app::media_cache::flush_dropped_images(cx);
                     app::media_cache::collect_current_thread_force();
                     app::spawn_bg(async {
-                        app::media_cache::purge_allocator_all_pools_async().await;
+                        app::media_cache::purge_allocator_async().await;
                     });
                 }
             });
@@ -291,7 +354,6 @@ fn schedule_lightbox_close_reclaim(store: Entity<app::AppStore>, cx: &mut App) {
                         app::media_cache::purge_allocator_memory();
                     })
                     .await;
-                    app::media_cache::purge_allocator_all_pools_async().await;
                 });
             }
         });
@@ -525,6 +587,7 @@ fn sync_lightbox_window(
                 !s.draft.trim().is_empty() || !s.pending_attachments.is_empty()
             };
             if has_draft {
+                schedule_lightbox_close_reclaim(store.clone(), cx);
                 store.update(cx, |s, cx| {
                     s.lightbox_in_window = false;
                     cx.emit(app::AppEvent::FocusMainWindow);
@@ -1720,6 +1783,8 @@ fn main() {
         // Khởi chạy event pump WS/Sync/Call/System + refresh định kỳ + kiểm tra cập nhật nền + khôi phục phiên.
         app::events::start_event_pump(store.clone(), cx);
         app::events::start_periodic_refresh(store.clone(), cx);
+        #[cfg(feature = "ram-profile")]
+        ram_profile::start(store.clone(), cx);
         // App-level drain nhẹ mỗi 15s: chỉ khi còn ảnh chờ xả GPU atlas (ví dụ cửa
         // sổ bị thu nhỏ xuống taskbar nên `render()` ngừng chạy) mới flush; queue
         // rỗng thì 0 việc. Task này không giữ cửa sổ nào sống cả.
@@ -1774,6 +1839,11 @@ fn main() {
                         if !bg_closed.replace(true) {
                             enter_background_mode(&store_closed, cx);
                         } else {
+                            // A notification or incoming call may have loaded images
+                            // while the main window was already hibernating.
+                            if store_closed.read(cx).background_hibernated {
+                                app::media_cache::purge_for_background();
+                            }
                             let _ = app::media_cache::flush_dropped_images(cx);
                             #[cfg(target_os = "macos")]
                             if !selftest::is_headless_self_test() {

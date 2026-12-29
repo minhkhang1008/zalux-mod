@@ -1283,6 +1283,8 @@ impl AppStore {
     /// Keep the session, conversation list, composer and calls alive without a chat window.
     pub fn hibernate_for_background(&mut self) {
         self.background_hibernated = true;
+        self.jump_seq = self.jump_seq.wrapping_add(1);
+        self.reset_chat_search();
         self.trim_for_tray();
         self.chat_seq = self.chat_seq.wrapping_add(1);
         self.loading_chat = false;
@@ -2287,7 +2289,12 @@ mod draft_tests {
         s.poll_cache.insert(1, Default::default());
         s.emoji_entries.push(api::EmojiEntry { code: ":)".into(), pos: String::new(), index: 0 });
         let seq = s.chat_seq;
+        let jump = s.jump_seq;
+        s.chat_search_open = true;
+        s.chat_search_loading = true;
         s.hibernate_for_background();
+        assert_ne!(s.jump_seq, jump);
+        assert!(!s.chat_search_open && !s.chat_search_loading);
         assert!(s.background_hibernated && s.logged_in);
         assert_ne!(s.chat_seq, seq);
         assert!(s.messages.is_empty() && s.group_info_cache.is_empty());

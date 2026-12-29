@@ -2848,6 +2848,7 @@ pub fn invalidate_thread_msg_cache(tid: &str) {
 /// Xoá toàn bộ cache tin nhắn & media theo hội thoại (dùng sau khi đồng bộ từ điện thoại
 /// đổ dữ liệu mới vào SQLite), vẫn giữ nguyên cache avatar/emoji/sticker để UI mượt.
 pub fn invalidate_all_msg_caches() {
+    PREWARM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     if let Ok(mut map) = thread_msg_cache().lock() {
         map.clear();
     }
@@ -2867,6 +2868,14 @@ pub fn media_cached(tid: &str) -> Option<Media> {
         .and_then(|map| map.get(tid).cloned())
 }
 
+// A trim can race a WAL read already running on a blocking worker. Check
+// this epoch inside the cache lock so stale results cannot refill cleared maps.
+static PREWARM_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn prewarm_epoch() -> (u64, u64) {
+    (current_session_gen(), PREWARM_EPOCH.load(std::sync::atomic::Ordering::Acquire))
+}
+
 /// Nạp sẵn trước 1 trang tin cũ hơn `before_ts` vào RAM cache ở nền để khi cuộn lên nối tức thì (0ms).
 pub fn prewarm_older(tid: String, before_ts: i64) {
     if tid.is_empty() || before_ts <= 0 {
@@ -2877,6 +2886,7 @@ pub fn prewarm_older(tid: String, before_ts: i64) {
             return;
         }
     }
+    let epoch = prewarm_epoch();
     crate::app::tokio_rt().spawn_blocking(move || {
         let Ok(vals) = core().history_local(&tid, Some(before_ts), None, OLDER_PAGE_LIMIT as u32) else {
             return;
@@ -2884,6 +2894,9 @@ pub fn prewarm_older(tid: String, before_ts: i64) {
         let mut out: Vec<Message> = vals.iter().map(message_from_row).collect();
         out.sort_by_key(|m| m.ts);
         if let Ok(mut map) = older_page_cache().lock() {
+            if epoch != prewarm_epoch() {
+                return;
+            }
             if map.len() >= 16 {
                 map.clear();
             }
@@ -2897,8 +2910,12 @@ pub fn prewarm_top_threads(tids: Vec<String>) {
     if tids.is_empty() {
         return;
     }
+    let epoch = prewarm_epoch();
     crate::app::tokio_rt().spawn_blocking(move || {
         for tid in tids.into_iter().take(6) {
+            if epoch != prewarm_epoch() {
+                break;
+            }
             if tid.is_empty() {
                 continue;
             }
@@ -2912,7 +2929,15 @@ pub fn prewarm_top_threads(tids: Vec<String>) {
             if let Ok(vals) = core().history_local(&tid, None, None, INITIAL_HISTORY_LIMIT) {
                 let mut out: Vec<Message> = vals.iter().map(message_from_row).collect();
                 out.sort_by_key(|m| m.ts);
-                update_thread_msg_cache(&tid, &out);
+                if let Ok(mut map) = thread_msg_cache().lock() {
+                    if epoch != prewarm_epoch() {
+                        return;
+                    }
+                    // A speculative warmup must not displace newer active chats.
+                    if !out.is_empty() && map.len() < 16 {
+                        map.entry(tid).or_insert(out);
+                    }
+                }
             }
         }
     });
@@ -2924,6 +2949,7 @@ pub fn shrink_db_memory() {
 }
 
 pub fn trim_caches_for_background() {
+    PREWARM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     if let Ok(mut map) = thread_msg_cache().lock() {
         map.clear();
     }
@@ -2940,6 +2966,9 @@ pub fn trim_caches_for_background() {
         cache.clear();
     }
     if let Ok(mut cache) = emoji_cells_cache().lock() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = noto_extra_cells_cache().lock() {
         cache.clear();
     }
     drop_emoji_sheet();
@@ -2979,9 +3008,6 @@ pub fn clear_all_caches() {
     if let Ok(mut map) = user_global_links().lock() {
         map.clear();
     }
-    if let Ok(mut cache) = noto_extra_cells_cache().lock() {
-        cache.clear();
-    }
     crate::ui::menu::clear_react_profiles();
 }
 
@@ -2989,6 +3015,7 @@ pub fn clear_all_caches() {
 /// media theo hội thoại và thả decoded `EMOJI_SHEET`/`NOTO_EXTRA_SHEET` khỏi RAM
 /// (lần sau cần sẽ tự nạp lại từ đĩa). Giữ nguyên cache hội thoại đang mở.
 pub fn trim_cold_caches_for_tray() {
+    PREWARM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     if let Ok(mut map) = older_page_cache().lock() {
         map.clear();
     }
@@ -11572,6 +11599,14 @@ mod tests {
         assert_eq!(cached.first().unwrap().id, "m55");
         assert_eq!(cached.last().unwrap().id, "m99");
         clear_all_caches();
+    }
+
+    #[test]
+    fn background_trim_invalidates_in_progress_prewarm() {
+        let _guard = global_cache_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let job = prewarm_epoch();
+        trim_caches_for_background();
+        assert_ne!(job, prewarm_epoch());
     }
 
     #[test]
